@@ -387,6 +387,29 @@ def arm_set_title(job_id, title, year, video_type):
         con.close()
 
 
+def arm_start_now(job_id):
+    """End ARM's manual-wait countdown early. ARM re-reads the job every 5 s while waiting and
+    stops waiting as soon as it sees a manual title, so we confirm the title it already has."""
+    con = arm_db(write=True)
+    try:
+        cols = table_cols(con, "job")
+        row = con.execute("SELECT title, title_manual, status FROM job WHERE job_id=?", (int(job_id),)).fetchone()
+        if not row:
+            raise ValueError("job not found")
+        title, manual, status = row
+        if "wait" not in str(status or "").lower():
+            raise RuntimeError("This job isn't waiting any more – ARM has already started.")
+        sets = {"title_manual": manual or title or "Unknown"}
+        if "hasnicetitle" in cols:
+            sets["hasnicetitle"] = 1
+        con.execute(f"UPDATE job SET {', '.join(k + '=?' for k in sets)} WHERE job_id=?", (*sets.values(), int(job_id)))
+        con.commit()
+    finally:
+        con.close()
+    tidy_note(f"ARM job #{job_id}: countdown skipped – ripping starts within ~5 s")
+    return {"ok": True}
+
+
 def eject_drive():
     try:
         fd = os.open(DRIVE, os.O_RDONLY | os.O_NONBLOCK)
@@ -3061,6 +3084,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(tdarr_pause(b["node"], b["paused"]))
             if p == "/api/arm/title":
                 return self.send_json(arm_set_title(b["job_id"], b["title"], b.get("year", ""), b["video_type"]))
+            if p == "/api/arm/start":
+                return self.send_json(arm_start_now(b["job_id"]))
             if p == "/api/arm/abandon":
                 return self.send_json(arm_abandon(b["job_id"]))
             return self.send_json({"error": "not found"}, 404)

@@ -400,7 +400,8 @@ function arm(v){
               </div>` : ""}
             ${j.active ? `
               <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-                <button class="btn sm" onclick="editTitle(${j.job_id})">✏️ Edit title</button>
+                ${st.includes("wait") ? `<button class="btn sm primary" onclick="startNow(${j.job_id})">▶ Start rip now</button>` : ""}
+                <button class="btn sm" onclick="editTitle(${j.job_id})" title="Saving a new title also ends the countdown – set Extras / Main Feature first">✏️ Edit title</button>
                 ${st.includes("wait") && !j.extras && j.video_type!=="series" ? `<button class="btn sm" onclick="xArm(${j.job_id}, '${esc(String(j.title||"").replace(/'/g,""))}')">🎞 Extras mode</button>` : ""}
                 <button class="btn sm danger" onclick="abandonJob(${j.job_id}, '${esc(String(j.title||"").replace(/'/g,""))}')">✖ Abandon</button>
                 <a class="btn sm" href="${esc(ARM_LINK(j.job_id))}" target="_blank" style="text-decoration:none">Open in ARM ↗</a>
@@ -485,6 +486,10 @@ async function xArm(id, title){
   try { await api("/api/extras/arm",{body:{job_id:id}}); toast("🎞 Extras mode on – everything on this disc will be ripped for review", 7000); poll(); } catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function xDisarm(id){ try { await api("/api/extras/disarm",{body:{job_id:id}}); toast("Extras mode off – back to a normal movie rip"); poll(); } catch(e){ toast("❌ "+esc(e.message)); } }
+async function startNow(id){
+  if (!confirm("Skip the rest of the countdown and start ripping now?\n\nMake sure Main Feature / Extras mode are set the way you want first.")) return;
+  try { await api("/api/arm/start",{body:{job_id:id}}); toast("▶ Starting – ARM picks it up within about 5 seconds"); poll(); } catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
 async function abandonJob(id, title){
   if (!confirm(`Abandon job #${id} (${title})?\n\nThis stops the rip, marks the job failed in ARM and ejects the disc.`)) return;
   try { const r = await api("/api/arm/abandon", {body:{job_id:id}}); toast("✅ "+esc(r.msg), 8000); poll(); }
