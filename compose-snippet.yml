@@ -1,0 +1,26 @@
+  # ---- paste under "services:" in ~/arm/docker-compose.yml (same indent as arm: and tdarr:) ----
+  pipeline:
+    build: ./pipeline-app
+    container_name: pipeline
+    restart: unless-stopped
+    network_mode: host          # reaches Tdarr on 127.0.0.1:8265, serves on :8090
+    pid: host                   # sees the rip / matcher / HandBrake processes
+    environment:
+      - TZ=America/Vancouver
+      - PORT=8090
+      - APP_PASSWORD=${PIPELINE_PASSWORD}
+      - TDARR_URL=http://127.0.0.1:8265
+      - TDARR_API_KEY=${TDARR_API_KEY}
+      - ARM_CONTAINER=arm-rippers
+    devices:
+      - /dev/dri:/dev/dri       # Intel graphics for playback conversion
+      - /dev/sr0:/dev/sr0       # tray status for the safe ARM restart
+    volumes:
+      - /mnt/scratch:/mnt/scratch
+      - /mnt/media:/mnt/media
+      - /home/thomas_1155/arm/db:/arm/db
+      - /home/thomas_1155/.mkv-episode-matcher:/matcher:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./pipeline-app/app:/app                       # lets the app update itself from an upload
+      - /home/thomas_1155:/host/home:ro               # read-only, for the nightly config backup
+      - /etc/systemd/system:/host/systemd:ro          # read-only, backs up the tvmatch units

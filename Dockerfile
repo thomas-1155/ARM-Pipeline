@@ -1,0 +1,17 @@
+FROM python:3.12-slim
+
+# ffmpeg for playback + Intel VAAPI driver (non-free has the H.264 encoder for UHD 730/770)
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ffmpeg intel-media-va-driver-non-free vainfo procps; \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY app/ /app/
+COPY Dockerfile /image.Dockerfile
+ENV PYTHONUNBUFFERED=1 LIBVA_DRIVER_NAME=iHD
+EXPOSE 8090
+CMD ["python3", "/app/server.py"]

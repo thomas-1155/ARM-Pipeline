@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.tar.gz
+.env
+app/static/icon-180.png

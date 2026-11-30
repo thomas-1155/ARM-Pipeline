@@ -1,1 +1,67 @@
-# ARM-Pipeline
+# Ripper Pipeline
+
+One page to watch the whole chain: **ARM rip → TV organiser → Tdarr encode → Jellyfin**,
+and to fix episodes the matcher couldn't identify.
+
+- **Overview** – live counts per stage, what's running now (rip / matcher / encode with progress), alerts
+- **ARM** – recent jobs, **Main Feature on/off** for the current job, **safe restart** (waits for no rip + closed tray)
+- **TV organiser** – inbox, each run's matched/unmatched episodes, **Retry now** for subtitle failures
+- **Tdarr** – workers with progress, queue, errors, recently finished
+- **Unmatched** – play the file in the browser (converted live with the Intel GPU), see TMDb episode
+  names, show any episode's subtitles synced to the video (pulled from the cache or OpenSubtitles),
+  **"type a line you hear"** search across the whole season, then **Assign as SxxEyy** (renames it and
+  hands it to Tdarr) or **Re-run matcher** (puts the folder back in the organiser inbox)
+- **Logs** – organiser, matcher output, ARM job logs
+
+Works on phone and computer; on iPhone use Share → *Add to Home Screen* for an app icon.
+
+## Files
+```
+pipeline-app/
+  Dockerfile            python + ffmpeg + Intel VAAPI driver
+  compose-snippet.yml   service to add to ~/arm/docker-compose.yml
+  app/server.py         the whole backend (Python standard library only)
+  app/static/           the web page, login page, icons
+```
+
+## Secrets
+Kept in `~/arm/.env` (chmod 600), read by docker compose:
+```
+PIPELINE_PASSWORD=...   # the app login
+TDARR_API_KEY=...       # Tdarr → API keys
+```
+TMDb and OpenSubtitles credentials are read from the episode matcher's own config (mounted read-only).
+
+## Health check
+After starting, open `/api/diag` while logged in – it shows which paths, keys, devices and the
+Docker socket the container can see.
+
+## Remote access
+Add a proxy host in Nginx Proxy Manager pointing at `10.10.1.77:8090` with a Let's Encrypt
+certificate and *Force SSL*. The app has its own password login; use a long one, because the app
+can move files and restart ARM.
+
+## Version 10 additions
+
+- **Notifications:** the app is the only Telegram sender. Settings → Notifications: Problems / Ready to watch (one per movie or season) / "already have it" / chatty extras / daily summary.
+- **History tab:** permanent activity log and 7-day stats (`/mnt/scratch/pipeline-app/history.db`).
+- **Queue ETA:** Tdarr tab and Overview; speeds are learned from your own encodes.
+- **"Already in your library"** warning on the ARM card while a disc is waiting.
+- **Fixer best guess:** suggests the missing episode whose runtime fits best.
+- **Cleanup safety:** each item's replacement is checked (exists, opens, video + audio, same length) before it can be trashed; a permanent deletion record is kept in Cleanup.
+- **Extras mode:** a button on a waiting ARM job → ARM rips every title into `completed/unidentified` (Tdarr ignores it) → labelled from TheDiscDB (GitHub data) or by length → you approve in the Extras tab → files go to `Movies/<Title (Year)>/<featurettes|trailers|…>/`.
+- **Nightly config backup** to `/mnt/media/_backups/ripper/` (14 kept, chmod 600 – contains your .env).
+- **Upload-to-update** in Settings → App updates, with roll-back.
+
+One-time compose additions (pipeline service volumes):
+
+    - ./pipeline-app/app:/app
+    - /home/thomas_1155:/host/home:ro
+    - /etc/systemd/system:/host/systemd:ro
+
+## Updates from GitHub (v11+)
+
+`deploy/pipeline-autoupdate.timer` runs `deploy/pipeline-autoupdate.sh` every 15 minutes: it fetches
+`origin/main`, checks the new `server.py` compiles, resets to it, and restarts the `pipeline` container
+(or rebuilds it when the Dockerfile changed). Log: `journalctl -t pipeline-update`.
+No secrets live in this repo – they stay in `~/arm/.env` and `/mnt/scratch/pipeline-app/settings.json`.

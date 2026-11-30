@@ -1,0 +1,9 @@
+[Unit]
+Description=Update the Ripper pipeline app from GitHub
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=thomas_1155
+ExecStart=/home/thomas_1155/arm/pipeline-app/deploy/pipeline-autoupdate.sh

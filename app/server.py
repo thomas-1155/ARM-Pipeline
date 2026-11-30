@@ -1,0 +1,3090 @@
+#!/usr/bin/env python3
+"""Ripper Pipeline Monitor - one small web app for ARM -> TV organiser -> Tdarr -> Jellyfin.
+
+Standard library only. Runs inside Docker on the Ripper with host networking and host PID namespace.
+"""
+import base64
+import fcntl, glob, hashlib, hmac, http.client, json, mimetypes, os, re, secrets, shutil, socket
+import sqlite3, subprocess, threading, time, urllib.parse, urllib.request, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+# ------------------------------------------------------------------ config
+E = os.environ.get
+PORT          = int(E("PORT", "8090"))
+PASSWORD      = E("APP_PASSWORD", "")
+TDARR_URL     = E("TDARR_URL", "http://127.0.0.1:8265").rstrip("/")
+TDARR_KEY     = E("TDARR_API_KEY", "")
+ARM_URL       = E("ARM_URL", "http://10.10.1.77:8080").rstrip("/")
+ARM_DB        = E("ARM_DB", "/arm/db/arm.db")
+ARM_CONTAINER = E("ARM_CONTAINER", "arm-rippers")
+ARM_LOGS      = Path(E("ARM_LOGS", "/mnt/scratch/arm/logs"))
+DRIVE         = E("DRIVE", "/dev/sr0")
+MATCHER_CFG   = Path(E("MATCHER_CONFIG", "/matcher/config.json"))
+SUB_CACHE     = Path(E("SUB_CACHE", "/mnt/scratch/episode-matcher/data"))
+OWNER_UID     = int(E("OWNER_UID", "1000"))
+OWNER_GID     = int(E("OWNER_GID", "1000"))
+VAAPI_DEVICE  = E("VAAPI_DEVICE", "/dev/dri/renderD128")
+
+RAW        = Path("/mnt/scratch/arm/media/raw")
+DONE_MOV   = Path("/mnt/scratch/arm/media/completed/movies")
+DONE_TV    = Path("/mnt/scratch/arm/media/completed/tv")
+UNIDENT    = Path("/mnt/scratch/arm/media/completed/unidentified")
+WORK       = Path("/mnt/scratch/tvmatch/work")
+READY      = Path("/mnt/scratch/tvmatch/ready")
+STAGING    = Path("/mnt/scratch/tvmatch/staging")
+UNMATCHED  = Path("/mnt/media/_rips/_unmatched")
+MOVIES     = Path("/mnt/media/Movies")
+TVSHOWS    = Path("/mnt/media/TV Shows")
+TVLOG      = Path("/mnt/scratch/tvmatch/tvmatch.log")
+MATCHLOG   = Path("/mnt/scratch/tvmatch/matcher.log")
+MATCHLAST  = Path("/mnt/scratch/tvmatch/matcher-last.log")
+HLS_ROOT   = Path(E("HLS_ROOT", "/tmp/pipeline-hls"))
+STATIC     = Path(__file__).parent / "static"
+
+STAGES = [
+    ("rip",        "Ripping (ARM raw)",           RAW),
+    ("movies",     "Movies waiting for Tdarr",    DONE_MOV),
+    ("tvinbox",    "TV waiting for organiser",    DONE_TV),
+    ("unident",    "ARM unidentified",            UNIDENT),
+    ("work",       "Organiser matching now",      WORK),
+    ("ready",      "TV waiting for Tdarr",        READY),
+    ("unmatched",  "Unmatched (needs you)",       UNMATCHED),
+]
+VIDEO_EXT = (".mkv", ".mp4", ".m4v", ".avi", ".ts")
+
+
+# ------------------------------------------------------------------ small helpers
+def now():
+    return time.time()
+
+
+def jlog(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def safe_under(path, *roots):
+    """Resolve a user-supplied path and make sure it stays inside an allowed root."""
+    p = Path(path).resolve()
+    for r in roots:
+        try:
+            p.relative_to(r.resolve())
+            return p
+        except ValueError:
+            pass
+    raise PermissionError(f"path not allowed: {path}")
+
+
+def chown_tree(p):
+    try:
+        for root, dirs, files in os.walk(p):
+            os.chown(root, OWNER_UID, OWNER_GID)
+            for f in files:
+                os.chown(os.path.join(root, f), OWNER_UID, OWNER_GID)
+    except Exception:
+        pass
+
+
+def tail(path, n=200):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 256 * 1024))
+            return f.read().decode("utf-8", "replace").splitlines()[-n:]
+    except FileNotFoundError:
+        return []
+
+
+def list_videos(root):
+    out = []
+    if not root.exists():
+        return out
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.suffix.lower() in VIDEO_EXT:
+            try:
+                st = p.stat()
+            except FileNotFoundError:
+                continue
+            out.append({"path": str(p), "rel": str(p.relative_to(root)), "size": st.st_size, "mtime": st.st_mtime})
+    return out
+
+
+def flat_cfg(obj, prefix=""):
+    out = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, (dict, list)):
+                out.update(flat_cfg(v, key))
+            else:
+                out[key.lower()] = v
+    return out
+
+
+def matcher_secrets():
+    """Pull TMDb / OpenSubtitles credentials out of the episode matcher's config."""
+    try:
+        cfg = flat_cfg(json.loads(MATCHER_CFG.read_text()))
+    except Exception:
+        cfg = {}
+
+    def pick(*need, avoid=()):
+        for k, v in cfg.items():
+            if all(n in k for n in need) and not any(a in k for a in avoid) and isinstance(v, str) and v:
+                return v
+        return ""
+    return {
+        "tmdb": pick("tmdb"),
+        "os_key": pick("open", "key") or pick("subtitle", "api") or pick("api_key", avoid=("tmdb",)),
+        "os_user": pick("open", "user") or pick("username"),
+        "os_pass": pick("open", "pass") or pick("password"),
+    }
+
+
+def http_json(url, method="GET", data=None, headers=None, timeout=20):
+    body = json.dumps(data).encode() if data is not None else None
+    h = {"Accept": "application/json", "User-Agent": "RipperPipeline v1"}
+    if body is not None:
+        h["Content-Type"] = "application/json"
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=body, method=method, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        return json.loads(raw) if raw else None
+
+
+# ------------------------------------------------------------------ processes (host PID namespace)
+def exe_name(cmd):
+    """Program name, looking past a python/sh interpreter."""
+    e = os.path.basename(cmd[0]) if cmd else ""
+    if (e.startswith("python") or e in ("sh", "bash")) and len(cmd) > 1:
+        e = os.path.basename(cmd[1])
+    return e
+
+
+def processes():
+    procs = []
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            cmd = Path(d, "cmdline").read_bytes().split(b"\0")
+            cmd = [c.decode("utf-8", "replace") for c in cmd if c]
+            if not cmd:
+                continue
+            procs.append({"pid": int(os.path.basename(d)), "cmd": cmd})
+        except Exception:
+            continue
+    return procs
+
+
+def running_now():
+    rip = match = enc = None
+    armjob = False
+    for p in processes():
+        joined = " ".join(p["cmd"])
+        exe = os.path.basename(p["cmd"][0])
+        if exe.startswith("python") and len(p["cmd"]) > 1:
+            exe = os.path.basename(p["cmd"][1])
+        if "makemkvcon" in exe:
+            dest = next((c for c in p["cmd"] if c.startswith("/home/arm/media/raw/")), "")
+            rip = {"pid": p["pid"], "target": os.path.basename(dest) or "disc", "mode": "all titles" if " all " in f" {joined} " else "single title"}
+        elif "arm/ripper/main.py" in joined:
+            armjob = True
+        elif "mkv-match" in joined and "match" in p["cmd"]:
+            i = p["cmd"].index("match")
+            folder = p["cmd"][i + 1] if i + 1 < len(p["cmd"]) else ""
+            match = {"pid": p["pid"], "folder": folder, "dry_run": "--dry-run" in p["cmd"]}
+        elif exe == "HandBrakeCLI":
+            src = ""
+            if "-i" in p["cmd"]:
+                i = p["cmd"].index("-i")
+                src = p["cmd"][i + 1] if i + 1 < len(p["cmd"]) else ""
+            preset = ""
+            if "-Z" in p["cmd"]:
+                i = p["cmd"].index("-Z")
+                preset = p["cmd"][i + 1] if i + 1 < len(p["cmd"]) else ""
+            enc = {"pid": p["pid"], "file": src, "preset": preset, "elapsed": proc_elapsed(p["pid"])}
+    return {"rip": rip, "armjob": armjob or bool(rip), "matcher": match, "encode": enc}
+
+
+def proc_elapsed(pid):
+    """Seconds since a host process started (from /proc)."""
+    try:
+        start_ticks = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        return int(uptime - start_ticks / os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        return None
+
+
+def tray_status():
+    """0 no info, 1 no disc, 2 tray open, 3 not ready, 4 disc ok."""
+    try:
+        fd = os.open(DRIVE, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            return fcntl.ioctl(fd, 0x5326)
+        finally:
+            os.close(fd)
+    except Exception:
+        return -1
+
+
+# ------------------------------------------------------------------ ARM (read its SQLite DB)
+def arm_db(write=False):
+    uri = f"file:{ARM_DB}?mode={'rw' if write else 'ro'}"
+    con = sqlite3.connect(uri, uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def table_cols(con, table):
+    return [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+
+
+def _boolish(v):
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+ARM_TS = re.compile(r"^(\d\d-\d\d-\d{4} \d\d:\d\d:\d\d)")
+
+
+def _arm_ts(line):
+    m = ARM_TS.match(line)
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1), "%m-%d-%Y %H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def arm_wait_deadline(logfile):
+    """When the manual-override wait ends, in real epoch seconds.
+
+    ARM's log clock can differ from ours (its container shows a different hour), so the offset is
+    measured from the log file's own mtime against its last timestamped line."""
+    f = ARM_LOGS / str(logfile or "")
+    if not logfile or not f.is_file():
+        return None
+    lines = tail(f, 400)
+    stamps = [t for t in (_arm_ts(l) for l in lines) if t]
+    if not stamps:
+        return None
+    # ARM's clock differs from ours by a time-zone offset (multiples of 15 min), so round to that
+    offset = round((f.stat().st_mtime - stamps[-1]) / 900) * 900
+    for line in reversed(lines):
+        m = re.search(r"Waiting (\d+) seconds for manual override", line)
+        if m:
+            t = _arm_ts(line)
+            return t + offset + int(m.group(1)) if t else None
+    return None
+
+
+def rip_progress():
+    """Read MakeMKV's progress file (path taken from the running makemkvcon command line)."""
+    pfile = None
+    for p in processes():
+        if "makemkvcon" in exe_name(p["cmd"]):
+            for c in p["cmd"]:
+                if c.startswith("--progress="):
+                    pfile = c.split("=", 1)[1].replace("/home/arm/logs", str(ARM_LOGS), 1)
+    if not pfile or not os.path.isfile(pfile):
+        return None
+    cur = tot = mx = None
+    op = task = ""
+    for line in tail(pfile, 300):
+        if line.startswith("PRGV:"):
+            try:
+                cur, tot, mx = (int(x) for x in line[5:].split(","))
+            except ValueError:
+                pass
+        elif line.startswith("PRGC:"):
+            op = line.split(",", 2)[-1].strip().strip('"')
+        elif line.startswith("PRGT:"):
+            task = line.split(",", 2)[-1].strip().strip('"')
+    if not mx:
+        return {"overall": None, "current": None, "op": op, "task": task}
+    return {"overall": round(100 * tot / mx, 1), "current": round(100 * cur / mx, 1), "op": op, "task": task}
+
+
+def arm_jobs(limit=15):
+    if not os.path.exists(ARM_DB):
+        return {"error": f"ARM database not found at {ARM_DB}", "jobs": []}
+    try:
+        con = arm_db()
+        jcols = table_cols(con, "job")
+        want = [c for c in ("job_id", "title", "title_manual", "year", "video_type", "status", "stage", "start_time",
+                            "stop_time", "job_length", "disctype", "label", "logfile", "errors", "poster_url",
+                            "no_of_titles", "path", "devpath", "imdb_id", "ripper") if c in jcols]
+        rows = [dict(r) for r in con.execute(f"SELECT {','.join(want)} FROM job ORDER BY job_id DESC LIMIT ?", (limit,))]
+        ccols = {c.upper(): c for c in table_cols(con, "config")}
+        cfg_want = [k for k in ("MAINFEATURE", "RIPMETHOD", "MINLENGTH", "MAXLENGTH", "MANUAL_WAIT", "MANUAL_WAIT_TIME") if k in ccols]
+        for r in rows:
+            if cfg_want:
+                c = con.execute(f"SELECT {','.join(ccols[k] for k in cfg_want)} FROM config WHERE job_id=?", (r["job_id"],)).fetchone()
+                cfg = dict(zip(cfg_want, c)) if c else {}
+            else:
+                cfg = {}
+            r["mainfeature"] = _boolish(cfg.get("MAINFEATURE"))
+            r["ripmethod"] = cfg.get("RIPMETHOD")
+            r["minlength"] = cfg.get("MINLENGTH")
+            r["maxlength"] = cfg.get("MAXLENGTH")
+            r["wait_time"] = cfg.get("MANUAL_WAIT_TIME")
+        con.close()
+        prog = None
+        for r in rows:
+            st = (r.get("status") or "").lower()
+            r["active"] = st not in ("success", "fail", "failed", "")
+            if r["active"] and "wait" in st:
+                r["wait_until"] = arm_wait_deadline(r.get("logfile"))
+            if r["active"] and "wait" not in st:
+                prog = prog or rip_progress()
+                r["progress"] = prog
+        return {"jobs": rows}
+    except Exception as e:
+        return {"error": f"ARM DB read failed: {e}", "jobs": []}
+
+
+def arm_set_mainfeature(job_id, value):
+    con = arm_db(write=True)
+    try:
+        ccols = table_cols(con, "config")
+        mf = next((c for c in ccols if c.upper() == "MAINFEATURE"), None)
+        if not mf:
+            raise RuntimeError("config table has no MAINFEATURE column")
+        cur = con.execute(f"UPDATE config SET {mf}=? WHERE job_id=?", (1 if value else 0, int(job_id)))
+        con.commit()
+        if cur.rowcount == 0:
+            raise RuntimeError(f"no config row for job {job_id}")
+        st = con.execute("SELECT status FROM job WHERE job_id=?", (int(job_id),)).fetchone()
+        return {"ok": True, "status": st[0] if st else None}
+    finally:
+        con.close()
+
+
+def arm_set_title(job_id, title, year, video_type):
+    title = str(title).strip()
+    if not title:
+        raise ValueError("title can't be empty")
+    if video_type not in ("movie", "series"):
+        raise ValueError("type must be movie or series")
+    con = arm_db(write=True)
+    try:
+        cols = table_cols(con, "job")
+        sets = {"title": title, "title_manual": title, "year": str(year or "").strip(),
+                "year_manual": str(year or "").strip(), "video_type": video_type,
+                "video_type_manual": video_type, "hasnicetitle": 1}
+        sets = {k: v for k, v in sets.items() if k in cols}
+        con.execute(f"UPDATE job SET {', '.join(k + '=?' for k in sets)} WHERE job_id=?", (*sets.values(), int(job_id)))
+        con.commit()
+        st = con.execute("SELECT status FROM job WHERE job_id=?", (int(job_id),)).fetchone()
+        return {"ok": True, "status": st[0] if st else None}
+    finally:
+        con.close()
+
+
+def eject_drive():
+    try:
+        fd = os.open(DRIVE, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, 0x5309)  # CDROMEJECT
+        finally:
+            os.close(fd)
+        return True
+    except Exception:
+        return False
+
+
+def arm_abandon(job_id):
+    """Stop the rip for a job, mark it failed in ARM's database and eject the disc.
+
+    Processes are stopped from inside the ARM container: Docker's security profile won't let
+    this container signal another container's processes directly."""
+    if not os.path.exists("/var/run/docker.sock"):
+        raise RuntimeError("the Docker socket isn't mounted, so the rip can't be stopped from here")
+    con = arm_db(write=True)
+    try:
+        cols = table_cols(con, "job")
+        row = con.execute("SELECT * FROM job WHERE job_id=?", (int(job_id),)).fetchone()
+        if not row:
+            raise RuntimeError(f"job {job_id} not found")
+        before = sum(1 for p in processes() if "arm/ripper/main.py" in " ".join(p["cmd"])
+                     or "makemkvcon" in os.path.basename(p["cmd"][0]))
+        arm_exec("pkill -TERM -f '[m]akemkvcon'; pkill -TERM -f '[r]ipper/main.py'; sleep 3; "
+                 "pkill -KILL -f '[m]akemkvcon'; pkill -KILL -f '[r]ipper/main.py'; true")
+        time.sleep(1)
+        left = sum(1 for p in processes() if "arm/ripper/main.py" in " ".join(p["cmd"])
+                   or "makemkvcon" in os.path.basename(p["cmd"][0]))
+        targets = range(max(0, before - left))
+        sets = {"status": "fail", "errors": "Abandoned from the pipeline app",
+                "stop_time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        sets = {k: v for k, v in sets.items() if k in cols}
+        con.execute(f"UPDATE job SET {', '.join(k + '=?' for k in sets)} WHERE job_id=?", (*sets.values(), int(job_id)))
+        # release the drive like ARM's own abandon does, or ARM refuses the next disc
+        dcols = table_cols(con, "system_drives")
+        released = 0
+        if "job_id_current" in dcols:
+            extra = ", job_id_previous=job_id_current" if "job_id_previous" in dcols else ""
+            released = con.execute(f"UPDATE system_drives SET job_id_current=NULL{extra} WHERE job_id_current=?",
+                                   (int(job_id),)).rowcount
+        con.commit()
+    finally:
+        con.close()
+    ejected = eject_drive()
+    if not ejected:
+        try:
+            ejected = arm_exec(f"eject {DRIVE}", timeout=15) == 0
+        except Exception:
+            pass
+    if left:
+        return {"ok": False, "msg": f"Marked job #{job_id} as failed, but {left} rip process(es) are still running. "
+                                    "Use Abandon on ARM's own page."}
+    return {"ok": True, "msg": f"Job #{job_id} abandoned ({len(targets)} process(es) stopped)"
+                               + ("; drive released" if released else "") + ("; disc ejected." if ejected else ".")
+                               + " Any partial rip stays in the raw folder."}
+
+
+# ------------------------------------------------------------------ Docker (restart ARM)
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost")
+        self.unix_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(120)
+        self.sock.connect(self.unix_path)
+
+
+def docker(method, path, payload=None):
+    c = UnixHTTPConnection("/var/run/docker.sock")
+    if payload is None:
+        c.request(method, path)
+    else:
+        c.request(method, path, body=json.dumps(payload), headers={"Content-Type": "application/json"})
+    r = c.getresponse()
+    body = r.read()
+    c.close()
+    return r.status, body
+
+
+def arm_exec(shell_cmd, timeout=30):
+    """Run a command inside the ARM container (allowed to signal its own processes)."""
+    st, body = docker("POST", f"/containers/{ARM_CONTAINER}/exec",
+                      {"Cmd": ["sh", "-c", shell_cmd], "User": "root", "AttachStdout": False, "AttachStderr": False})
+    if st != 201:
+        raise RuntimeError(f"docker exec create failed ({st}): {body[:200].decode('utf-8', 'replace')}")
+    eid = json.loads(body)["Id"]
+    st, body = docker("POST", f"/exec/{eid}/start", {"Detach": True})
+    if st not in (200, 204):
+        raise RuntimeError(f"docker exec start failed ({st})")
+    end = now() + timeout
+    while now() < end:
+        st, body = docker("GET", f"/exec/{eid}/json")
+        info = json.loads(body)
+        if not info.get("Running"):
+            return info.get("ExitCode")
+        time.sleep(0.5)
+    return None
+
+
+def arm_safe_restart():
+    run = running_now()
+    t = tray_status()
+    # closing the tray makes ARM run a few-second "is there a disc?" check - don't count that as a rip
+    if run["rip"] or (run["armjob"] and t != 1):
+        return {"ok": False, "msg": "An ARM job is still running (rip in progress). Try again when it's finished."}
+    if t == 2:
+        return {"ok": False, "msg": "The drive tray is open. Push it closed, then press restart again."}
+    if not os.path.exists("/var/run/docker.sock"):
+        return {"ok": False, "msg": "The Docker socket isn't mounted into this container, so it can't restart ARM."}
+    st, body = docker("POST", f"/containers/{ARM_CONTAINER}/restart?t=20")
+    if st in (204, 200):
+        return {"ok": True, "msg": "ARM restarted."}
+    return {"ok": False, "msg": f"Docker said {st}: {body[:200].decode('utf-8', 'replace')}"}
+
+
+# ------------------------------------------------------------------ Tdarr API
+_tdarr_cache = {"t": 0, "data": None}
+
+
+def tdarr(collection, mode="getAll", extra=None):
+    payload = {"data": {"collection": collection, "mode": mode}}
+    if extra:
+        payload["data"].update(extra)
+    h = {"x-api-key": TDARR_KEY} if TDARR_KEY else {}
+    return http_json(f"{TDARR_URL}/api/v2/cruddb", "POST", payload, h, timeout=20)
+
+
+def tdarr_nodes():
+    """Live node + worker state. Tdarr keeps this in memory, served by /api/v2/get-nodes."""
+    h = {"x-api-key": TDARR_KEY} if TDARR_KEY else {}
+    try:
+        nodes = http_json(f"{TDARR_URL}/api/v2/get-nodes", headers=h, timeout=15)
+    except Exception:
+        nodes = tdarr("NodeJSONDB")
+    return list(nodes.values()) if isinstance(nodes, dict) else nodes or []
+
+
+def _num(v):
+    try:
+        return round(float(v), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def expected_output(src, preset):
+    """Predict where the Rip Encoder / TV Encoder flows will put the finished file."""
+    if not src:
+        return None
+    src = str(src)
+    m = re.search(r"-Z\s+(.+?)(?:\s+--|$)", preset or "")
+    pname = (m.group(1) if m else "").lower()
+    res = "2160p" if ("4k" in pname or "2160" in pname) else "1080p" if pname else None
+    for prefix, dest, rename in (("/rips/movies/", "Movies", True), ("/nas/_rips/movies/", "Movies", True),
+                                 ("/tvready/", "TV Shows", False)):
+        if src.startswith(prefix):
+            rel = Path(src[len(prefix):])
+            name = f"{rel.stem} - {res}.mkv" if (rename and res) else rel.name
+            out = f"{dest}/{rel.parent}/{name}" if str(rel.parent) != "." else f"{dest}/{name}"
+            m2 = FOLDER_RE.match(rel.parent.name) if dest == "Movies" else None
+            if setting("tidy_library") and m2 and looks_dashed(m2["name"]):
+                real = canonical_title(m2["name"], m2["year"], "movie")
+                if real:
+                    out = out.replace(m2["name"], real)
+            return out
+    m = re.search(r"-o\s+(\S.*?\.mkv)", preset or "")
+    return m.group(1) if m else None
+
+
+def tdarr_status():
+    if now() - _tdarr_cache["t"] < 4 and _tdarr_cache["data"]:
+        return _tdarr_cache["data"]
+    out = {"workers": [], "health_workers": [], "queue": [], "errors": [], "recent": [], "nodes": [], "error": None}
+    try:
+        out["nodes"] = []
+        for n in tdarr_nodes():
+            out["nodes"].append({"id": n.get("_id"), "name": n.get("nodeName") or n.get("_id"),
+                                 "paused": bool(n.get("nodePaused") or (n.get("config") or {}).get("nodePaused"))})
+            workers = n.get("workers") or {}
+            if isinstance(workers, list):
+                workers = {str(i): w for i, w in enumerate(workers)}
+            for wid, w in workers.items():
+                if not isinstance(w, dict):
+                    continue
+                f = w.get("file") or (w.get("originalfileObj") or {}).get("_id") or (w.get("job") or {}).get("file")
+                out["workers"].append({
+                    "node": n.get("nodeName") or n.get("_id"), "id": wid, "file": f,
+                    "percentage": _num(w.get("percentage")), "fps": w.get("fps"), "eta": w.get("ETA"),
+                    "status": w.get("status"),
+                    "type": w.get("workerType"), "start": w.get("startTime"),
+                    "src_gb": _num(w.get("originalfileSizeInGbytes") or w.get("sourcefileSizeInGbytes")),
+                    "est_gb": _num(w.get("estSize")),
+                    "output": expected_output(f, w.get("preset")),
+                })
+        files = tdarr("FileJSONDB")
+        files = files.values() if isinstance(files, dict) else files or []
+        for f in files:
+            tdm = str(f.get("TranscodeDecisionMaker") or "")
+            fp = f.get("ffProbeData") or {}
+            vstreams = [x for x in (fp.get("streams") or []) if x.get("codec_type") == "video"]
+            item = {"file": f.get("_id") or f.get("file"), "size_gb": round((f.get("file_size") or 0) / 1024, 2),
+                    "status": tdm, "library": f.get("DB"), "updated": f.get("lastTranscodeDate"),
+                    "duration": _num((fp.get("format") or {}).get("duration")),
+                    "height": vstreams[0].get("height") if vstreams else None}
+            low = tdm.lower()
+            if "queued" in low:
+                out["queue"].append(item)
+            elif "error" in low or "cancel" in low:
+                out["errors"].append(item)
+            elif "transcode success" in low:  # real encodes only, not health checks / "not required"
+                out["recent"].append(item)
+
+        def _ts(x):
+            v = x.get("updated")
+            if isinstance(v, (int, float)):
+                return v / 1000 if v > 1e11 else v
+            try:
+                return time.mktime(time.strptime(str(v)[:19], "%Y-%m-%dT%H:%M:%S"))
+            except Exception:
+                return 0
+        out["health_workers"] = [w for w in out["workers"] if "health" in str(w.get("type") or "").lower()]
+        out["workers"] = [w for w in out["workers"] if "health" not in str(w.get("type") or "").lower()]
+        active = {w["file"] for w in out["workers"] if w.get("file")}
+        out["queue"] = [q for q in out["queue"] if q["file"] not in active]
+        out["recent"] = sorted(out["recent"], key=_ts)[-30:]
+    except Exception as e:
+        out["error"] = f"Tdarr API: {e}" + ("" if TDARR_KEY else " (no TDARR_API_KEY set)")
+    _tdarr_cache.update(t=now(), data=out)
+    return out
+
+
+# ------------------------------------------------------------------ organiser log
+LOGLINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (\S+)\s+(.*)$")
+
+
+def organiser_runs(limit=15):
+    runs, cur = [], None
+    for line in tail(TVLOG, 600):
+        m = LOGLINE.match(line)
+        if not m:
+            continue
+        ts, kind, rest = m.groups()
+        if kind == "START":
+            cur = {"start": ts, "title": rest, "matched": [], "unmatched": [], "events": [], "end": None, "state": "running"}
+            runs.append(cur)
+            continue
+        if cur is None:
+            cur = {"start": ts, "title": "(earlier)", "matched": [], "unmatched": [], "events": [], "end": None, "state": "running"}
+            runs.append(cur)
+        cur["events"].append({"t": ts, "kind": kind, "text": rest})
+        if kind == "MATCHED":
+            cur["matched"].append(rest)
+        elif kind == "UNMATCHED":
+            cur["unmatched"].append(rest)
+        elif kind == "DONE":
+            cur["end"], cur["state"] = ts, ("partial" if cur["unmatched"] else "ok")
+        elif kind in ("ERROR", "TIMEOUT"):
+            cur["state"] = "error"
+        elif kind == "WAITING":
+            cur["state"] = "waiting"
+    return list(reversed(runs))[:limit]
+
+
+def tv_inbox():
+    out = []
+    if DONE_TV.exists():
+        for d in sorted(p for p in DONE_TV.iterdir() if p.is_dir()):
+            vids = list_videos(d)
+            marker = d / ".nosubs"
+            out.append({"name": d.name, "path": str(d), "files": len(vids), "size": sum(v["size"] for v in vids),
+                        "nosubs": marker.exists(), "retry_at": marker.stat().st_mtime + 3600 if marker.exists() else None})
+    return out
+
+
+# ------------------------------------------------------------------ status
+def stage_summary():
+    out = []
+    for key, label, root in STAGES:
+        vids = list_videos(root)
+        out.append({"key": key, "label": label, "path": str(root), "count": len(vids),
+                    "size": sum(v["size"] for v in vids), "files": vids[:200]})
+    return out
+
+
+def status():
+    run = running_now()
+    arm = arm_jobs(8)
+    td = tdarr_status()
+    stages = stage_summary()
+    alerts = []
+    un = next(s for s in stages if s["key"] == "unmatched")
+    if un["count"]:
+        alerts.append({"level": "warn", "text": f"{un['count']} unmatched episode(s) need you", "tab": "unmatched"})
+    for i in tv_inbox():
+        if i["nosubs"]:
+            alerts.append({"level": "warn", "text": f"Subtitle download failed for '{i['name']}' - retrying automatically", "tab": "organiser"})
+    if td.get("errors"):
+        alerts.append({"level": "error", "text": f"{len(td['errors'])} Tdarr encode error(s)", "tab": "tdarr"})
+    if td.get("error"):
+        alerts.append({"level": "info", "text": td["error"], "tab": "tdarr"})
+    if arm.get("error"):
+        alerts.append({"level": "info", "text": arm["error"], "tab": "arm"})
+    for j in arm.get("jobs", []):
+        if j.get("active") and j.get("video_type") == "series" and j.get("mainfeature"):
+            alerts.append({"level": "warn", "text": f"ARM job '{j.get('title')}' is a TV series with Main Feature ON - only one episode will rip", "tab": "arm"})
+    enrich_jobs(arm.get("jobs", []))
+    for j in arm.get("jobs", []):
+        if j.get("active") and j.get("duplicate"):
+            alerts.append({"level": "warn", "text": f"'{j.get('title')}' is already in your library ({j['duplicate']['folder']}) – abandon the rip if you don't need it", "tab": "arm"})
+    try:
+        xr = [x for x in extras_all() if x["state"] == "review"]
+    except Exception:
+        xr = []
+    for x in xr:
+        alerts.append({"level": "info", "text": f"Extras for {x['title']} are waiting for your approval", "tab": "extras"})
+    td = dict(td)
+    try:
+        td["eta"] = queue_eta(td)
+    except Exception:
+        td["eta"] = None
+    h = health()
+    alerts = health_alerts(h) + alerts
+    return {"time": now(), "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr),
+            "organiser": {"runs": organiser_runs(6), "inbox": tv_inbox()}, "alerts": alerts,
+            "tray": tray_status(), "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
+
+
+# ------------------------------------------------------------------ background tasks (copies/moves)
+TASKS = {}
+
+
+def start_task(kind, label, fn):
+    tid = uuid.uuid4().hex[:8]
+    TASKS[tid] = {"id": tid, "kind": kind, "label": label, "state": "running", "progress": 0, "msg": "", "started": now()}
+
+    def run():
+        try:
+            fn(TASKS[tid])
+            TASKS[tid]["state"] = "done"
+            TASKS[tid]["progress"] = 100
+        except Exception as e:
+            TASKS[tid]["state"] = "error"
+            TASKS[tid]["msg"] = str(e)
+            jlog("task failed", kind, e)
+    threading.Thread(target=run, daemon=True).start()
+    return tid
+
+
+def copy_with_progress(src, dst, task, base=0, span=100):
+    total = max(1, os.path.getsize(src))
+    done = 0
+    with open(src, "rb") as fi, open(dst, "wb") as fo:
+        while True:
+            buf = fi.read(8 * 1024 * 1024)
+            if not buf:
+                break
+            fo.write(buf)
+            done += len(buf)
+            task["progress"] = int(base + span * done / total)
+    shutil.copystat(src, dst)
+
+
+def move_file(src, dst, task, base=0, span=100):
+    """Move across filesystems with progress (copy then delete), or rename if on the same one."""
+    Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(src, dst)
+        task["progress"] = int(base + span)
+        return
+    except OSError:
+        pass
+    copy_with_progress(src, dst, task, base, span)
+    os.remove(src)
+
+
+def remove_if_empty(d):
+    try:
+        d = Path(d)
+        for f in d.glob(".nosubs"):
+            f.unlink()
+        if d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
+    except Exception:
+        pass
+
+
+def clean_name(s):
+    s = s.replace(": ", " - ").replace(":", "-")
+    return re.sub(r'[\\/*?"<>|]', "", s).strip()
+
+
+def assign_episode(src, show_dir, show_name, season, episode):
+    src = safe_under(src, UNMATCHED, DONE_TV, UNIDENT, READY)
+    show_dir, show_name = clean_name(show_dir), clean_name(show_name)
+    season, episode = int(season), int(episode)
+    final_dir = READY / show_dir / f"Season {season:02d}"
+    final = final_dir / f"{show_name} S{season:02d}E{episode:02d}{src.suffix.lower()}"
+    if final.exists() or (TVSHOWS / show_dir / f"Season {season:02d}" / final.name).exists():
+        raise FileExistsError(f"{final.name} already exists in the pipeline or library")
+
+    def job(task):
+        stage = STAGING / uuid.uuid4().hex[:8]
+        stage.mkdir(parents=True, exist_ok=True)
+        tmp = stage / final.name
+        task["msg"] = f"copying to staging as {final.name}"
+        move_file(str(src), str(tmp), task, 0, 95)
+        final_dir.mkdir(parents=True, exist_ok=True)
+        os.rename(tmp, final)  # same filesystem -> instant, so Tdarr never sees a partial file
+        chown_tree(READY / show_dir)
+        shutil.rmtree(stage, ignore_errors=True)
+        remove_if_empty(src.parent)
+        task["msg"] = f"sent to Tdarr: {show_dir}/Season {season:02d}/{final.name}"
+        jlog("ASSIGNED", src, "->", final)
+    return start_task("assign", f"{src.name} → {final.name}", job)
+
+
+def retry_unmatched_folder(folder, show, season, year):
+    folder = safe_under(folder, UNMATCHED)
+    show = clean_name(show)
+    name = f"{show} S{int(season):02d}" + (f" ({year})" if year else "")
+    target = DONE_TV / name
+    if target.exists():
+        target = DONE_TV / f"{name} {time.strftime('%H%M%S')}"
+
+    def job(task):
+        stage = STAGING / uuid.uuid4().hex[:8] / target.name
+        stage.mkdir(parents=True, exist_ok=True)
+        vids = [Path(v["path"]) for v in list_videos(folder)]
+        for i, v in enumerate(vids):
+            task["msg"] = f"moving {v.name} ({i + 1}/{len(vids)})"
+            move_file(str(v), str(stage / v.name), task, 100 * i / len(vids), 100 / len(vids))
+        chown_tree(stage)
+        os.rename(stage, target)  # appears in the organiser inbox in one step
+        shutil.rmtree(stage.parent, ignore_errors=True)
+        remove_if_empty(folder)
+        task["msg"] = f"back in organiser inbox as '{target.name}' - it will retry within 5-10 min"
+    return start_task("retry", f"re-run matcher: {folder.name}", job)
+
+
+def retry_inbox_now(folder):
+    folder = safe_under(folder, DONE_TV)
+    m = folder / ".nosubs"
+    if m.exists():
+        m.unlink()
+    return {"ok": True, "msg": "Retry flag cleared - the organiser picks it up on its next 5-minute tick."}
+
+
+# ------------------------------------------------------------------ media info + HLS playback
+_probe_cache = {}
+
+
+def probe(path):
+    st = os.stat(path)
+    key = (path, st.st_size, st.st_mtime)
+    if key in _probe_cache:
+        return _probe_cache[key]
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "format=duration:stream=index,codec_type,codec_name,channels,width,height:stream_tags=language,title",
+                        "-of", "json", path], capture_output=True, text=True, timeout=60)
+    data = json.loads(r.stdout or "{}")
+    info = {"duration": float(data.get("format", {}).get("duration") or 0), "streams": data.get("streams", [])}
+    _probe_cache[key] = info
+    return info
+
+
+VAAPI_OK = None
+
+
+def vaapi_ok():
+    global VAAPI_OK
+    if VAAPI_OK is None:
+        if not os.path.exists(VAAPI_DEVICE):
+            VAAPI_OK = False
+        else:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-vaapi_device", VAAPI_DEVICE,
+                                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10", "-t", "1",
+                                "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-f", "null", "-"],
+                               capture_output=True, text=True, timeout=30)
+            VAAPI_OK = r.returncode == 0
+            jlog("VAAPI available:", VAAPI_OK, r.stderr.strip()[:200])
+    return VAAPI_OK
+
+
+PLAY = {}  # session id -> {"proc", "dir", "file", "start"}
+PLAY_LOCK = threading.Lock()
+
+
+def stop_play(sid=None):
+    with PLAY_LOCK:
+        for k in list(PLAY.keys()):
+            if sid and k != sid:
+                continue
+            s = PLAY.pop(k)
+            try:
+                s["proc"].kill()
+            except Exception:
+                pass
+            shutil.rmtree(s["dir"], ignore_errors=True)
+
+
+def start_play(path, t=0.0, audio=None):
+    path = str(safe_under(path, UNMATCHED, DONE_TV, UNIDENT, READY, DONE_MOV, WORK, RAW, MOVIES, TVSHOWS))
+    info = probe(path)
+    auds = [s for s in info["streams"] if s.get("codec_type") == "audio"]
+    if audio is None:
+        eng = [i for i, s in enumerate(auds) if (s.get("tags") or {}).get("language", "").startswith("en")]
+        audio = eng[0] if eng else 0
+    stop_play()  # one viewer at a time keeps the Ripper's load predictable
+    sid = uuid.uuid4().hex[:10]
+    d = HLS_ROOT / sid
+    d.mkdir(parents=True, exist_ok=True)
+    t = max(0.0, float(t))
+    cmd = ["nice", "-n", "5", "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if vaapi_ok():
+        cmd += ["-vaapi_device", VAAPI_DEVICE]
+    cmd += ["-ss", f"{t:.2f}", "-i", path, "-map", "0:v:0", "-map", f"0:a:{int(audio)}?", "-sn", "-dn"]
+    if vaapi_ok():
+        cmd += ["-vf", "scale=-2:'min(720,ih)',format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "24", "-g", "96"]
+    else:
+        cmd += ["-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-g", "96",
+                "-pix_fmt", "yuv420p"]
+    cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "160k",
+            "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event",
+            "-hls_segment_filename", str(d / "seg%05d.ts"), str(d / "index.m3u8")]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(d / "ffmpeg.log", "w"))
+    with PLAY_LOCK:
+        PLAY[sid] = {"proc": proc, "dir": d, "file": path, "start": t, "created": now()}
+    return {"sid": sid, "start": t, "duration": info["duration"], "audio": audio,
+            "audio_tracks": [{"i": i, "codec": s.get("codec_name"), "ch": s.get("channels"),
+                              "lang": (s.get("tags") or {}).get("language"), "title": (s.get("tags") or {}).get("title")}
+                             for i, s in enumerate(auds)],
+            "hw": bool(vaapi_ok())}
+
+
+def play_reaper():
+    while True:
+        time.sleep(60)
+        with PLAY_LOCK:
+            old = [k for k, s in PLAY.items() if now() - s.get("touched", s["created"]) > 300]
+        for k in old:
+            stop_play(k)
+
+
+# ------------------------------------------------------------------ TMDb + subtitles
+def tmdb(path, **params):
+    key = matcher_secrets()["tmdb"]
+    if not key:
+        raise RuntimeError("no TMDb key found in the matcher config")
+    params["api_key"] = key
+    return http_json(f"https://api.themoviedb.org/3{path}?{urllib.parse.urlencode(params)}")
+
+
+def parse_folder_guess(name):
+    """'Ted Lasso (2020) S03 20261126-0728' -> show, year, season."""
+    n = re.sub(r"\s\d{8}-\d{4}$", "", name)
+    y = re.search(r"\((\d{4})", n)
+    s = re.search(r"\bS(?:eason)?\s*0*(\d{1,2})\b", n, re.I)
+    show = re.sub(r"\(.*?\)", "", n[: s.start()] if s else n)
+    show = re.sub(r"[-_.]+", " ", show).strip()
+    return {"show": show, "year": y.group(1) if y else "", "season": int(s.group(1)) if s else 1}
+
+
+def srt_parse(text):
+    out = []
+    for block in re.split(r"\n\s*\n", text.replace("\r", "")):
+        lines = [l for l in block.strip().split("\n") if l.strip()]
+        tl = next((i for i, l in enumerate(lines) if "-->" in l), None)
+        if tl is None:
+            continue
+        m = re.findall(r"(\d+):(\d+):(\d+)[,.](\d+)", lines[tl])
+        if len(m) < 2:
+            continue
+        to_s = lambda h, mi, s, ms: int(h) * 3600 + int(mi) * 60 + int(s) + int(ms[:3].ljust(3, "0")) / 1000
+        txt = re.sub(r"<[^>]+>|\{[^}]+\}", "", " ".join(lines[tl + 1:])).strip()
+        if txt:
+            out.append({"s": round(to_s(*m[0]), 2), "e": round(to_s(*m[1]), 2), "t": txt})
+    return out
+
+
+def find_cached_sub(show, season, episode):
+    tag = f"S{int(season):02d}E{int(episode):02d}"
+    norm = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())
+    want = norm(show)
+    for f in SUB_CACHE.rglob(f"*{tag}*.srt"):
+        if want and want in norm(f.parent.name + f.name):
+            return f
+    return None
+
+
+_os_token = {"t": 0, "token": None, "base": "https://api.opensubtitles.com"}
+
+
+def opensubs_headers(auth=False):
+    s = matcher_secrets()
+    if not s["os_key"]:
+        raise RuntimeError("no OpenSubtitles API key found in the matcher config")
+    h = {"Api-Key": s["os_key"], "User-Agent": "RipperPipeline v1"}
+    if auth:
+        if not _os_token["token"] or now() - _os_token["t"] > 3600 * 12:
+            r = http_json(f"{_os_token['base']}/api/v1/login", "POST",
+                          {"username": s["os_user"], "password": s["os_pass"]}, h)
+            _os_token.update(t=now(), token=r.get("token"))
+            if r.get("base_url"):
+                _os_token["base"] = "https://" + r["base_url"].replace("https://", "")
+        h["Authorization"] = f"Bearer {_os_token['token']}"
+    return h
+
+
+def opensubs_fetch(tmdb_id, show, season, episode):
+    h = opensubs_headers()
+    q = urllib.parse.urlencode({"parent_tmdb_id": tmdb_id, "season_number": int(season),
+                                "episode_number": int(episode), "languages": "en"})
+    res = http_json(f"https://api.opensubtitles.com/api/v1/subtitles?{q}", headers=h)
+    cands = []
+    for d in res.get("data", []):
+        a = d.get("attributes", {})
+        for f in a.get("files", []):
+            cands.append((a.get("download_count", 0), f.get("file_id"), a.get("release")))
+    if not cands:
+        raise RuntimeError("OpenSubtitles has no English subtitles for this episode")
+    cands.sort(reverse=True)
+    _, file_id, release = cands[0]
+    link = http_json(f"{_os_token['base']}/api/v1/download", "POST", {"file_id": file_id}, opensubs_headers(auth=True))
+    with urllib.request.urlopen(link["link"], timeout=30) as r:
+        text = r.read().decode("utf-8", "replace")
+    dest_dir = SUB_CACHE / clean_name(show)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{clean_name(show)} - S{int(season):02d}E{int(episode):02d}.srt"
+    dest.write_text(text)
+    chown_tree(dest_dir)
+    return dest, release
+
+
+def get_subs(tmdb_id, show, season, episode):
+    f = find_cached_sub(show, season, episode)
+    src = "cache"
+    if not f:
+        f, rel = opensubs_fetch(tmdb_id, show, season, episode)
+        src = f"OpenSubtitles ({rel})"
+    return {"source": src, "file": str(f), "lines": srt_parse(Path(f).read_text("utf-8", "replace"))}
+
+
+def search_season_subs(tmdb_id, show, season, phrase):
+    """Find which episode(s) contain a line you heard."""
+    norm = lambda x: re.sub(r"[^a-z0-9 ]", "", x.lower())
+    words = norm(phrase).split()
+    if not words:
+        return []
+    eps = tmdb(f"/tv/{int(tmdb_id)}/season/{int(season)}").get("episodes", [])
+    hits = []
+    for e in eps:
+        n = e["episode_number"]
+        try:
+            subs = get_subs(tmdb_id, show, season, n)["lines"]
+        except Exception as ex:
+            hits.append({"episode": n, "name": e.get("name"), "error": str(ex), "matches": []})
+            continue
+        found = []
+        for i, l in enumerate(subs):
+            window = norm(" ".join(x["t"] for x in subs[i:i + 2]))
+            if all(w in window for w in words):
+                found.append({"s": l["s"], "t": l["t"]})
+        if found:
+            hits.append({"episode": n, "name": e.get("name"), "matches": found[:5]})
+    return hits
+
+
+# ------------------------------------------------------------------ title tidy (ARM's TMDb titles use dashes for spaces)
+TIDY_LOG = []
+_tidy_seen = set()
+_canon_cache = {}
+
+
+def tidy_note(msg):
+    TIDY_LOG.append({"t": now(), "msg": msg})
+    del TIDY_LOG[:-30]
+    jlog("TIDY", msg)
+
+
+def looks_dashed(name):
+    """ARM-style title: dashes where spaces should be, e.g. 'The-Monuments-Men'."""
+    return "-" in name and " " not in name.strip()
+
+
+def letters(x):
+    return re.sub(r"[^a-z0-9]", "", x.lower())
+
+
+def canonical_title(name, year="", kind="movie"):
+    """Look the title up on TMDb and return its real name, but only if it's clearly the same title."""
+    key = (name, year, kind)
+    if key in _canon_cache:
+        return _canon_cache[key]
+    query = re.sub(r"-+", " ", name).strip()
+    params = {"query": query}
+    if year:
+        params["year" if kind == "movie" else "first_air_date_year"] = year
+    try:
+        res = tmdb("/search/movie" if kind == "movie" else "/search/tv", **params).get("results", [])
+    except Exception as e:
+        jlog("TIDY lookup failed", name, e)
+        return None
+    out = None
+    for r in res[:5]:
+        real = r.get("title") or r.get("name") or ""
+        ry = (r.get("release_date") or r.get("first_air_date") or "")[:4]
+        if letters(real) == letters(name) and (not year or not ry or ry == str(year)):
+            out = clean_name(real)
+            break
+    _canon_cache[key] = out
+    return out
+
+
+def tidy_arm_titles():
+    """During ARM's manual wait, replace a dashed title with the real TMDb title."""
+    try:
+        jobs = arm_jobs(5).get("jobs", [])
+    except Exception:
+        return
+    for j in jobs:
+        jid, title = j.get("job_id"), str(j.get("title") or "")
+        if jid in _tidy_seen or not j.get("active") or "wait" not in str(j.get("status") or "").lower():
+            continue
+        if not looks_dashed(title):
+            continue
+        _tidy_seen.add(jid)
+        kind = "tv" if j.get("video_type") == "series" else "movie"
+        real = canonical_title(title, j.get("year") or "", kind)
+        if real and real != title:
+            try:
+                arm_set_title(jid, real, j.get("year") or "", j.get("video_type") or "movie")
+                tidy_note(f"ARM job #{jid}: '{title}' → '{real}'")
+            except Exception as e:
+                jlog("TIDY ARM update failed", e)
+
+
+FOLDER_RE = re.compile(r"^(?P<name>.+?) \((?P<year>\d{4})\)$")
+
+
+def tidy_library():
+    """Rename ARM-dashed movie folders/files in the library to their real titles."""
+    if not MOVIES.exists():
+        return
+    for d in MOVIES.iterdir():
+        m = FOLDER_RE.match(d.name)
+        if not d.is_dir() or not m or not looks_dashed(m["name"]):
+            continue
+        try:
+            newest = max([f.stat().st_mtime for f in d.iterdir()] + [d.stat().st_mtime])
+        except Exception:
+            continue
+        if now() - newest < setting("tidy_min_age_min") * 60:  # still being written by Tdarr
+            continue
+        real = canonical_title(m["name"], m["year"], "movie")
+        if not real or real == m["name"]:
+            continue
+        old_base, new_base = d.name, f"{real} ({m['year']})"
+        target = MOVIES / new_base
+        if target.exists():
+            tidy_note(f"skipped '{old_base}': '{new_base}' already exists")
+            _canon_cache[(m["name"], m["year"], "movie")] = None
+            continue
+        for f in d.iterdir():
+            if old_base in f.name:
+                f.rename(d / f.name.replace(old_base, new_base))
+        d.rename(target)
+        tidy_note(f"Movies: '{old_base}' → '{new_base}'")
+
+
+# ------------------------------------------------------------------ settings
+SETTINGS_FILE = Path(E("SETTINGS_FILE", "/mnt/scratch/pipeline-app/settings.json"))
+DEFAULTS = {
+    "auto_mainfeature_off": True, "notify_auto_mainfeature": False,
+    "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True,
+    "daily_digest": False, "daily_digest_hour": 21,
+    "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
+    "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
+    "disk_scratch_warn_gb": 100, "disk_nas_warn_pct": 90, "notify_disk": True,
+    "cpu_temp_warn_c": 90, "notify_temp": True,
+    "trash_days": 7,
+    "telegram_token": "", "telegram_chat": "",
+    "jellyfin_url": "http://10.10.1.8:8096", "jellyfin_public_url": "", "jellyfin_api_key": "",
+    "jellyfin_auto_scan": True,
+}
+SECRET_KEYS = {"telegram_token", "jellyfin_api_key"}
+_settings = None
+_settings_lock = threading.Lock()
+
+
+def settings():
+    global _settings
+    if _settings is None:
+        cfg = dict(DEFAULTS)
+        try:
+            cfg.update(json.loads(SETTINGS_FILE.read_text()))
+        except Exception:
+            pass
+        _settings = cfg
+    return _settings
+
+
+def setting(k):
+    return settings().get(k, DEFAULTS.get(k))
+
+
+def settings_public():
+    out = {}
+    for k, v in settings().items():
+        if k in SECRET_KEYS:
+            out[k] = ("••••" + str(v)[-4:]) if v else ""
+            out[k + "_set"] = bool(v)
+        else:
+            out[k] = v
+    return out
+
+
+def save_settings(new):
+    global _settings
+    with _settings_lock:
+        cfg = dict(settings())
+        for k, v in new.items():
+            if k not in DEFAULTS:
+                continue
+            if k in SECRET_KEYS and (v is None or str(v).startswith("••••")):
+                continue  # unchanged masked value
+            d = DEFAULTS[k]
+            if isinstance(d, bool):
+                v = v in (True, "true", "1", 1, "on")
+            elif isinstance(d, int):
+                v = int(float(v))
+            else:
+                v = str(v).strip()
+            cfg[k] = v
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, SETTINGS_FILE)
+        _settings = cfg
+    return settings_public()
+
+
+# ------------------------------------------------------------------ Telegram
+def tg(text):
+    tok, chat = setting("telegram_token"), setting("telegram_chat")
+    if not tok or not chat:
+        return False
+    try:
+        data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+        urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/sendMessage", data, timeout=15)
+        return True
+    except Exception as e:
+        jlog("telegram failed:", e)
+        return False
+
+
+_notified = {}
+
+
+def notify_once(key, text, active=True, enabled=True):
+    """Send once when a condition starts; reset when it clears."""
+    if not active:
+        _notified.pop(key, None)
+        return
+    if key in _notified:
+        return
+    _notified[key] = now()
+    if enabled:
+        tg(text)
+
+
+# ------------------------------------------------------------------ health (disk, CPU, memory)
+def cpu_temp():
+    best = None
+    for hw in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            name = Path(hw, "name").read_text().strip()
+        except Exception:
+            continue
+        temps = []
+        for f in glob.glob(f"{hw}/temp*_input"):
+            try:
+                label = Path(f.replace("_input", "_label")).read_text().strip() if os.path.exists(f.replace("_input", "_label")) else ""
+                temps.append((label, int(Path(f).read_text()) / 1000))
+            except Exception:
+                pass
+        if name in ("coretemp", "k10temp", "zenpower") and temps:
+            pkg = [t for l, t in temps if l.startswith(("Package", "Tctl", "Tdie"))]
+            return round(pkg[0] if pkg else max(t for _, t in temps), 1)
+        if temps:
+            best = max([best or 0] + [t for _, t in temps])
+    if best is None:
+        for z in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+            try:
+                best = max(best or 0, int(Path(z).read_text()) / 1000)
+            except Exception:
+                pass
+    return round(best, 1) if best else None
+
+
+def health():
+    def disk(path):
+        try:
+            u = shutil.disk_usage(path)
+            return {"path": path, "total": u.total, "free": u.free, "used_pct": round(100 * u.used / u.total, 1)}
+        except Exception as e:
+            return {"path": path, "error": str(e)}
+    mem = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, v = line.split(":", 1)
+            mem[k] = int(v.split()[0]) * 1024
+    except Exception:
+        pass
+    load = os.getloadavg()
+    up = float(Path("/proc/uptime").read_text().split()[0]) if os.path.exists("/proc/uptime") else None
+    return {"scratch": disk("/mnt/scratch"), "nas": disk("/mnt/media"), "cpu_temp": cpu_temp(),
+            "load": [round(x, 2) for x in load], "cores": os.cpu_count(),
+            "mem_total": mem.get("MemTotal"), "mem_avail": mem.get("MemAvailable"), "uptime": up}
+
+
+def health_alerts(h):
+    out = []
+    sc, nas = h["scratch"], h["nas"]
+    low_scratch = sc.get("free") is not None and sc["free"] < setting("disk_scratch_warn_gb") * 1e9
+    full_nas = nas.get("used_pct") is not None and nas["used_pct"] >= setting("disk_nas_warn_pct")
+    hot = h["cpu_temp"] is not None and h["cpu_temp"] >= setting("cpu_temp_warn_c")
+    if low_scratch:
+        out.append({"level": "error", "text": f"Scratch SSD low: {sc['free']/1e9:.0f} GB free – rips and encodes can fail", "tab": "overview"})
+    if full_nas:
+        out.append({"level": "error", "text": f"NAS {nas['used_pct']:.0f}% full", "tab": "overview"})
+    if hot:
+        out.append({"level": "warn", "text": f"Ripper CPU at {h['cpu_temp']:.0f} °C", "tab": "overview"})
+    errs_on = setting("notify_errors")
+    notify_once("disk_scratch", f"⚠️ Ripper scratch SSD is low: {sc.get('free', 0)/1e9:.0f} GB free", low_scratch, errs_on and setting("notify_disk"))
+    notify_once("disk_nas", f"⚠️ NAS is {nas.get('used_pct', 0):.0f}% full", full_nas, errs_on and setting("notify_disk"))
+    notify_once("cpu_hot", f"🌡 Ripper CPU is at {h['cpu_temp']} °C", hot, errs_on and setting("notify_temp"))
+    return out
+
+
+# ------------------------------------------------------------------ auto Main Feature OFF for TV discs
+_mf_done = set()
+
+
+def auto_mainfeature():
+    if not setting("auto_mainfeature_off"):
+        return
+    try:
+        jobs = arm_jobs(5).get("jobs", [])
+    except Exception:
+        return
+    for j in jobs:
+        jid = j.get("job_id")
+        if jid in _mf_done or not j.get("active") or "wait" not in str(j.get("status") or "").lower():
+            continue
+        if j.get("video_type") == "series" and j.get("mainfeature"):
+            _mf_done.add(jid)
+            try:
+                arm_set_mainfeature(jid, False)
+                tidy_note(f"ARM job #{jid} ({j.get('title')}): TV disc – Main Feature switched OFF")
+                if setting("notify_auto_mainfeature"):
+                    notify("info", f"📀 TV disc: {j.get('title')} – Main Feature switched OFF so every episode rips.")
+            except Exception as e:
+                jlog("auto mainfeature failed", e)
+
+
+# ------------------------------------------------------------------ cleanup finder + trash
+RIPS = Path("/mnt/media/_rips")
+NEW_ENC = re.compile(r" - (1080p|2160p)\.mkv$", re.I)
+
+
+def _size(p):
+    p = Path(p)
+    if p.is_file():
+        return p.stat().st_size
+    total = 0
+    for root, _, files in os.walk(p):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def cleanup_candidates():
+    cands = []
+    lib_new = {}  # normalized "title year" -> folder with a new encode
+    if MOVIES.exists():
+        for d in MOVIES.iterdir():
+            if not d.is_dir():
+                continue
+            try:
+                entries = list(d.iterdir())
+            except Exception:
+                continue
+            vids = [e for e in entries if e.is_file() and e.suffix.lower() in VIDEO_EXT]
+            new = [v for v in vids if NEW_ENC.search(v.name)]
+            m = FOLDER_RE.match(d.name)
+            if new and m:
+                lib_new[(letters(m["name"]), m["year"])] = d
+            if new:
+                new_stems = {v.stem for v in new}
+                for old in (v for v in vids if v not in new):
+                    stem = old.stem
+                    group = [old]
+                    if stem not in new_stems:  # same name as the new encode -> its sidecars belong to the new file too
+                        group += [e for e in entries
+                                  if e != old and e.name.startswith(stem + ".")
+                                  and not e.name.endswith(".nfo")
+                                  and not (e.is_file() and e.suffix.lower() in VIDEO_EXT)]
+                    assert not any(g in new for g in group)  # never touch a new encode
+                    cands.append({"kind": "old copy", "why": f"next to new encode {new[0].name}",
+                                  "paths": [str(g) for g in group], "label": f"Movies/{d.name}/{old.name}",
+                                  "size": sum(_size(g) for g in group),
+                                  "keep": [str(sorted(new, key=lambda v: "2160p" not in v.name)[0])], "old_video": str(old)})
+        # same movie in a second folder with a slightly different year and no new encode
+        for d in MOVIES.iterdir():
+            m = FOLDER_RE.match(d.name)
+            if not d.is_dir() or not m or (letters(m["name"]), m["year"]) in lib_new:
+                continue
+            for dy in (-1, 1):
+                twin = lib_new.get((letters(m["name"]), str(int(m["year"]) + dy)))
+                if twin:
+                    cands.append({"kind": "duplicate folder", "why": f"same title as {twin.name} (new encode)",
+                                  "paths": [str(d)], "label": f"Movies/{d.name}", "size": _size(d),
+                                  "keep": [str(newest_encode(twin) or "")], "old_video": biggest_video(d)})
+    # backlog sources that are already encoded into the library
+    src_movies = RIPS / "movies"
+    if src_movies.exists():
+        for d in src_movies.iterdir():
+            m = FOLDER_RE.match(d.name)
+            if d.is_dir() and m:
+                key = (letters(m["name"]), m["year"])
+                if key in lib_new:
+                    cands.append({"kind": "encoded source", "why": f"already in library as {lib_new[key].name}",
+                                  "paths": [str(d)], "label": f"_rips/movies/{d.name}", "size": _size(d),
+                                  "keep": [str(newest_encode(lib_new[key]) or "")], "old_video": biggest_video(d)})
+    src_tv = RIPS / "tv"
+    if src_tv.exists() and TVSHOWS.exists():
+        have = {f.name.lower(): f for f in TVSHOWS.glob("*/Season */*") if f.suffix.lower() in VIDEO_EXT}
+        for d in src_tv.iterdir():
+            vids = list_videos(d) if d.is_dir() else []
+            names = [Path(v["path"]).name.lower() for v in vids]
+            if vids and all(n in have for n in names):
+                cands.append({"kind": "encoded source", "why": f"all {len(vids)} episodes are in TV Shows",
+                              "paths": [str(d)], "label": f"_rips/tv/{d.name}", "size": _size(d),
+                              "keep": [str(have[n]) for n in names], "old_video": None,
+                              "pairs": [[v["path"], str(have[Path(v["path"]).name.lower()])] for v in vids]})
+    for c in cands:
+        c["id"] = hashlib.sha1("|".join(c["paths"]).encode()).hexdigest()[:12]
+    return cands
+
+
+def newest_encode(folder):
+    vids = [v for v in Path(folder).iterdir() if v.is_file() and NEW_ENC.search(v.name)]
+    return sorted(vids, key=lambda v: "2160p" not in v.name)[0] if vids else None
+
+
+def biggest_video(folder):
+    vids = [v for v in Path(folder).rglob("*") if v.is_file() and v.suffix.lower() in VIDEO_EXT]
+    return str(max(vids, key=lambda v: v.stat().st_size)) if vids else None
+
+
+def verify_replacement(new_path, old_path=None):
+    """Is the file we're keeping really there, playable, and as long as the one we're deleting?"""
+    r = {"keep": new_path, "ok": False, "problems": []}
+    if not new_path or not os.path.isfile(new_path):
+        r["problems"].append("replacement file is missing")
+        return r
+    r["keep_size"] = os.path.getsize(new_path)
+    try:
+        info = probe(new_path)
+    except Exception as e:
+        r["problems"].append(f"replacement won't open: {e}")
+        return r
+    r["keep_dur"] = round(info["duration"], 1)
+    if not any(x.get("codec_type") == "video" for x in info["streams"]):
+        r["problems"].append("replacement has no video track")
+    if not any(x.get("codec_type") == "audio" for x in info["streams"]):
+        r["problems"].append("replacement has no audio track")
+    if r["keep_size"] < float(E("MIN_KEEP_BYTES", "50e6")):
+        r["problems"].append("replacement is suspiciously small")
+    if old_path and os.path.isfile(old_path):
+        try:
+            od = probe(old_path)["duration"]
+            r["old_dur"] = round(od, 1)
+            if od and abs(od - info["duration"]) > max(60, od * 0.02):
+                r["problems"].append(f"length differs: new {info['duration']/60:.0f} min vs old {od/60:.0f} min")
+        except Exception:
+            pass
+    r["ok"] = not r["problems"]
+    return r
+
+
+def verify_candidate(c):
+    if c.get("pairs"):
+        res = [verify_replacement(new, old) for old, new in c["pairs"]]
+        bad = [r for r in res if not r["ok"]]
+        return {"ok": not bad, "keep": f"{len(res)} episodes in TV Shows",
+                "problems": [f"{Path(r['keep']).name}: {'; '.join(r['problems'])}" for r in bad][:5]}
+    keep = (c.get("keep") or [None])[0]
+    return verify_replacement(keep, c.get("old_video"))
+
+
+def cleanup_with_checks():
+    out = cleanup_candidates()
+    for c in out:
+        try:
+            c["check"] = verify_candidate(c)
+        except Exception as e:
+            c["check"] = {"ok": False, "problems": [str(e)]}
+    return out
+
+
+def trash_checked(ids, force=False):
+    cands = {c["id"]: c for c in cleanup_candidates()}
+    moved, errors, blocked = 0, [], []
+    for i in ids:
+        c = cands.get(i)
+        if not c:
+            continue
+        chk = verify_candidate(c)
+        if not chk["ok"] and not force:
+            blocked.append(f"{c['label']}: {'; '.join(chk['problems'])}")
+            continue
+        n, errs = move_to_trash(c["paths"])
+        errors += errs
+        if n:
+            moved += n
+            record("trashed", c["label"], json.dumps({"kind": c["kind"], "why": c["why"], "keep": chk.get("keep"),
+                                                       "keep_dur": chk.get("keep_dur"), "old_dur": chk.get("old_dur"),
+                                                       "verified": chk["ok"], "problems": chk.get("problems")}),
+                   round(c["size"] / 1e9, 2), None)
+    return moved, errors, blocked
+
+
+def deletion_log(limit=200):
+    con = hist_db()
+    rows = con.execute("SELECT ts,kind,title,detail,size_before FROM events WHERE kind IN ('trashed','purged') "
+                       "ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+    con.close()
+    out = []
+    for ts, kind, title, detail, size in rows:
+        try:
+            d = json.loads(detail or "{}")
+        except Exception:
+            d = {"note": detail}
+        keep = d.get("keep")
+        out.append({"ts": ts, "kind": kind, "label": title, "size_gb": size, **d,
+                    "keep_exists_now": bool(keep and os.path.exists(keep)) if keep and keep.startswith("/") else None})
+    return out
+
+
+MEDIA_ROOT = Path("/mnt/media")
+TRASH_NAME = "_trash"
+
+
+def trash_root_for(src):
+    """Trash lives inside the same top-level folder (= same NAS dataset), so moves stay instant."""
+    top = Path(src).relative_to(MEDIA_ROOT).parts[0]
+    root = MEDIA_ROOT / top / TRASH_NAME
+    root.mkdir(parents=True, exist_ok=True)
+    ign = root / ".ignore"  # Jellyfin skips folders containing .ignore
+    if not ign.exists():
+        ign.write_text("Ripper Pipeline trash - ignored by Jellyfin\n")
+    return root, top
+
+
+def trash_roots():
+    return [d for d in MEDIA_ROOT.glob(f"*/{TRASH_NAME}") if d.is_dir()]
+
+
+def move_to_trash(paths):
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    moved, errors = 0, []
+    for p in paths:
+        name = Path(p).name
+        try:
+            src = safe_under(p, MOVIES, TVSHOWS, RIPS)
+            root, top = trash_root_for(src)
+            dst = root / stamp / src.relative_to(MEDIA_ROOT / top)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(src, dst)
+            moved += 1
+        except (OSError, PermissionError, ValueError) as e:
+            errors.append(f"{name}: {getattr(e, 'strerror', None) or e}")
+    for root in trash_roots():  # drop empty stamp folders left by failures
+        sd = root / stamp
+        if sd.exists() and not any(f.is_file() for f in sd.rglob("*")):
+            shutil.rmtree(sd, ignore_errors=True)
+    return moved, errors
+
+
+def trash_list():
+    out = []
+    for root in trash_roots():
+        area = root.parent.name
+        for d in sorted((x for x in root.iterdir() if x.is_dir()), reverse=True):
+            out.append({"name": f"{area} · {d.name}", "size": _size(d),
+                        "items": [f"{area}/{x.relative_to(d)}" for x in d.glob("*")][:20]})
+    return sorted(out, key=lambda x: x["name"].split(" · ")[-1], reverse=True)
+
+
+def empty_trash(older_than_days=None):
+    n = 0
+    for root in trash_roots():
+        for d in root.iterdir():
+            if not d.is_dir():
+                continue
+            if older_than_days is not None:
+                try:
+                    t = time.mktime(time.strptime(d.name, "%Y%m%d-%H%M%S"))
+                except ValueError:
+                    continue
+                if now() - t < older_than_days * 86400:
+                    continue
+            items = [str(x.relative_to(d)) for x in d.rglob("*") if x.is_file() and x.suffix.lower() in VIDEO_EXT]
+            shutil.rmtree(d, ignore_errors=True)
+            n += 1
+            try:
+                record("purged", f"{root.parent.name}/_trash/{d.name}", json.dumps({"files": items[:50]}))
+            except Exception:
+                pass
+    return n
+
+
+# ------------------------------------------------------------------ Tdarr controls
+def tdarr_requeue(files):
+    ok, errs = 0, []
+    for f in files:
+        try:
+            tdarr("FileJSONDB", "update", {"docID": f, "obj": {"TranscodeDecisionMaker": "Queued"}})
+            ok += 1
+        except Exception as e:
+            errs.append(f"{base_name(f)}: {e}")
+    _tdarr_cache["t"] = 0
+    return {"ok": not errs, "requeued": ok, "errors": errs}
+
+
+def tdarr_bump(f):
+    tdarr("FileJSONDB", "update", {"docID": f, "obj": {"bumped": int(now() * 1000)}})
+    _tdarr_cache["t"] = 0
+    return {"ok": True}
+
+
+def tdarr_pause(node_id, paused):
+    h = {"x-api-key": TDARR_KEY} if TDARR_KEY else {}
+    http_json(f"{TDARR_URL}/api/v2/update-node", "POST",
+              {"data": {"nodeID": node_id, "nodeUpdates": {"nodePaused": bool(paused)}}}, h)
+    _tdarr_cache["t"] = 0
+    return {"ok": True}
+
+
+def base_name(p):
+    return str(p).rsplit("/", 1)[-1]
+
+
+# ------------------------------------------------------------------ Jellyfin
+_jf = {"last_scan": 0, "pending": False, "seen_recent": None}
+
+
+def jellyfin(path, method="GET", params=None, raw=False):
+    url, key = setting("jellyfin_url").rstrip("/"), setting("jellyfin_api_key")
+    if not url or not key:
+        raise RuntimeError("Jellyfin URL / API key not set (Settings tab)")
+    q = ("?" + urllib.parse.urlencode(params)) if params else ""
+    req = urllib.request.Request(f"{url}{path}{q}", method=method, data=b"" if method == "POST" else None,
+                                 headers={"Authorization": f'MediaBrowser Token="{key}"',  # Jellyfin 10.11+
+                                          "X-Emby-Token": key, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        body = r.read()
+        if raw:
+            return body, r.headers.get("Content-Type", "image/jpeg")
+        return json.loads(body) if body else None
+
+
+def jellyfin_scan(reason=""):
+    jellyfin("/Library/Refresh", "POST")
+    _jf["last_scan"] = now()
+    _jf["pending"] = False
+    tidy_note("Jellyfin library scan started" + (f" ({reason})" if reason else ""))
+
+
+def jellyfin_recent():
+    r = jellyfin("/Items", params={"Recursive": "true", "SortBy": "DateCreated", "SortOrder": "Descending",
+                                   "IncludeItemTypes": "Movie,Episode", "Limit": 12,
+                                   "Fields": "DateCreated,ProductionYear"})
+    pub = (setting("jellyfin_public_url") or setting("jellyfin_url")).rstrip("/")
+    return [{"id": i["Id"], "name": i.get("Name"), "series": i.get("SeriesName"), "season": i.get("ParentIndexNumber"),
+             "episode": i.get("IndexNumber"), "year": i.get("ProductionYear"), "type": i.get("Type"),
+             "added": i.get("DateCreated"), "link": f"{pub}/web/#/details?id={i['Id']}"}
+            for i in (r or {}).get("Items", [])]
+
+
+def jellyfin_watch():
+    """Ask Jellyfin to scan shortly after new encodes land."""
+    if not setting("jellyfin_auto_scan") or not setting("jellyfin_api_key"):
+        return
+    td = _tdarr_cache.get("data") or {}
+    recent = {x["file"] for x in td.get("recent", [])}
+    if _jf["seen_recent"] is None:
+        _jf["seen_recent"] = recent
+        return
+    if recent - _jf["seen_recent"]:
+        _jf["pending"] = True
+        _jf["seen_recent"] = recent
+    if _jf["pending"] and now() - _jf["last_scan"] > 300:
+        try:
+            jellyfin_scan("new encodes")
+        except Exception as e:
+            jlog("jellyfin scan failed", e)
+            _jf["pending"] = False
+
+
+# ------------------------------------------------------------------ "where is it?" search
+def where_is(q):
+    want = letters(q)
+    if len(want) < 2:
+        return []
+    hits = []
+
+    def add(stage, label, path="", t=None, extra=""):
+        hits.append({"stage": stage, "label": label, "path": path, "t": t, "extra": extra})
+    for j in arm_jobs(60).get("jobs", []):
+        if want in letters(f"{j.get('title')} {j.get('label')}"):
+            add("ARM job", f"#{j['job_id']} {j.get('title')} ({j.get('year') or '?'})", "", None,
+                f"{j.get('status')} · {j.get('video_type')} · {str(j.get('start_time') or '')[:16]}")
+    for key, label, root in STAGES:
+        for v in list_videos(root):
+            if want in letters(v["rel"]):
+                add(label, v["rel"], v["path"], v["mtime"])
+    for r in organiser_runs(200):
+        if want in letters(r["title"]):
+            add("TV organiser", r["title"], "", None, f"{r['start']} · {len(r['matched'])} matched, {len(r['unmatched'])} unmatched")
+    td = _tdarr_cache.get("data") or tdarr_status()
+    for group, name in (("workers", "Encoding now"), ("queue", "Tdarr queue"), ("errors", "Tdarr error"), ("recent", "Tdarr finished")):
+        for w in td.get(group, []):
+            if want in letters(str(w.get("file"))):
+                add(name, base_name(w.get("file")), str(w.get("file")), None,
+                    f"{round(w['percentage'])}%" if w.get("percentage") is not None else str(w.get("status") or ""))
+    for root, label in ((MOVIES, "Movies"), (TVSHOWS, "TV Shows")):
+        if root.exists():
+            for d in root.iterdir():
+                if want in letters(d.name):
+                    vids = list_videos(d)
+                    add(f"In library – {label}", d.name, str(d), max([v["mtime"] for v in vids] or [d.stat().st_mtime]),
+                        f"{len(vids)} video file(s)")
+    for d in (RIPS / "movies", RIPS / "tv"):
+        if d.exists():
+            for x in d.iterdir():
+                if want in letters(x.name):
+                    add("Backlog source (_rips)", x.name, str(x), x.stat().st_mtime)
+    return hits[:80]
+
+
+# ------------------------------------------------------------------ history database (survives restarts)
+HISTORY_DB = Path(E("HISTORY_DB", "/mnt/scratch/pipeline-app/history.db"))
+_hist_lock = threading.Lock()
+
+
+def hist_db():
+    HISTORY_DB.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(HISTORY_DB, timeout=10)
+    con.execute("""CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, title TEXT,
+                   detail TEXT, size_before REAL, size_after REAL)""")
+    con.execute("CREATE INDEX IF NOT EXISTS ev_ts ON events(ts)")
+    con.execute("""CREATE TABLE IF NOT EXISTS speed(cls TEXT PRIMARY KEY, fps REAL, n INTEGER)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS extras(job_id INTEGER PRIMARY KEY, title TEXT, year TEXT, folder TEXT,
+                   state TEXT, created REAL, data TEXT)""")
+    return con
+
+
+def record(kind, title, detail="", before=None, after=None):
+    with _hist_lock:
+        con = hist_db()
+        con.execute("INSERT INTO events(ts,kind,title,detail,size_before,size_after) VALUES(?,?,?,?,?,?)",
+                    (now(), kind, title, detail, before, after))
+        con.commit()
+        con.close()
+
+
+def history(limit=60, since=None):
+    con = hist_db()
+    q = "SELECT ts,kind,title,detail,size_before,size_after FROM events"
+    rows = con.execute(q + (" WHERE ts>=? ORDER BY ts DESC LIMIT ?" if since else " ORDER BY ts DESC LIMIT ?"),
+                       ((since, limit) if since else (limit,))).fetchall()
+    con.close()
+    return [dict(zip(("ts", "kind", "title", "detail", "before", "after"), r)) for r in rows]
+
+
+def stats(days=7):
+    since = now() - days * 86400
+    con = hist_db()
+    rows = con.execute("SELECT kind, COUNT(*), SUM(COALESCE(size_before,0)-COALESCE(size_after,0)) FROM events "
+                       "WHERE ts>=? GROUP BY kind", (since,)).fetchall()
+    per_day = con.execute("SELECT date(ts,'unixepoch','localtime') d, COUNT(*) FROM events WHERE kind='encoded' "
+                          "AND ts>=? GROUP BY d ORDER BY d", (since,)).fetchall()
+    total_saved = con.execute("SELECT SUM(COALESCE(size_before,0)-COALESCE(size_after,0)) FROM events "
+                              "WHERE kind='encoded'").fetchone()[0] or 0
+    con.close()
+    by = {k: {"count": c, "saved_gb": round(sv or 0, 1)} for k, c, sv in rows}
+    return {"days": days, "by_kind": by, "encodes_per_day": per_day, "total_saved_gb": round(total_saved, 1)}
+
+
+# ------------------------------------------------------------------ notifications: the app is the only sender
+def notify(kind, text):
+    """kind: 'error' | 'ready' | 'info'. Respects the user's notification switches."""
+    if kind == "error" and not setting("notify_errors"):
+        return
+    if kind == "ready" and not setting("notify_ready"):
+        return
+    if kind == "info" and not setting("notify_info"):
+        return
+    tg(text)
+
+
+def group_key(path):
+    """What a finished file belongs to, for one 'Ready' message per title."""
+    p = "/" + str(path).lstrip("/")
+    m = re.search(r"/([^/]+)/Season (\d+)/", p)
+    if m:
+        return f"tv|{m.group(1)}|{int(m.group(2))}", f"{m.group(1)} – Season {int(m.group(2))}"
+    m = re.search(r"/([^/]+ \(\d{4}\))/[^/]+$", p)
+    if m:
+        name = m.group(1)
+        fm = FOLDER_RE.match(name)
+        if fm and looks_dashed(fm["name"]):
+            name = f"{fm['name'].replace('-', ' ').strip()} ({fm['year']})"
+        q = re.search(r" - (2160p|1080p)\.mkv$", p)
+        return f"movie|{m.group(1)}", name + (f" · {q.group(1)}" if q else "")
+    return f"other|{base_name(p)}", base_name(p)
+
+
+_W = {"init": False, "arm": {}, "td_err": set(), "td_ok": set(), "groups": {}, "pending_src": {},
+      "org_pos": 0, "dup_done": set(), "digest_day": None}
+
+
+def watch_events():
+    """Turn changes in ARM / organiser / Tdarr into history rows and (few) notifications."""
+    first = not _W["init"]
+    # --- ARM jobs
+    for j in arm_jobs(10).get("jobs", []):
+        jid, st = j["job_id"], (j.get("status") or "").lower()
+        prev = _W["arm"].get(jid)
+        _W["arm"][jid] = st
+        if first or prev == st:
+            continue
+        title = f"{j.get('title') or j.get('label')}" + (f" ({j['year']})" if j.get("year") else "")
+        if st in ("fail", "failed") and "pipeline app" not in str(j.get("errors") or ""):
+            record("rip_failed", title, str(j.get("errors") or ""))
+            notify("error", f"❌ Rip failed: {title}\n{(j.get('errors') or 'see ARM log')[:200]}")
+        elif st == "success":
+            record("ripped", title, j.get("video_type") or "")
+        if "wait" in st:
+            check_duplicate(j)
+    # --- organiser log (new lines only)
+    try:
+        size = TVLOG.stat().st_size
+    except FileNotFoundError:
+        size = 0
+    if first or size < _W["org_pos"]:
+        _W["org_pos"] = size
+    elif size > _W["org_pos"]:
+        with open(TVLOG, "rb") as f:
+            f.seek(_W["org_pos"])
+            new = f.read().decode("utf-8", "replace").splitlines()
+        _W["org_pos"] = size
+        unmatched, title = 0, None
+        for line in new:
+            m = LOGLINE.match(line)
+            if not m:
+                continue
+            kind, rest = m.group(2), m.group(3)
+            if kind == "START":
+                title = rest.split("->")[-1].split("(TMDb")[0].strip()
+            elif kind == "UNMATCHED":
+                unmatched += 1
+            elif kind == "DONE":
+                record("organised", rest, f"{unmatched} unmatched")
+                if unmatched:
+                    notify("error", f"⚠️ {unmatched} episode(s) of {rest} couldn't be identified – open Unmatched in the app")
+                unmatched = 0
+            elif kind in ("ERROR", "TIMEOUT"):
+                record("organiser_error", title or "TV organiser", rest)
+                notify("error", f"❌ TV organiser: {rest[:200]}")
+            elif kind == "WAITING":
+                notify_once("org_wait|" + rest[:80], f"⏸ TV organiser waiting: {rest[:200]}", True, setting("notify_errors"))
+    # --- Tdarr
+    td = tdarr_status()
+    for w in td.get("workers", []):
+        if w.get("file"):
+            _W["pending_src"][w["file"]] = {"src": w.get("src_gb"), "out": w.get("output")}
+        if w.get("fps"):
+            try:
+                learn_speed("4k" if "2160p" in str(w.get("output") or "") else "hd", float(w["fps"]))
+            except (TypeError, ValueError):
+                pass
+    errs = {e["file"] for e in td.get("errors", [])}
+    oks = {r["file"]: r for r in td.get("recent", [])}
+    if td.get("error"):
+        pass  # Tdarr unreachable – don't treat as changes
+    elif first or not _W.get("td_seeded"):
+        _W["td_err"], _W["td_ok"], _W["td_seeded"] = errs, set(oks), True
+    else:
+        for f in errs - _W["td_err"]:
+            record("encode_failed", base_name(f), f)
+            notify("error", f"❌ Encode failed: {base_name(f)}\nRequeue it from the Tdarr tab.")
+        for f in set(oks) - _W["td_ok"]:
+            info = _W["pending_src"].pop(f, {}) or {}
+            out = info.get("out")
+            before = info.get("src") or oks[f].get("size_gb")
+            after = None
+            if out:
+                try:
+                    after = round(os.path.getsize(Path("/mnt/media") / out) / 1e9, 2)
+                except OSError:
+                    pass
+            record("encoded", base_name(out or f), out or f, before, after)
+            key, label = group_key(out or f)
+            g = _W["groups"].setdefault(key, {"label": label, "files": 0, "last": 0, "saved": 0.0, "match": key.split("|")[1]})
+            g["files"] += 1
+            g["last"] = now()
+            if before and after:
+                g["saved"] += before - after
+        _W["td_err"], _W["td_ok"] = errs, set(oks)
+    # one "Ready" per title once nothing more of it is queued/encoding and it's been quiet for 10 min
+    busy = " ".join(str(x.get("file")) for x in td.get("queue", []) + td.get("workers", []))
+    busy += " " + " ".join(str(p) for p in list_videos(READY))
+    for key, g in list(_W["groups"].items()):
+        still_busy = letters(g["match"])[:12] in letters(busy)
+        if now() - g["last"] < 600 or (still_busy and now() - g["last"] < 6 * 3600):
+            continue
+        extra = f" ({g['files']} episodes)" if key.startswith("tv|") and g["files"] > 1 else ""
+        saved = f" · saved {g['saved']:.1f} GB" if g["saved"] > 0.5 else ""
+        notify("ready", f"✅ Ready in Jellyfin: {g['label']}{extra}{saved}")
+        del _W["groups"][key]
+    _W["init"] = True
+    maybe_digest()
+
+
+# ------------------------------------------------------------------ "you already have this" check
+def library_match(title, year):
+    """Find an existing Movies folder for this title (exact title, year ±1)."""
+    if not MOVIES.exists():
+        return None
+    want = letters(re.sub(r"-+", " ", title or ""))
+    for d in MOVIES.iterdir():
+        m = FOLDER_RE.match(d.name)
+        if d.is_dir() and m and letters(m["name"]) == want and (not year or abs(int(m["year"]) - int(year)) <= 1):
+            vids = [v for v in d.iterdir() if v.is_file() and v.suffix.lower() in VIDEO_EXT]
+            q = sorted({x.group(1) for v in vids for x in [re.search(r" - (2160p|1080p)\.mkv$", v.name)] if x})
+            return {"folder": d.name, "files": len(vids), "quality": q or ["older copy"]}
+    return None
+
+
+def check_duplicate(j):
+    if j["job_id"] in _W["dup_done"] or j.get("video_type") == "series":
+        return
+    _W["dup_done"].add(j["job_id"])
+    yr = str(j.get("year") or "")[:4]
+    hit = library_match(j.get("title"), yr if yr.isdigit() else "")
+    if hit:
+        j_q = "4K" if "uhd" in str(j.get("disctype") or "").lower() or "4k" in str(j.get("label") or "").lower() else ""
+        tidy_note(f"Already in library: {hit['folder']} ({', '.join(hit['quality'])})")
+        if setting("notify_duplicate"):
+            tg(f"📀 Already in your library: {hit['folder']} ({', '.join(hit['quality'])}).\n"
+               f"Abandon the rip in the app if you don't need {('a ' + j_q + ' ') if j_q else 'another '}copy.")
+
+
+def enrich_jobs(jobs):
+    for j in jobs:
+        try:
+            x = extras_get(j["job_id"])
+            j["extras"] = x["state"] if x else None
+            j["duplicate"] = duplicate_info(j) if j.get("active") and not x else None
+        except Exception:
+            pass
+    return jobs
+
+
+def duplicate_info(j):
+    yr = str(j.get("year") or "")[:4]
+    if j.get("video_type") == "series":
+        return None
+    return library_match(j.get("title"), yr if yr.isdigit() else "")
+
+
+# ------------------------------------------------------------------ queue finish estimate
+DEFAULT_FPS = {"hd": 28.0, "4k": 5.0}
+
+
+def learn_speed(cls, fps):
+    with _hist_lock:
+        con = hist_db()
+        r = con.execute("SELECT fps,n FROM speed WHERE cls=?", (cls,)).fetchone()
+        if r:
+            n = min(r[1] + 1, 200)
+            con.execute("UPDATE speed SET fps=?, n=? WHERE cls=?", (r[0] + (fps - r[0]) / n, n, cls))
+        else:
+            con.execute("INSERT INTO speed VALUES(?,?,1)", (cls, fps))
+        con.commit()
+        con.close()
+
+
+def speeds():
+    con = hist_db()
+    out = dict(DEFAULT_FPS)
+    out.update({c: f for c, f in con.execute("SELECT cls,fps FROM speed")})
+    con.close()
+    return out
+
+
+def _eta_secs(s):
+    try:
+        parts = [int(x) for x in str(s).split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0)
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    except Exception:
+        return 0
+
+
+def queue_eta(td=None):
+    td = td or tdarr_status()
+    sp = speeds()
+    secs, unknown = 0, 0
+    for w in td.get("workers", []):
+        secs += _eta_secs(w.get("eta"))
+    for q in td.get("queue", []):
+        if not q.get("duration"):
+            unknown += 1
+            continue
+        cls = "4k" if (q.get("height") or 0) >= 1600 else "hd"
+        secs += q["duration"] * 23.976 / sp[cls]
+    if unknown:  # assume an average 1080p movie for items without probe data
+        secs += unknown * 7200 * 23.976 / sp["hd"]
+    return {"seconds": int(secs), "finish": now() + secs if secs else None, "items": len(td.get("queue", [])) + len(td.get("workers", [])),
+            "unknown": unknown, "fps": {k: round(v, 1) for k, v in sp.items()}}
+
+
+# ------------------------------------------------------------------ daily digest
+def maybe_digest():
+    if not setting("daily_digest"):
+        return
+    lt = time.localtime()
+    day = time.strftime("%Y-%m-%d", lt)
+    if lt.tm_hour != int(setting("daily_digest_hour")) or _W["digest_day"] == day:
+        return
+    _W["digest_day"] = day
+    since = now() - 86400
+    ev = history(500, since)
+    c = lambda k: sum(1 for e in ev if e["kind"] == k)
+    saved = sum((e["before"] or 0) - (e["after"] or 0) for e in ev if e["kind"] == "encoded")
+    un = sum(1 for _ in list_videos(UNMATCHED))
+    td = _tdarr_cache.get("data") or {}
+    eta = queue_eta(td) if td else None
+    h = health()
+    lines = [f"📊 Ripper – last 24 h",
+             f"• {c('ripped')} disc(s) ripped, {c('encoded')} encode(s) done" + (f", {saved:.0f} GB saved" if saved > 1 else ""),
+             f"• Queue: {len(td.get('queue', []))} waiting" + (f", done ≈ {time.strftime('%a %H:%M', time.localtime(eta['finish']))}" if eta and eta.get('finish') else "")]
+    problems = c("rip_failed") + c("encode_failed")
+    lines.append(f"• Needs you: {un} unmatched, {problems} failure(s)" if (un or problems) else "• Nothing needs you 👍")
+    if h["scratch"].get("free"):
+        lines.append(f"• Scratch {h['scratch']['free']/1e9:.0f} GB free · NAS {h['nas'].get('used_pct', 0):.0f}% full")
+    tg("\n".join(lines))
+
+
+# ------------------------------------------------------------------ one-click update (upload a new tarball)
+APP_DIR = Path(__file__).resolve().parent
+APP_VERSION = (APP_DIR / "VERSION").read_text().strip() if (APP_DIR / "VERSION").exists() else "?"
+UPD_DIR = Path("/mnt/scratch/pipeline-app/updates")
+SELF_CONTAINER = E("SELF_CONTAINER", "pipeline")
+
+
+def app_dir_is_mounted():
+    try:
+        for line in open("/proc/self/mountinfo"):
+            if line.split()[4] == str(APP_DIR):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _safe_members(tf):
+    for m in tf.getmembers():
+        n = m.name
+        if n.startswith("/") or ".." in Path(n).parts or not (m.isfile() or m.isdir()):
+            raise ValueError(f"refusing odd entry in archive: {n}")
+    return tf.getmembers()
+
+
+def install_update(blob):
+    import tarfile, io, py_compile
+    if not app_dir_is_mounted():
+        raise RuntimeError("The app folder isn't mounted from the Ripper yet – do the one-time compose change "
+                           "(see README: '- ./pipeline-app/app:/app'), then uploads work.")
+    UPD_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    work = UPD_DIR / f"new-{stamp}"
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
+        _safe_members(tf)
+        tf.extractall(work)
+    roots = [p for p in work.rglob("server.py") if p.parent.name == "app"]
+    if not roots:
+        shutil.rmtree(work, ignore_errors=True)
+        raise ValueError("That isn't a pipeline-app tarball (no app/server.py inside)")
+    new_app = roots[0].parent
+    try:
+        py_compile.compile(str(new_app / "server.py"), doraise=True)
+    except py_compile.PyCompileError as e:
+        shutil.rmtree(work, ignore_errors=True)
+        raise ValueError(f"New version doesn't compile: {e.msg[:300]}")
+    new_ver = (new_app / "VERSION").read_text().strip() if (new_app / "VERSION").exists() else "?"
+    # does the container itself need rebuilding? (new system packages)
+    rebuild = False
+    nd, od = new_app.parent / "Dockerfile", Path("/image.Dockerfile")
+    if nd.exists() and od.exists() and nd.read_bytes() != od.read_bytes():
+        rebuild = True
+    # keep a rollback copy of what's running now
+    backup = UPD_DIR / f"rollback-{stamp}-v{APP_VERSION}"
+    shutil.copytree(APP_DIR, backup)
+    for old in sorted(UPD_DIR.glob("rollback-*"))[:-5]:
+        shutil.rmtree(old, ignore_errors=True)
+    # copy new files over the mounted folder (contents, so the bind mount stays valid)
+    for src in new_app.rglob("*"):
+        dst = APP_DIR / src.relative_to(new_app)
+        if src.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    # also refresh the build files next to the app folder when we can see them
+    for extra in ("Dockerfile", "README.md", "compose-snippet.yml"):
+        if (new_app.parent / extra).exists() and (APP_DIR.parent / extra).parent.exists():
+            try:
+                shutil.copy2(new_app.parent / extra, APP_DIR.parent / extra)
+            except OSError:
+                pass
+    shutil.rmtree(work, ignore_errors=True)
+    record("app_update", f"v{APP_VERSION} → v{new_ver}", "rebuild needed" if rebuild else "")
+    threading.Thread(target=_restart_self, daemon=True).start()
+    return {"ok": True, "from": APP_VERSION, "to": new_ver, "rebuild": rebuild}
+
+
+def rollback_update():
+    backs = sorted(UPD_DIR.glob("rollback-*"))
+    if not backs:
+        raise RuntimeError("No earlier version saved yet")
+    b = backs[-1]
+    for src in b.rglob("*"):
+        dst = APP_DIR / src.relative_to(b)
+        if src.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+    shutil.rmtree(b, ignore_errors=True)
+    threading.Thread(target=_restart_self, daemon=True).start()
+    return {"ok": True, "restored": b.name}
+
+
+def _restart_self():
+    time.sleep(1.5)  # let the HTTP response go out first
+    st, body = docker("POST", f"/containers/{SELF_CONTAINER}/restart?t=5")
+    if st >= 300:  # fall back: exit and let 'restart: unless-stopped' bring us back
+        jlog("self restart via docker failed", st, body)
+        os._exit(3)
+
+
+# ------------------------------------------------------------------ nightly config backup to the NAS
+BACKUP_DIR = Path(E("BACKUP_DIR", "/mnt/media/_backups/ripper"))
+HOST_HOME = Path(E("HOST_HOME", "/host/home"))
+HOST_SYSTEMD = Path(E("HOST_SYSTEMD", "/host/systemd"))
+BACKUP_ITEMS = [  # (source, name inside the archive)
+    (HOST_HOME / "arm" / "docker-compose.yml", "arm/docker-compose.yml"),
+    (HOST_HOME / "arm" / ".env", "arm/.env"),
+    (HOST_HOME / "arm" / "pipeline-app", "arm/pipeline-app"),
+    (HOST_HOME / "arm" / "tdarr" / "server", "arm/tdarr/server"),
+    (HOST_HOME / "arm" / "tdarr" / "configs", "arm/tdarr/configs"),
+    (HOST_HOME / "scripts", "scripts"),
+    (HOST_HOME / ".config" / "ripper-telegram.env", "config/ripper-telegram.env"),
+    (HOST_HOME / ".mkv-episode-matcher" / "config.json", "mkv-episode-matcher/config.json"),
+    (HOST_HOME / ".local" / "bin" / "pipeline", "bin/pipeline"),
+    (HOST_SYSTEMD, "systemd"),
+    (Path("/mnt/scratch/arm/config"), "arm-config"),
+    (Path("/mnt/media/_handbrake"), "handbrake"),
+    (SETTINGS_FILE, "pipeline-app/settings.json"),
+]
+BACKUP_DBS = [(Path(ARM_DB), "arm/db/arm.db"), (HISTORY_DB, "pipeline-app/history.db")]
+SKIP_DIRS = {"logs", "Logs", "cache", "Cache", "Backups", "backup", "node_modules", "__pycache__", "transcode_cache"}
+
+
+def run_backup():
+    import tarfile
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    ign = BACKUP_DIR.parent / ".ignore"
+    if not ign.exists():
+        ign.write_text("backups - ignored by Jellyfin\n")
+    stamp = time.strftime("%Y%m%d-%H%M")
+    out = BACKUP_DIR / f"ripper-config-{stamp}.tar.gz"
+    tmp = out.with_suffix(".part")
+    tmpdir = Path("/tmp/backup-dbs")
+    tmpdir.mkdir(exist_ok=True)
+    included, skipped = [], []
+
+    def flt(ti):
+        parts = set(Path(ti.name).parts)
+        if parts & SKIP_DIRS or ti.size > 200e6 or ti.name.endswith((".mkv", ".mp4", ".ts")):
+            skipped.append(ti.name)
+            return None
+        return ti
+    with tarfile.open(tmp, "w:gz") as tf:
+        for src, arc in BACKUP_ITEMS:
+            if src.exists():
+                if src.is_dir() and src == HOST_SYSTEMD:
+                    for f in list(src.glob("tvmatch*")) + list(src.glob("*ripper*")) + list(src.glob("*arm*")):
+                        tf.add(f, f"{arc}/{f.name}", filter=flt)
+                else:
+                    tf.add(src, arc, filter=flt)
+                included.append(arc)
+        for src, arc in BACKUP_DBS:  # consistent snapshot even while in use
+            if src.exists():
+                snap = tmpdir / src.name
+                s_con = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=10)
+                d_con = sqlite3.connect(snap)
+                s_con.backup(d_con)
+                s_con.close(); d_con.close()
+                tf.add(snap, arc)
+                snap.unlink()
+                included.append(arc)
+    os.chmod(tmp, 0o600)  # holds secrets (.env, bot token)
+    os.replace(tmp, out)
+    for old in sorted(BACKUP_DIR.glob("ripper-config-*.tar.gz"))[:-int(setting("backup_keep"))]:
+        old.unlink()
+    size = out.stat().st_size
+    missing_home = not HOST_HOME.exists()
+    record("backup", out.name, f"{len(included)} items, {size/1e6:.1f} MB" + (" (home folder not mounted)" if missing_home else ""))
+    return {"ok": True, "file": str(out), "size": size, "included": included, "skipped": len(skipped),
+            "warn": "Ripper home folder isn't mounted into the app, so scripts/compose files were left out – see README." if missing_home else None}
+
+
+def backups_list():
+    if not BACKUP_DIR.exists():
+        return []
+    return [{"name": f.name, "size": f.stat().st_size, "mtime": f.stat().st_mtime}
+            for f in sorted(BACKUP_DIR.glob("ripper-config-*.tar.gz"), reverse=True)]
+
+
+_bk = {"day": None}
+
+
+def maybe_backup():
+    if not setting("backup_enabled"):
+        return
+    lt = time.localtime()
+    day = time.strftime("%Y-%m-%d", lt)
+    if lt.tm_hour != int(setting("backup_hour")) or _bk["day"] == day:
+        return
+    _bk["day"] = day
+    try:
+        run_backup()
+    except Exception as e:
+        record("backup_failed", "config backup", str(e))
+        notify("error", f"❌ Nightly config backup failed: {str(e)[:200]}")
+
+
+# ------------------------------------------------------------------ smarter fixer: best-guess episode
+def suggest_episode(path, tmdb_id, season, show_name=""):
+    """Rank the episodes that are still missing for this season by how well their runtime fits the file."""
+    path = safe_under(path, UNMATCHED, DONE_TV, UNIDENT, READY)
+    dur = probe(str(path))["duration"] / 60
+    eps = tmdb(f"/tv/{int(tmdb_id)}/season/{int(season)}").get("episodes", [])
+    have = set()
+    want = letters(show_name)[:10]
+    for root in (TVSHOWS, READY):
+        if not root.exists():
+            continue
+        for d in root.iterdir():
+            if d.is_dir() and want and letters(d.name).startswith(want):
+                for v in d.rglob("*"):
+                    m = re.search(r"S(\d+)E(\d+)", v.name, re.I)
+                    if m and int(m.group(1)) == int(season):
+                        have.add(int(m.group(2)))
+    out = []
+    for e in eps:
+        n = e.get("episode_number")
+        rt = e.get("runtime")
+        diff = abs(rt - dur) if rt else None
+        out.append({"episode": n, "name": e.get("name"), "runtime": rt, "have": n in have, "diff": diff})
+    missing = [x for x in out if not x["have"]]
+    missing.sort(key=lambda x: (x["diff"] is None, x["diff"] or 0))
+    best = missing[0] if missing else None
+    why = None
+    if best:
+        if len(missing) == 1:
+            why = "only episode of this season you don't have yet"
+        elif best["diff"] is not None and best["diff"] <= 2:
+            why = f"missing, and its runtime ({best['runtime']} min) fits this file ({dur:.0f} min)"
+        else:
+            why = "missing episode closest in length (weak guess – check the subtitles)"
+    return {"duration_min": round(dur, 1), "have": sorted(have), "missing": [x["episode"] for x in missing],
+            "best": best, "why": why, "ranked": missing[:5]}
+
+
+# ------------------------------------------------------------------ EXTRAS mode
+EXTRA_CATS = {  # Jellyfin folder names
+    "featurettes": "Featurettes", "behind the scenes": "Behind the scenes", "deleted scenes": "Deleted scenes",
+    "interviews": "Interviews", "scenes": "Scenes", "shorts": "Shorts", "trailers": "Trailers", "extras": "Other extras",
+}
+DISCDB_TYPES = {"deletedscene": "deleted scenes", "trailer": "trailers", "featurette": "featurettes",
+                "behindthescenes": "behind the scenes", "interview": "interviews", "short": "shorts",
+                "scene": "scenes", "extra": "extras", "teaser": "trailers", "clip": "scenes"}
+DISCDB_CACHE = Path("/mnt/scratch/pipeline-app/discdb")
+EXTRAS_TRASH = Path("/mnt/scratch/pipeline-app/extras-trash")
+
+
+def extras_get(job_id):
+    con = hist_db()
+    r = con.execute("SELECT job_id,title,year,folder,state,created,data FROM extras WHERE job_id=?", (int(job_id),)).fetchone()
+    con.close()
+    if not r:
+        return None
+    d = dict(zip(("job_id", "title", "year", "folder", "state", "created", "data"), r))
+    d["data"] = json.loads(d["data"] or "{}")
+    return d
+
+
+def extras_put(x):
+    with _hist_lock:
+        con = hist_db()
+        con.execute("INSERT OR REPLACE INTO extras VALUES(?,?,?,?,?,?,?)",
+                    (x["job_id"], x["title"], x["year"], x.get("folder"), x["state"], x.get("created") or now(),
+                     json.dumps(x.get("data") or {})))
+        con.commit()
+        con.close()
+
+
+def extras_all():
+    con = hist_db()
+    ids = [r[0] for r in con.execute("SELECT job_id FROM extras ORDER BY created DESC LIMIT 30")]
+    con.close()
+    return [extras_get(i) for i in ids]
+
+
+def arm_set_config(job_id, **vals):
+    con = arm_db(write=True)
+    try:
+        ccols = {c.upper(): c for c in table_cols(con, "config")}
+        sets = {ccols[k.upper()]: v for k, v in vals.items() if k.upper() in ccols}
+        if sets:
+            con.execute(f"UPDATE config SET {', '.join(k + '=?' for k in sets)} WHERE job_id=?", (*sets.values(), int(job_id)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def arm_set_job(job_id, **vals):
+    con = arm_db(write=True)
+    try:
+        cols = table_cols(con, "job")
+        sets = {k: v for k, v in vals.items() if k in cols}
+        if sets:
+            con.execute(f"UPDATE job SET {', '.join(k + '=?' for k in sets)} WHERE job_id=?", (*sets.values(), int(job_id)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def extras_arm(job_id):
+    """Switch a waiting ARM job to 'rip everything, park it for review'."""
+    j = next((x for x in arm_jobs(20)["jobs"] if x["job_id"] == int(job_id)), None)
+    if not j:
+        raise ValueError("job not found")
+    if "wait" not in (j.get("status") or "").lower():
+        raise RuntimeError("Extras mode can only be switched on while ARM is still waiting (before ripping starts)")
+    if extras_get(job_id):
+        return {"ok": True, "already": True}
+    title = re.sub(r"-+", " ", j.get("title") or j.get("label") or "Unknown").strip()
+    year = str(j.get("year") or "")[:4]
+    arm_set_config(job_id, MAINFEATURE=0, MINLENGTH="30", MAXLENGTH="99999")
+    # anything that's not movie/series lands in completed/unidentified, which Tdarr doesn't watch
+    arm_set_job(job_id, video_type="unknown", video_type_manual="unknown")
+    extras_put({"job_id": int(job_id), "title": title, "year": year, "state": "armed", "data": {"label": j.get("label")}})
+    tidy_note(f"ARM job #{job_id} ({title}): EXTRAS mode – ripping every title for review")
+    return {"ok": True}
+
+
+def extras_disarm(job_id):
+    x = extras_get(job_id)
+    if not x or x["state"] != "armed":
+        raise RuntimeError("not armed")
+    arm_set_config(job_id, MAINFEATURE=1, MINLENGTH="600", MAXLENGTH="99999")
+    arm_set_job(job_id, video_type="movie", video_type_manual="movie")
+    with _hist_lock:
+        con = hist_db()
+        con.execute("DELETE FROM extras WHERE job_id=?", (int(job_id),))
+        con.commit()
+        con.close()
+    return {"ok": True}
+
+
+def _hms(v):
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    parts = [float(p) for p in re.findall(r"[\d.]+", str(v))]
+    sec = 0.0
+    for p in parts:
+        sec = sec * 60 + p
+    return sec
+
+
+def _ci(d, *keys):
+    """case-insensitive dict lookup"""
+    if not isinstance(d, dict):
+        return None
+    low = {k.lower(): v for k, v in d.items()}
+    for k in keys:
+        if k.lower() in low:
+            return low[k.lower()]
+    return None
+
+
+def _gh(path):
+    """GitHub contents API (cached a day on disk)."""
+    DISCDB_CACHE.mkdir(parents=True, exist_ok=True)
+    cf = DISCDB_CACHE / (hashlib.sha1(path.encode()).hexdigest() + ".json")
+    if cf.exists() and now() - cf.stat().st_mtime < 86400:
+        return json.loads(cf.read_text())
+    url = "https://api.github.com/repos/" + E("DISCDB_REPO", "lfoust/thediscdb-data") + "/contents/" + urllib.parse.quote(path)
+    data = http_json(url, headers={"Accept": "application/vnd.github+json"})
+    cf.write_text(json.dumps(data))
+    return data
+
+
+def discdb_lookup(title, year, files):
+    """Look for this movie in TheDiscDB's public data and line its titles up with ours by length.
+    Returns {release, disc, matches: {filename: {name, type}}} or raises with a reason."""
+    tries = [f"data/movie/{title} ({year})", f"data/movie/{clean_name(title)} ({year})"]
+    folder = None
+    for t in tries:
+        try:
+            listing = _gh(t)
+            if isinstance(listing, list):
+                folder = (t, listing)
+                break
+        except Exception:
+            continue
+    if not folder:
+        raise LookupError(f"'{title} ({year})' isn't in TheDiscDB yet")
+    best = None
+    for rel in [x for x in folder[1] if x.get("type") == "dir"]:
+        try:
+            items = _gh(rel["path"])
+        except Exception:
+            continue
+        for disc in [x for x in items if x.get("type") == "file" and re.match(r"disc\d+\.json$", x.get("name", ""), re.I)]:
+            try:
+                dj = http_json(disc["download_url"])
+            except Exception:
+                continue
+            titles = _ci(dj, "Titles") or []
+            cand = []
+            for t in titles:
+                item = _ci(t, "Item") or {}
+                cand.append({"index": _ci(t, "Index"), "dur": _hms(_ci(t, "Duration")),
+                             "name": _ci(item, "Title") or _ci(t, "Title"),
+                             "type": str(_ci(item, "Type") or "").replace(" ", "").lower()})
+            cand = [c for c in cand if c["dur"] and c["name"]]
+            matches, score = {}, 0
+            for f in files:
+                m = re.search(r"_t(\d+)\.mkv$", f["name"])
+                idx = int(m.group(1)) if m else None
+                close = sorted(cand, key=lambda c: abs(c["dur"] - f["duration"]))
+                if close and abs(close[0]["dur"] - f["duration"]) <= 3:
+                    c = close[0]
+                    # prefer the same title number when two have the same length
+                    same = [c2 for c2 in close if abs(c2["dur"] - f["duration"]) <= 3 and c2["index"] == idx]
+                    c = same[0] if same else c
+                    matches[f["name"]] = {"name": c["name"], "type": c["type"]}
+                    score += 1
+            if not best or score > best["score"]:
+                best = {"score": score, "release": rel["name"], "disc": disc["name"], "matches": matches,
+                        "titles": len(cand)}
+    if not best or not best["score"]:
+        raise LookupError("found the movie in TheDiscDB, but no disc there has titles that line up with this rip")
+    return best
+
+
+def extras_scan(job_id):
+    """Probe every ripped file, look the disc up, and build editable suggestions."""
+    x = extras_get(job_id)
+    folder = Path(x["folder"]) if x.get("folder") else None
+    if not folder or not folder.exists():
+        raise FileNotFoundError("ripped files not found")
+    files = []
+    for v in sorted(folder.glob("*.mkv")):
+        try:
+            info = probe(str(v))
+        except Exception:
+            continue
+        vs = next((s for s in info["streams"] if s.get("codec_type") == "video"), {})
+        files.append({"name": v.name, "path": str(v), "duration": round(info["duration"], 1),
+                      "size": v.stat().st_size, "height": vs.get("height")})
+    lookup, why = None, None
+    try:
+        lookup = discdb_lookup(x["title"], x["year"], files)
+    except Exception as e:
+        why = str(e)
+    owned = library_match(x["title"], x["year"])
+    longest = max((f["duration"] for f in files), default=0)
+    seen = {}
+    for i, f in enumerate(sorted(files, key=lambda f: f["name"])):
+        hit = (lookup or {}).get("matches", {}).get(f["name"])
+        dup = next((n for d, n in seen.items() if abs(d - f["duration"]) < 1.5), None)
+        seen[f["duration"]] = f["name"]
+        if hit and hit["type"] in ("mainmovie", "main", "movie"):
+            cat, name, src = "main", x["title"], "TheDiscDB"
+        elif hit:
+            cat, name, src = DISCDB_TYPES.get(hit["type"], "extras"), hit["name"], "TheDiscDB"
+        elif f["duration"] >= 3600 and f["duration"] >= longest * 0.9:
+            cat, name, src = "main", x["title"], "longest title"
+        elif f["duration"] < 45:
+            cat, name, src = "skip", f"Clip {i + 1}", "too short"
+        elif f["duration"] <= 180:
+            cat, name, src = "trailers", f"Trailer {i + 1}", "guess (short)"
+        else:
+            cat, name, src = "extras", f"Extra {i + 1} ({f['duration']/60:.0f} min)", "guess"
+        if dup and cat != "main":
+            cat, src = "skip", f"same length as {dup} (likely duplicate)"
+        f.update({"cat": cat, "label": clean_name(name), "source": src})
+    x["data"].update({"files": files, "discdb": {k: lookup[k] for k in ("release", "disc", "score", "titles")} if lookup else None,
+                      "discdb_note": why, "owned": owned})
+    x["state"] = "review"
+    extras_put(x)
+    return x
+
+
+def extras_watch():
+    """Notice when an armed job finishes ripping, then scan it."""
+    con = hist_db()
+    armed = [r[0] for r in con.execute("SELECT job_id FROM extras WHERE state IN ('armed','ripping')")]
+    con.close()
+    if not armed:
+        return
+    jobs = {j["job_id"]: j for j in arm_jobs(30)["jobs"]}
+    for jid in armed:
+        j = jobs.get(jid)
+        x = extras_get(jid)
+        if not j:
+            continue
+        st = (j.get("status") or "").lower()
+        if st in ("fail", "failed"):
+            x["state"] = "failed"
+            extras_put(x)
+            continue
+        if st != "success":
+            if x["state"] == "armed" and "wait" not in st:
+                x["state"] = "ripping"
+                extras_put(x)
+            continue
+        # find the folder ARM put the titles in
+        cands = [d for d in UNIDENT.iterdir() if d.is_dir()] if UNIDENT.exists() else []
+        want = letters(x["title"])
+        cands = [d for d in cands if letters(d.name).startswith(want[:10])] or \
+                [d for d in cands if j.get("path") and letters(Path(j["path"]).name) == letters(d.name)]
+        if not cands:
+            continue
+        x["folder"] = str(max(cands, key=lambda d: d.stat().st_mtime))
+        extras_put(x)
+        try:
+            x = extras_scan(jid)
+            n = len([f for f in x["data"]["files"] if f["cat"] not in ("skip", "main")])
+            src = "TheDiscDB" if x["data"].get("discdb") else "best guesses"
+            notify("info", f"🎞 Extras ripped for {x['title']} – {n} to review ({src}). Approve them in the app.")
+            if not setting("notify_info"):
+                notify("ready", f"🎞 Extras for {x['title']} are ready for your review in the app ({n} found).")
+        except Exception as e:
+            x["state"] = "failed"
+            x["data"]["error"] = str(e)
+            extras_put(x)
+
+
+def extras_thumb(path):
+    path = safe_under(path, UNIDENT)
+    d = Path("/tmp/pipeline-thumbs")
+    d.mkdir(exist_ok=True)
+    out = d / (hashlib.sha1(str(path).encode()).hexdigest() + ".jpg")
+    if not out.exists():
+        dur = probe(str(path))["duration"]
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", f"{max(1, dur * 0.3):.1f}", "-i", str(path),
+                        "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", "-y", str(out)], timeout=60)
+    return out
+
+
+def extras_approve(job_id, rows, title=None, year=None):
+    x = extras_get(job_id)
+    if not x or x["state"] not in ("review", "failed"):
+        raise RuntimeError("nothing to approve")
+    if title:
+        x["title"] = clean_name(title)
+    if year:
+        x["year"] = str(year)[:4]
+    files = {f["name"]: f for f in x["data"].get("files", [])}
+    plan = []
+    movie_dir = None
+    owned = library_match(x["title"], x["year"])
+    movie_dir = MOVIES / (owned["folder"] if owned else f"{clean_name(x['title'])} ({x['year']})")
+    used = set()
+    for r in rows:
+        f = files.get(r.get("name"))
+        if not f:
+            continue
+        cat = r.get("cat")
+        label = clean_name(r.get("label") or f["name"]) or f["name"]
+        if cat == "skip":
+            plan.append((f, "skip", None))
+        elif cat == "main":
+            if owned:
+                plan.append((f, "skip", None))
+            else:
+                dst = DONE_MOV / movie_dir.name / f"{movie_dir.name}.mkv"
+                plan.append((f, "main", dst))
+        elif cat in EXTRA_CATS:
+            nm = label
+            k = 2
+            while (cat, nm) in used or (movie_dir / cat / f"{nm}.mkv").exists():
+                nm, k = f"{label} ({k})", k + 1
+            used.add((cat, nm))
+            plan.append((f, cat, movie_dir / cat / f"{nm}.mkv"))
+    if not plan:
+        raise ValueError("nothing selected")
+    x["state"] = "moving"
+    extras_put(x)
+
+    def job(task):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        n = len(plan)
+        moved = 0
+        for i, (f, cat, dst) in enumerate(plan):
+            src = f["path"]
+            if not os.path.exists(src):
+                continue
+            if cat == "skip":
+                t = EXTRAS_TRASH / stamp / Path(src).name
+                t.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(src, t)
+                continue
+            task["msg"] = f"{i + 1}/{n}: {dst.relative_to(dst.parents[2]) if cat != 'main' else 'main feature → Tdarr'}"
+            if cat == "main":  # through staging so Tdarr never sees a half-copied file
+                stage = STAGING / uuid.uuid4().hex[:8]
+                stage.mkdir(parents=True, exist_ok=True)
+                move_file(src, str(stage / dst.name), task, 100 * i / n, 100 / n)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(stage / dst.name, dst)
+                shutil.rmtree(stage, ignore_errors=True)
+                chown_tree(dst.parent)
+            else:
+                tmp = dst.with_name("." + dst.name + ".part")
+                move_file(src, str(tmp), task, 100 * i / n, 100 / n)
+                os.rename(tmp, dst)
+                chown_tree(movie_dir)
+            moved += 1
+        remove_if_empty(x["folder"])
+        x["state"] = "done"
+        x["data"]["result"] = f"{moved} file(s) placed in {movie_dir.name}"
+        extras_put(x)
+        record("extras", f"{x['title']} ({x['year']})", x["data"]["result"])
+        notify("ready", f"✅ Extras added: {movie_dir.name} ({moved} files)")
+        _jf["pending"] = True
+        task["msg"] = x["data"]["result"]
+    return start_task("extras", f"extras → {movie_dir.name}", job)
+
+
+def extras_discard(job_id):
+    x = extras_get(job_id)
+    if not x:
+        raise ValueError("unknown")
+    if x.get("folder") and os.path.isdir(x["folder"]):
+        d = EXTRAS_TRASH / time.strftime("%Y%m%d-%H%M%S")
+        d.mkdir(parents=True, exist_ok=True)
+        os.rename(x["folder"], d / Path(x["folder"]).name)
+    x["state"] = "discarded"
+    extras_put(x)
+    return {"ok": True}
+
+
+def purge_extras_trash():
+    if not EXTRAS_TRASH.exists():
+        return
+    for d in EXTRAS_TRASH.iterdir():
+        if now() - d.stat().st_mtime > int(setting("trash_days")) * 86400:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ background watcher
+def note_version():
+    try:
+        f = Path("/mnt/scratch/pipeline-app/last-version")
+        prev = f.read_text().strip() if f.exists() else None
+        if prev != APP_VERSION:
+            f.write_text(APP_VERSION)
+            if prev:
+                record("app_update", f"v{prev} → v{APP_VERSION}", "")
+                notify("info", f"⬆️ Pipeline app updated to v{APP_VERSION}")
+    except Exception as e:
+        jlog("version note failed", e)
+
+
+def watch_loop():
+    note_version()
+    last_lib = last_trash = 0
+    while True:
+        try:
+            auto_mainfeature()
+            if setting("tidy_arm_titles"):
+                tidy_arm_titles()
+            if setting("tidy_library") and now() - last_lib > 600:
+                last_lib = now()
+                tidy_library()
+            if now() - last_trash > 3600:
+                last_trash = now()
+                purge_extras_trash()
+                n = empty_trash(setting("trash_days"))
+                if n:
+                    tidy_note(f"Emptied {n} trash folder(s) older than {setting('trash_days')} days")
+            health_alerts(health())
+            watch_events()
+            extras_watch()
+            maybe_backup()
+            jellyfin_watch()
+        except Exception as e:
+            jlog("watch loop error", repr(e))
+        time.sleep(10)
+
+
+# ------------------------------------------------------------------ auth
+def _sig(data):
+    key = hashlib.sha256(("ripper-pipeline:" + PASSWORD).encode()).digest()
+    return hmac.new(key, data.encode(), hashlib.sha256).hexdigest()
+
+
+def make_cookie():
+    exp = str(int(now() + 30 * 86400))
+    return f"{exp}.{_sig(exp)}"
+
+
+def cookie_ok(cookie):
+    if not PASSWORD:
+        return True
+    try:
+        exp, sig = cookie.split(".", 1)
+        return hmac.compare_digest(sig, _sig(exp)) and int(exp) > now()
+    except Exception:
+        return False
+
+
+LOGIN_FAILS = {}
+
+
+# ------------------------------------------------------------------ HTTP
+class H(BaseHTTPRequestHandler):
+    server_version = "RipperPipeline/1"
+
+    def log_message(self, fmt, *a):
+        if "/api/status" not in (a[0] if a else ""):
+            jlog(self.address_string(), fmt % a)
+
+    # -- plumbing
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_file(self, path, ctype=None, cache="no-store"):
+        try:
+            data = Path(path).read_bytes()
+        except FileNotFoundError:
+            return self.send_json({"error": "not found"}, 404)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype or mimetypes.guess_type(str(path))[0] or "application/octet-stream")
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        raw = self.rfile.read(n).decode()
+        if "json" in (self.headers.get("Content-Type") or ""):
+            return json.loads(raw)
+        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+
+    def authed(self):
+        c = self.headers.get("Cookie") or ""
+        m = re.search(r"rp_session=([^;]+)", c)
+        return cookie_ok(m.group(1) if m else "")
+
+    # -- routes
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        p = u.path
+        if p == "/login":
+            return self.send_file(STATIC / "login.html", "text/html; charset=utf-8")
+        if p == "/icon-180.png":  # kept as base64 text so it lives happily in git
+            png = STATIC / "icon-180.png"
+            if not png.exists():
+                png = Path("/tmp/icon-180.png")
+                if not png.exists():
+                    png.write_bytes(base64.b64decode((STATIC / "icon-180.png.b64").read_text()))
+            return self.send_file(png, "image/png", "max-age=86400")
+        if p in ("/manifest.json", "/icon.svg"):
+            return self.send_file(STATIC / p.lstrip("/"), cache="max-age=86400")
+        if not self.authed():
+            if p.startswith("/api/") or p.startswith("/hls/"):
+                return self.send_json({"error": "login required"}, 401)
+            self.send_response(302)
+            self.send_header("Location", "/login")
+            self.end_headers()
+            return
+        try:
+            if p in ("/", "/index.html"):
+                return self.send_file(STATIC / "index.html", "text/html; charset=utf-8")
+            if p == "/api/status":
+                return self.send_json(status())
+            if p == "/api/arm/jobs":
+                data = arm_jobs(30)
+                enrich_jobs(data.get("jobs", []))
+                return self.send_json(data)
+            if p == "/api/history":
+                return self.send_json({"events": history(int(q.get("limit", 80))), "stats": stats(int(q.get("days", 7)))})
+            if p == "/api/deleted":
+                return self.send_json({"items": deletion_log()})
+            if p == "/api/eta":
+                return self.send_json(queue_eta())
+            if p == "/api/extras":
+                return self.send_json({"jobs": extras_all(), "cats": EXTRA_CATS})
+            if p == "/api/extras/thumb":
+                return self.send_file(extras_thumb(q["path"]), "image/jpeg", "max-age=86400")
+            if p == "/api/suggest":
+                return self.send_json(suggest_episode(q["path"], q["tmdb"], q["season"], q.get("show", "")))
+            if p == "/api/system":
+                return self.send_json({"version": APP_VERSION, "mounted": app_dir_is_mounted(),
+                                       "home_mounted": HOST_HOME.exists(), "backups": backups_list()[:14],
+                                       "backup_dir": str(BACKUP_DIR), "rollbacks": [b.name for b in sorted(UPD_DIR.glob("rollback-*"))] if UPD_DIR.exists() else []})
+            if p == "/api/organiser":
+                return self.send_json({"runs": organiser_runs(30), "inbox": tv_inbox()})
+            if p == "/api/tdarr":
+                _tdarr_cache["t"] = 0
+                td = dict(tdarr_status())
+                try:
+                    td["eta"] = queue_eta(td)
+                except Exception as e:
+                    td["eta"] = {"error": str(e)}
+                return self.send_json(td)
+            if p == "/api/logs":
+                which = q.get("which", "organiser")
+                if which == "organiser":
+                    lines = tail(TVLOG, 300)
+                elif which == "matcher":
+                    lines = tail(MATCHLOG if MATCHLOG.exists() else MATCHLAST, 400)
+                elif which == "arm":
+                    logs = sorted((f for f in ARM_LOGS.glob("*.log")), key=lambda f: f.stat().st_mtime, reverse=True)
+                    name = q.get("file")
+                    f = next((x for x in logs if x.name == name), logs[0] if logs else None)
+                    return self.send_json({"file": f.name if f else None, "files": [x.name for x in logs[:25]],
+                                           "lines": tail(f, 400) if f else []})
+                else:
+                    lines = []
+                return self.send_json({"lines": lines})
+            if p == "/api/unmatched":
+                out = []
+                if UNMATCHED.exists():
+                    for d in sorted((x for x in UNMATCHED.iterdir() if x.is_dir()), key=lambda x: x.stat().st_mtime, reverse=True):
+                        vids = list_videos(d)
+                        if not vids:
+                            continue
+                        out.append({"folder": str(d), "name": d.name, "guess": parse_folder_guess(d.name), "files": vids})
+                return self.send_json({"folders": out})
+            if p == "/api/probe":
+                return self.send_json(probe(str(safe_under(q["path"], UNMATCHED, DONE_TV, UNIDENT, READY, DONE_MOV, WORK, RAW, MOVIES, TVSHOWS))))
+            if p == "/api/tmdb/search":
+                r = tmdb("/search/tv", query=q.get("q", ""), **({"first_air_date_year": q["year"]} if q.get("year") else {}))
+                return self.send_json([{"id": s["id"], "name": s["name"], "year": (s.get("first_air_date") or "")[:4],
+                                        "poster": s.get("poster_path")} for s in r.get("results", [])[:8]])
+            if p == "/api/tmdb/multi":
+                r = tmdb("/search/multi", query=q.get("q", ""))
+                return self.send_json([{"type": "movie" if s.get("media_type") == "movie" else "series",
+                                        "name": s.get("title") or s.get("name"),
+                                        "year": (s.get("release_date") or s.get("first_air_date") or "")[:4]}
+                                       for s in r.get("results", []) if s.get("media_type") in ("movie", "tv")][:8])
+            if p == "/api/tmdb/season":
+                r = tmdb(f"/tv/{int(q['id'])}/season/{int(q['season'])}")
+                return self.send_json([{"episode": e["episode_number"], "name": e.get("name"), "runtime": e.get("runtime"),
+                                        "overview": e.get("overview")} for e in r.get("episodes", [])])
+            if p == "/api/subs":
+                return self.send_json(get_subs(q["tmdb"], q["show"], q["season"], q["episode"]))
+            if p == "/api/subs/search":
+                return self.send_json(search_season_subs(q["tmdb"], q["show"], q["season"], q.get("q", "")))
+            if p == "/logout":
+                self.send_response(302)
+                self.send_header("Set-Cookie", "rp_session=; Path=/; Max-Age=0")
+                self.send_header("Location", "/login")
+                self.end_headers()
+                return
+            if p == "/api/settings":
+                return self.send_json(settings_public())
+            if p == "/api/cleanup":
+                return self.send_json({"candidates": cleanup_with_checks(), "trash": trash_list(), "trash_days": setting("trash_days")})
+            if p == "/api/search":
+                return self.send_json(where_is(q.get("q", "")))
+            if p == "/api/jellyfin/recent":
+                return self.send_json(jellyfin_recent())
+            if p == "/api/jellyfin/image":
+                body, ctype = jellyfin(f"/Items/{re.sub(r'[^0-9a-fA-F-]', '', q.get('id', ''))}/Images/Primary",
+                                       params={"maxHeight": 240}, raw=True)
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "max-age=86400")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if p == "/api/health":
+                return self.send_json(health())
+            if p == "/api/diag":
+                s = matcher_secrets()
+                return self.send_json({
+                    "password_set": bool(PASSWORD), "tdarr_key_set": bool(TDARR_KEY), "tdarr_url": TDARR_URL,
+                    "arm_db_found": os.path.exists(ARM_DB), "docker_socket": os.path.exists("/var/run/docker.sock"),
+                    "drive": DRIVE, "tray": tray_status(), "vaapi": vaapi_ok(), "matcher_config": MATCHER_CFG.exists(),
+                    "found_keys": {k: bool(v) for k, v in s.items()},
+                    "paths": {str(x): x.exists() for x in (RAW, DONE_MOV, DONE_TV, WORK, READY, UNMATCHED, TVLOG, SUB_CACHE, ARM_LOGS)},
+                    "sees_host_processes": any("dockerd" in " ".join(pp["cmd"]) or "systemd" in " ".join(pp["cmd"]) for pp in processes()),
+                })
+            if p.startswith("/hls/"):
+                parts = p.split("/")
+                if len(parts) == 4 and re.fullmatch(r"[0-9a-f]{10}", parts[2]) and re.fullmatch(r"index\.m3u8|seg\d{5}\.ts", parts[3]):
+                    s = PLAY.get(parts[2])
+                    if s:
+                        s["touched"] = now()
+                    ctype = "application/vnd.apple.mpegurl" if parts[3].endswith("m3u8") else "video/mp2t"
+                    return self.send_file(HLS_ROOT / parts[2] / parts[3], ctype)
+                return self.send_json({"error": "bad path"}, 404)
+            if p.startswith("/static/"):
+                f = safe_under(STATIC / p[len("/static/"):], STATIC)
+                return self.send_file(f, cache="max-age=3600")
+            return self.send_json({"error": "not found"}, 404)
+        except PermissionError as e:
+            return self.send_json({"error": str(e)}, 403)
+        except Exception as e:
+            jlog("GET error", p, repr(e))
+            return self.send_json({"error": str(e)}, 500)
+
+    def do_POST(self):
+        p = urllib.parse.urlparse(self.path).path
+        if p == "/login":
+            b = self.body()
+            ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
+            fails = [t for t in LOGIN_FAILS.get(ip, []) if now() - t < 600]
+            if len(fails) >= 5:
+                time.sleep(1)
+                self.send_response(302)
+                self.send_header("Location", "/login?locked=1")
+                self.end_headers()
+                return
+            if PASSWORD and hmac.compare_digest(str(b.get("password", "")), PASSWORD):
+                LOGIN_FAILS.pop(ip, None)
+                secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+                self.send_response(302)
+                self.send_header("Set-Cookie", f"rp_session={make_cookie()}; Path=/; Max-Age={30*86400}; HttpOnly; SameSite=Lax{secure}")
+                self.send_header("Location", "/")
+                self.end_headers()
+            else:
+                LOGIN_FAILS[ip] = fails + [now()]
+                time.sleep(1.5)
+                self.send_response(302)
+                self.send_header("Location", "/login?bad=1")
+                self.end_headers()
+            return
+        if not self.authed():
+            return self.send_json({"error": "login required"}, 401)
+        try:
+            if p == "/api/update":
+                n = int(self.headers.get("Content-Length") or 0)
+                if not 1000 < n < 50e6:
+                    return self.send_json({"error": "upload the pipeline-app .tar.gz (under 50 MB)"}, 400)
+                if self.headers.get("X-Requested-With") != "pipeline":
+                    return self.send_json({"error": "bad request"}, 400)
+                return self.send_json(install_update(self.rfile.read(n)))
+            b = self.body()
+            if p == "/api/update/rollback":
+                return self.send_json(rollback_update())
+            if p == "/api/backup/run":
+                return self.send_json(run_backup())
+            if p == "/api/digest/test":
+                _W["digest_day"] = None
+                hour = setting("daily_digest_hour")
+                settings()["daily_digest_hour"] = time.localtime().tm_hour
+                on = setting("daily_digest")
+                settings()["daily_digest"] = True
+                try:
+                    maybe_digest()
+                finally:
+                    settings()["daily_digest_hour"], settings()["daily_digest"] = hour, on
+                return self.send_json({"ok": True})
+            if p == "/api/extras/arm":
+                return self.send_json(extras_arm(b["job_id"]))
+            if p == "/api/extras/disarm":
+                return self.send_json(extras_disarm(b["job_id"]))
+            if p == "/api/extras/rescan":
+                return self.send_json(extras_scan(b["job_id"]))
+            if p == "/api/extras/approve":
+                return self.send_json({"task": extras_approve(b["job_id"], b.get("rows", []), b.get("title"), b.get("year"))})
+            if p == "/api/extras/discard":
+                return self.send_json(extras_discard(b["job_id"]))
+            if p == "/api/play/start":
+                return self.send_json(start_play(b["path"], b.get("t", 0), b.get("audio")))
+            if p == "/api/play/stop":
+                stop_play()
+                return self.send_json({"ok": True})
+            if p == "/api/assign":
+                tid = assign_episode(b["path"], b["show_dir"], b["show_name"], b["season"], b["episode"])
+                return self.send_json({"ok": True, "task": tid})
+            if p == "/api/retry/unmatched":
+                tid = retry_unmatched_folder(b["folder"], b["show"], b["season"], b.get("year", ""))
+                return self.send_json({"ok": True, "task": tid})
+            if p == "/api/retry/inbox":
+                return self.send_json(retry_inbox_now(b["folder"]))
+            if p == "/api/arm/restart":
+                return self.send_json(arm_safe_restart())
+            if p == "/api/arm/mainfeature":
+                return self.send_json(arm_set_mainfeature(b["job_id"], bool(b["value"])))
+            if p == "/api/settings":
+                return self.send_json(save_settings(b))
+            if p == "/api/telegram/test":
+                return self.send_json({"ok": tg("🧪 Test message from the Ripper Pipeline app")})
+            if p == "/api/jellyfin/scan":
+                jellyfin_scan("manual")
+                return self.send_json({"ok": True})
+            if p == "/api/jellyfin/test":
+                info = jellyfin("/System/Info")
+                return self.send_json({"ok": True, "server": info.get("ServerName"), "version": info.get("Version")})
+            if p == "/api/cleanup/trash":
+                n, errs, blocked = trash_checked(b.get("ids", []), bool(b.get("force")))
+                errs += [f"kept (check failed) – {x}" for x in blocked]
+                tidy_note(f"Moved {n} item(s) to trash" + (f", {len(errs)} not moved" if errs else ""))
+                if n and setting("jellyfin_auto_scan") and setting("jellyfin_api_key"):
+                    _jf["pending"] = True
+                return self.send_json({"ok": not errs, "moved": n, "errors": errs})
+            if p == "/api/trash/empty":
+                return self.send_json({"ok": True, "removed": empty_trash()})
+            if p == "/api/tdarr/requeue":
+                return self.send_json(tdarr_requeue(b.get("files", [])))
+            if p == "/api/tdarr/bump":
+                return self.send_json(tdarr_bump(b["file"]))
+            if p == "/api/tdarr/pause":
+                return self.send_json(tdarr_pause(b["node"], b["paused"]))
+            if p == "/api/arm/title":
+                return self.send_json(arm_set_title(b["job_id"], b["title"], b.get("year", ""), b["video_type"]))
+            if p == "/api/arm/abandon":
+                return self.send_json(arm_abandon(b["job_id"]))
+            return self.send_json({"error": "not found"}, 404)
+        except PermissionError as e:
+            return self.send_json({"error": str(e)}, 403)
+        except FileExistsError as e:
+            return self.send_json({"error": str(e)}, 409)
+        except Exception as e:
+            jlog("POST error", p, repr(e))
+            return self.send_json({"error": str(e)}, 500)
+
+
+def main():
+    if not PASSWORD:
+        jlog("WARNING: APP_PASSWORD is not set - the app is open to anyone who can reach it")
+    shutil.rmtree(HLS_ROOT, ignore_errors=True)
+    HLS_ROOT.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=play_reaper, daemon=True).start()
+    threading.Thread(target=watch_loop, daemon=True).start()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    srv.daemon_threads = True
+    jlog(f"Ripper Pipeline listening on :{PORT}")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
