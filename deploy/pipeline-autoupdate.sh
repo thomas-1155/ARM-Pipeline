@@ -1,15 +1,30 @@
 #!/usr/bin/env bash
 # Pull the latest pipeline app from GitHub and restart it if anything changed.
-# Run by pipeline-autoupdate.timer every 15 minutes (as thomas_1155).
-set -euo pipefail
+# Run by pipeline-autoupdate.timer every 15 minutes, and right away when the app's
+# "Check for updates" button drops app/.update-request (pipeline-autoupdate.path).
+set -uo pipefail
 REPO="${REPO:-$HOME/arm/pipeline-app}"
 COMPOSE_DIR="${COMPOSE_DIR:-$HOME/arm}"
-cd "$REPO"
+STATUS="$REPO/app/.update-status.json"
+cd "$REPO" || exit 1
+rm -f app/.update-request
 
-git fetch --quiet origin main
+status() {  # result, message
+  printf '{"checked": %s, "result": "%s", "local": "%s", "remote": "%s", "message": "%s"}\n' \
+    "$(date +%s)" "$1" "$(cat app/VERSION 2>/dev/null)" "${REMOTE_VER:-?}" "$2" > "$STATUS.tmp" && mv "$STATUS.tmp" "$STATUS"
+}
+
+if ! git fetch --quiet origin main 2>/tmp/pipeline-update.err; then
+  status failed "couldn't reach GitHub: $(tr -d '"\n' < /tmp/pipeline-update.err | cut -c1-150)"
+  exit 1
+fi
 OLD=$(git rev-parse HEAD)
 NEW=$(git rev-parse origin/main)
-[ "$OLD" = "$NEW" ] && exit 0
+REMOTE_VER=$(git show "$NEW:app/VERSION" 2>/dev/null | tr -d '[:space:]')
+if [ "$OLD" = "$NEW" ]; then
+  status uptodate "already on the latest version"
+  exit 0
+fi
 
 # check the new version compiles before switching to it
 TMP=$(mktemp -d)
@@ -17,16 +32,18 @@ trap 'rm -rf "$TMP"' EXIT
 git show "$NEW:app/server.py" > "$TMP/server.py"
 if ! python3 -m py_compile "$TMP/server.py"; then
   logger -t pipeline-update "new version $(git rev-parse --short "$NEW") doesn't compile - staying on $(git rev-parse --short "$OLD")"
+  status failed "v$REMOTE_VER doesn't compile - staying on the current version"
   exit 1
 fi
 
 # GitHub is the source of truth: drop any local edits (e.g. from an old upload-update)
 git reset --quiet --hard "$NEW"
+status updated "updated to v$REMOTE_VER"
 
 if git diff --quiet "$OLD" "$NEW" -- Dockerfile; then
   docker restart pipeline >/dev/null           # code is bind-mounted, a restart is enough
 else
   (cd "$COMPOSE_DIR" && docker compose up -d --build pipeline)   # new system packages
 fi
-logger -t pipeline-update "updated $(git rev-parse --short "$OLD") -> $(git rev-parse --short "$NEW") (v$(cat app/VERSION))"
-echo "updated to v$(cat app/VERSION)"
+logger -t pipeline-update "updated $(git rev-parse --short "$OLD") -> $(git rev-parse --short "$NEW") (v$REMOTE_VER)"
+echo "updated to v$REMOTE_VER"

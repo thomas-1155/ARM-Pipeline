@@ -2167,6 +2167,26 @@ def install_update(blob):
     return {"ok": True, "from": APP_VERSION, "to": new_ver, "rebuild": rebuild}
 
 
+UPDATE_REQ = APP_DIR / ".update-request"
+UPDATE_STATUS = APP_DIR / ".update-status.json"
+
+
+def update_status():
+    try:
+        st = json.loads(UPDATE_STATUS.read_text())
+    except Exception:
+        st = None
+    return {"status": st, "pending": UPDATE_REQ.exists(),
+            "requested": UPDATE_REQ.stat().st_mtime if UPDATE_REQ.exists() else None}
+
+
+def request_update():
+    if not app_dir_is_mounted():
+        raise RuntimeError("The app folder isn't mounted from the Ripper, so it can't ask for an update.")
+    UPDATE_REQ.write_text(str(now()))
+    return {"ok": True, "requested": now()}
+
+
 def rollback_update():
     backs = sorted(UPD_DIR.glob("rollback-*"))
     if not backs:
@@ -2871,8 +2891,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_file(extras_thumb(q["path"]), "image/jpeg", "max-age=86400")
             if p == "/api/suggest":
                 return self.send_json(suggest_episode(q["path"], q["tmdb"], q["season"], q.get("show", "")))
+            if p == "/api/update/status":
+                return self.send_json(update_status())
             if p == "/api/system":
-                return self.send_json({"version": APP_VERSION, "mounted": app_dir_is_mounted(),
+                return self.send_json({"version": APP_VERSION, "update": update_status(), "mounted": app_dir_is_mounted(),
                                        "home_mounted": HOST_HOME.exists(), "backups": backups_list()[:14],
                                        "backup_dir": str(BACKUP_DIR), "rollbacks": [b.name for b in sorted(UPD_DIR.glob("rollback-*"))] if UPD_DIR.exists() else []})
             if p == "/api/organiser":
@@ -3021,6 +3043,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json({"error": "bad request"}, 400)
                 return self.send_json(install_update(self.rfile.read(n)))
             b = self.body()
+            if p == "/api/update/check":
+                return self.send_json(request_update())
             if p == "/api/update/rollback":
                 return self.send_json(rollback_update())
             if p == "/api/backup/run":

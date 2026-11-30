@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the pipeline app update when the app's "Check for updates" button is pressed
+
+[Path]
+PathExists=/home/thomas_1155/arm/pipeline-app/app/.update-request
+Unit=pipeline-autoupdate.service
+
+[Install]
+WantedBy=paths.target
