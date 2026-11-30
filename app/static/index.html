@@ -401,7 +401,7 @@ function arm(v){
             ${j.active ? `
               <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
                 ${st.includes("wait") ? `<button class="btn sm primary" onclick="startNow(${j.job_id})">▶ Start rip now</button>` : ""}
-                <button class="btn sm" onclick="editTitle(${j.job_id})" title="Saving a new title also ends the countdown – set Extras / Main Feature first">✏️ Edit title</button>
+                <button class="btn sm" onclick="editTitle(${j.job_id})">✏️ Edit title</button>
                 ${st.includes("wait") && !j.extras && j.video_type!=="series" ? `<button class="btn sm" onclick="xArm(${j.job_id}, '${esc(String(j.title||"").replace(/'/g,""))}')">🎞 Extras mode</button>` : ""}
                 <button class="btn sm danger" onclick="abandonJob(${j.job_id}, '${esc(String(j.title||"").replace(/'/g,""))}')">✖ Abandon</button>
                 <a class="btn sm" href="${esc(ARM_LINK(j.job_id))}" target="_blank" style="text-decoration:none">Open in ARM ↗</a>

@@ -375,9 +375,15 @@ def arm_set_title(job_id, title, year, video_type):
     con = arm_db(write=True)
     try:
         cols = table_cols(con, "job")
+        cur = con.execute("SELECT status FROM job WHERE job_id=?", (int(job_id),)).fetchone()
+        waiting = bool(cur) and "wait" in str(cur[0] or "").lower()
         sets = {"title": title, "title_manual": title, "year": str(year or "").strip(),
                 "year_manual": str(year or "").strip(), "video_type": video_type,
                 "video_type_manual": video_type, "hasnicetitle": 1}
+        if waiting:
+            # ARM ends its countdown the moment it sees title_manual, so during the wait we only
+            # change the fields it reloads every 5 s - the countdown keeps running (use Start rip now).
+            sets.pop("title_manual")
         sets = {k: v for k, v in sets.items() if k in cols}
         con.execute(f"UPDATE job SET {', '.join(k + '=?' for k in sets)} WHERE job_id=?", (*sets.values(), int(job_id)))
         con.commit()
