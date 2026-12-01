@@ -522,6 +522,26 @@ def arm_exec(shell_cmd, timeout=30):
     return None
 
 
+_mkv = {"t": 0, "locked": None}
+
+
+def check_makemkv():
+    """Every 30 min: is MakeMKV inside ARM refusing to run ('version too old' / expired beta key)?"""
+    if now() - _mkv["t"] < 1800 or running_now().get("rip"):
+        return
+    _mkv["t"] = now()
+    try:
+        code = arm_exec("makemkvcon -r info disc:9999 2>/dev/null | grep -q 'MSG:5021'", timeout=90)
+    except Exception:
+        return
+    if code is None:
+        return
+    _mkv["locked"] = code == 0
+    notify_once("makemkv_locked", "❌ MakeMKV has expired inside ARM (\"version too old\"), so discs won't rip properly.\n"
+                "Fix: a new free beta key (posted on the MakeMKV forum every ~2 months), a newer ARM image, or a purchased key.",
+                _mkv["locked"], setting("notify_errors"))
+
+
 def arm_safe_restart():
     run = running_now()
     t = tray_status()
@@ -758,6 +778,8 @@ def status():
         if j.get("active") and j.get("video_type") == "series" and j.get("mainfeature"):
             alerts.append({"level": "warn", "text": f"ARM job '{j.get('title')}' is a TV series with Main Feature ON - only one episode will rip", "tab": "arm"})
     enrich_jobs(arm.get("jobs", []))
+    if _mkv["locked"]:
+        alerts.append({"level": "error", "text": "MakeMKV has expired (\"version too old\") – discs won't rip until it has a new key or version", "tab": "arm"})
     for j in arm.get("jobs", []):
         if j.get("active") and j.get("duplicate"):
             alerts.append({"level": "warn", "text": f"'{j.get('title')}' is already in your library ({j['duplicate']['folder']}) – abandon the rip if you don't need it", "tab": "arm"})
@@ -3134,6 +3156,7 @@ def watch_loop():
             health_alerts(health())
             watch_events()
             extras_watch()
+            check_makemkv()
             migrate_off_nas()
             maybe_backup()
             jellyfin_watch()
