@@ -1194,7 +1194,7 @@ def tidy_library():
 SETTINGS_FILE = Path(E("SETTINGS_FILE", "/mnt/scratch/pipeline-app/settings.json"))
 DEFAULTS = {
     "auto_mainfeature_off": True, "notify_auto_mainfeature": False,
-    "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True,
+    "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
     "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
@@ -1875,6 +1875,15 @@ def watch_events():
             notify("error", f"❌ Rip failed: {title}\n{(j.get('errors') or 'see ARM log')[:200]}")
         elif st == "success":
             record("ripped", title, j.get("video_type") or "")
+            if setting("notify_rip_done"):
+                took = f" in {j['job_length']}" if j.get("job_length") else ""
+                if extras_get(jid):
+                    nxt = "extras will be ready to review in the app shortly"
+                elif j.get("video_type") == "series":
+                    nxt = "next: matching episodes, then encoding"
+                else:
+                    nxt = "next: encoding in Tdarr"
+                tg(f"💿 Rip done: {title}{took} – you can take the disc out.\n{nxt}")
         if "wait" in st:
             check_duplicate(j)
     # --- organiser log (new lines only)
