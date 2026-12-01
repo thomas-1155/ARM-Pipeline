@@ -866,7 +866,7 @@ def status():
         td["eta"] = None
     h = health()
     alerts = health_alerts(h) + alerts
-    return {"time": now(), "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr),
+    return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr),
             "organiser": {"runs": organiser_runs(6), "inbox": tv_inbox()}, "alerts": alerts,
             "tray": tray_status(), "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
 
