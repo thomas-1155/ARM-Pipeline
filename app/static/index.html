@@ -321,6 +321,13 @@ function worker(){ return (S.tdarr.workers||[]).find(w=>w.percentage!=null) || (
 
 /* ---------------- overview (home) ---------------- */
 const PST = {}, OV = {hist:null, t:0};
+function jobPoster(j){
+  // ARM's own poster lookup sometimes grabs a movie for a TV show (Friends -> Friends With Benefits),
+  // so TV jobs always use TMDb's TV poster; movies keep ARM's poster when it has one
+  const t = {title:String(j.title||"").replace(/-+/g," "), year:j.year, kind: j.video_type==="series"?"tv":"movie"};
+  if (j.video_type !== "series" && /^https?:/.test(j.poster_url||"")) return j.poster_url;
+  return posterOf(t).poster || (/^https?:/.test(j.poster_url||"") && j.video_type!=="series" ? j.poster_url : null);
+}
 function titleOf(path){
   const p = String(path||"");
   let m = p.match(/\/([^\/]+?) \((\d{4})\)\/Season (\d+)\/([^\/]+)$/);
@@ -387,7 +394,7 @@ function overview(v){
   /* --- rip hero --- */
   let ripHero;
   if (job) {
-    const pst = /^https?:/.test(job.poster_url||"") ? job.poster_url : posterOf({title:String(job.title||"").replace(/-+/g," "), year:job.year, kind: job.video_type==="series"?"tv":"movie"}).poster;
+    const pst = jobPoster(job);
     const bd = posterOf({title:String(job.title||"").replace(/-+/g," "), year:job.year, kind: job.video_type==="series"?"tv":"movie"}).backdrop;
     const pr = job.progress || {};
     const meta = [chip(job.video_type==="series"?"📺 TV":"🎬 Movie"), chip(esc(job.disctype||"disc")),
@@ -536,7 +543,8 @@ function arm(v){
   const cell = (k, val) => val==null||val==="" ? "" : `<div><div class="d">${k}</div><div>${val}</div></div>`;
   const active = jobs.filter(j=>j.active), past = jobs.filter(j=>!j.active);
   const jobCard = (j, big) => {
-    const poster = /^https?:/.test(j.poster_url||"") ? `<img src="${esc(j.poster_url)}" alt="" onerror="this.remove()" style="width:${big?110:56}px;border-radius:8px;flex:none;align-self:flex-start">` : "";
+    const pu = jobPoster(j);
+    const poster = pu ? `<img src="${esc(pu)}" alt="" onerror="this.remove()" style="width:${big?110:56}px;border-radius:8px;flex:none;align-self:flex-start">` : "";
     const st = (j.status||"").toLowerCase();
     const wait = j.wait_until ? `
       <div class="countdown" data-until="${j.wait_until}" style="margin-top:12px;padding:12px;border-radius:10px;background:rgba(240,180,60,.08);border:1px solid rgba(240,180,60,.4)">
