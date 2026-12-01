@@ -399,7 +399,7 @@ function overview(v){
         sub: `<div class="countdown" data-until="${job.wait_until}"><b class="cd-num">${hms(Math.max(0, job.wait_until - Date.now()/1000))}</b> until ripping starts<div class="bar"><i class="cd-bar" style="background:var(--warn)"></i></div></div>`,
         meta, actions: `<button class="btn sm primary" onclick="startNow(${job.job_id})">▶ Start now</button>
           ${!job.extras && job.video_type!=="series" ? `<button class="btn sm" onclick="xArm(${job.job_id}, '${esc(String(job.title||"").replace(/'/g,""))}')">🎞 Extras</button>` : ""}
-          <button class="btn sm" onclick="go('arm')">Details</button>`});
+          <button class="btn sm" onclick="go('arm')">Details</button>` + (job.precheck?.wrong ? `<div class="small" style="color:var(--err);width:100%;margin-top:4px">⚠️ ARM would rip the wrong title (${hms(job.precheck.arm_pick.dur)}) – TMDb says ${job.precheck.runtime} min. Use Extras.</div>` : "")});
     } else {
       ripHero = hero({kind:"arm", label: r.rip ? "Ripping" : esc(job.status||"working"), poster:pst, backdrop:bd,
         title: `${esc(job.title)} ${job.year?`<span class="yr">${esc(job.year)}</span>`:""}`,
@@ -569,6 +569,7 @@ function arm(v){
             ${j.duplicate ? `<div class="alert warn" style="margin-top:10px;cursor:default">📀 Already in your library: <b>${esc(j.duplicate.folder)}</b> (${esc(j.duplicate.quality.join(", "))}). Abandon below if you don't need another copy – or use Extras mode to grab just the bonus features.</div>` : ""}
             ${j.extras ? `<div class="alert info" style="margin-top:10px;cursor:default">🎞 <b>Extras mode</b> – ${{armed:"every title on the disc will be ripped and parked for your review (nothing goes to Tdarr)",ripping:"ripping every title for review",review:"ready for review in the Extras tab",moving:"moving approved extras",done:"done",failed:"something went wrong – see the Extras tab",discarded:"discarded"}[j.extras]||esc(j.extras)}
               ${j.extras==="armed"&&st.includes("wait")?` <button class="btn sm" style="margin-left:8px" onclick="xDisarm(${j.job_id})">Cancel extras mode</button>`:""}</div>` : ""}
+            ${precheckHtml(j)}
             ${wait}${prog}
             ${j.active && j.video_type==="series" && j.mainfeature ? `<div class="alert error" style="margin-top:10px;cursor:default">TV disc with Main Feature ON – only one episode will rip. Switch it off below${j.wait_until?" before the countdown ends":""}.</div>` : ""}
             ${j.active && j.mainfeature!=null ? `
@@ -658,6 +659,18 @@ async function saveTitle(id){
     toast(`✅ Title saved for job #${id}` + (r.status && !/wait/i.test(r.status) ? `<br><span class='muted'>Status is "${esc(r.status)}" – names are fixed once ripping starts, so this may not change the folder name.</span>`:""), 7000);
     editingJob = null; poll();
   } catch(e){ toast("❌ "+esc(e.message)); }
+}
+function precheckHtml(j){
+  const p = j.precheck; if (!p || j.extras) return "";
+  if (p.state === "reading") return `<div class="small muted" style="margin-top:8px"><span class="spin"></span> Reading the disc's titles to check ARM picks the right one…</div>`;
+  if (p.state === "error") return `<div class="small muted" style="margin-top:8px">Title check skipped: ${esc(p.error)}</div>`;
+  const t = x => `title ${x.id} · ${hms(x.dur)}${x.chapters?` · ${x.chapters} ch`:""}${x.size?` · ${gb(x.size)}`:""}`;
+  const list = `<details style="margin-top:6px"><summary class="small muted" style="cursor:pointer">All ${p.titles.length} titles on the disc</summary>
+      ${p.titles.map(x=>`<div class="small" style="padding:2px 0">${x.id===p.arm_pick?.id?"➡️":x.id===p.best?.id?"🎬":"·"} ${esc(t(x))}</div>`).join("")}</details>`;
+  if (p.wrong) return `<div class="alert error" style="margin-top:10px;cursor:default">⚠️ ARM is about to rip <b>${esc(t(p.arm_pick))}</b> as the movie, but TMDb says it runs <b>${p.runtime} min</b>. <b>${esc(t(p.best))}</b> fits.
+      <div style="margin-top:8px" onclick="event.stopPropagation()"><button class="btn sm primary" onclick="xArm(${j.job_id}, '${esc(String(j.title||"").replace(/'/g,""))}')">🎞 Switch to Extras mode and pick it</button></div>${list}</div>`;
+  if (p.arm_pick) return `<div class="small" style="margin-top:8px;color:var(--ok)">✔ ARM will rip ${esc(t(p.arm_pick))}${p.runtime?` – matches TMDb (${p.runtime} min)`:""}</div>${list}`;
+  return "";
 }
 async function xArm(id, title){
   if (!confirm(`Extras mode for "${title}"?\n\nARM will rip EVERY title on the disc (takes longer) and park them for you to review. Nothing goes to Tdarr until you approve. The app then tries to label each one using TheDiscDB.`)) return;
@@ -858,7 +871,9 @@ async function extras(v){
       ${d.result?`<div class="small">${esc(d.result)}</div>`:""}
       ${x.state==="review"||x.state==="failed"&&files.length ? `
         <div class="small" style="margin-bottom:8px">${d.discdb?`✅ Labels from <b>TheDiscDB</b> (${esc(d.discdb.release)}, ${esc(d.discdb.disc)}: ${d.discdb.score} title(s) matched by length).`:`⚠️ ${esc(d.discdb_note||"Not found in TheDiscDB")} – these are best guesses by length. Play each one to check.`}
+          ${d.tmdb_runtime?`<br>TMDb says the movie runs <b>${d.tmdb_runtime} min</b> – the title that fits is marked as the main feature; photo galleries and other versions are set to Skip.`:""}
           ${d.owned?`<br>You already have the movie (<b>${esc(d.owned.folder)}</b>), so the main feature will be skipped and extras go into that folder.`:""}</div>
+        <datalist id="xn${x.job_id}">${(d.tmdb_names||[]).map(n=>`<option value="${esc(n)}">`).join("")}</datalist>
         <div style="display:grid;grid-template-columns:1fr 70px;gap:8px;margin-bottom:8px">
           <div><label class="f">Movie title</label><input type="text" id="xt${x.job_id}" value="${esc(x.title)}"></div>
           <div><label class="f">Year</label><input type="text" id="xy${x.job_id}" value="${esc(x.year)}"></div></div>
@@ -866,7 +881,7 @@ async function extras(v){
           <div class="row" style="align-items:flex-start;gap:10px">
             <img src="/api/extras/thumb?path=${encodeURIComponent(f.path)}" loading="lazy" style="width:120px;aspect-ratio:16/9;object-fit:cover;border-radius:6px;background:var(--panel2);cursor:pointer;flex:none" onclick="xPlay('${encodeURIComponent(f.path)}', '${esc(f.label.replace(/'/g,""))}')" title="Play">
             <div class="main" style="min-width:0">
-              <input type="text" id="xl${x.job_id}_${i}" value="${esc(f.label)}" style="margin-bottom:4px">
+              <input type="text" id="xl${x.job_id}_${i}" value="${esc(f.label)}" list="xn${x.job_id}" style="margin-bottom:4px">
               <select id="xc${x.job_id}_${i}">${opts(f.cat)}</select>
               <div class="d">${hms(f.duration)} · ${gb(f.size)}${f.height?` · ${f.height}p`:""} · ${esc(f.name)} · <i>${esc(f.source)}</i></div>
             </div>

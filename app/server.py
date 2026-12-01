@@ -542,6 +542,72 @@ def check_makemkv():
                 _mkv["locked"], setting("notify_errors"))
 
 
+PRECHECK = {}   # job_id -> {"state", "titles", "arm_pick", "best", "runtime", ...}
+
+
+def _parse_makemkv_info(text):
+    t = {}
+    for m in re.finditer(r'^TINFO:(\d+),(\d+),\d+,"(.*)"$', text, re.M):
+        tid, code, val = int(m.group(1)), int(m.group(2)), m.group(3)
+        d = t.setdefault(tid, {"id": tid})
+        if code == 9:
+            d["dur"] = _hms(val)
+        elif code == 8:
+            d["chapters"] = int(val) if val.isdigit() else 0
+        elif code == 11:
+            d["size"] = int(val) if val.isdigit() else 0
+        elif code == 16:
+            d["playlist"] = val
+    return [v for v in t.values() if v.get("dur")]
+
+
+def precheck_disc(j):
+    """During ARM's countdown, list the disc's titles and compare ARM's main-feature pick with TMDb's runtime."""
+    jid = j["job_id"]
+    if jid in PRECHECK or j.get("video_type") == "series" or j.get("extras") or not j.get("mainfeature"):
+        return
+    if not j.get("wait_until") or j["wait_until"] - now() < 150:   # not enough time left to read the disc safely
+        return
+    PRECHECK[jid] = {"state": "reading"}
+
+    def work():
+        out = ARM_LOGS / f".titles-{jid}.txt"
+        try:
+            arm_exec(f"makemkvcon -r --minlength=0 info dev:/dev/sr0 > /home/arm/logs/.titles-{jid}.txt 2>&1", timeout=140)
+            text = out.read_text(errors="replace") if out.exists() else ""
+        except Exception as e:
+            PRECHECK[jid] = {"state": "error", "error": str(e)}
+            return
+        if "MSG:5021" in text:
+            PRECHECK[jid] = {"state": "error", "error": "MakeMKV has expired"}
+            return
+        titles = _parse_makemkv_info(text)
+        cfg_min, cfg_max = int(j.get("minlength") or 600), int(j.get("maxlength") or 99999)
+        cand = [t for t in titles if cfg_min <= t["dur"] <= cfg_max]
+        arm_pick = sorted(cand, key=lambda t: (-t.get("chapters", 0), -t.get("size", 0), t["id"]))[0] if cand else None
+        tm = tmdb_movie_info(j.get("title") or "", j.get("year") or "")
+        rt = tm.get("runtime")
+        fits = [t for t in titles if runtime_match(t["dur"], rt) and not looks_like_gallery({"duration": t["dur"], "size": t.get("size", 0)})]
+        best = max(fits, key=lambda t: t.get("size", 0)) if fits else None
+        wrong = bool(arm_pick and best and arm_pick["id"] != best["id"] and not runtime_match(arm_pick["dur"], rt))
+        PRECHECK[jid] = {"state": "done", "titles": sorted(titles, key=lambda t: -t["dur"])[:12], "arm_pick": arm_pick,
+                         "best": best, "runtime": rt, "wrong": wrong}
+        if wrong:
+            notify("error", f"⚠️ {j.get('title')}: ARM is about to rip title {arm_pick['id']} ({hms(arm_pick['dur'])}) as the movie, "
+                            f"but TMDb says it runs {rt} min – title {best['id']} ({hms(best['dur'])}) fits.\n"
+                            f"Open the app and press 🎞 Extras mode before the countdown ends, then pick the right one.")
+        try:
+            out.unlink()
+        except OSError:
+            pass
+    threading.Thread(target=work, daemon=True).start()
+
+
+def hms(sec):
+    sec = int(sec or 0)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
 def arm_safe_restart():
     run = running_now()
     t = tray_status()
@@ -2147,6 +2213,12 @@ def watch_events():
         jid, st = j["job_id"], (j.get("status") or "").lower()
         prev = _W["arm"].get(jid)
         _W["arm"][jid] = st
+        if "wait" in st and j.get("active"):
+            try:
+                enrich_jobs([j])
+                precheck_disc(j)
+            except Exception as e:
+                jlog("precheck failed", e)
         if first or prev == st:
             continue
         title = f"{j.get('title') or j.get('label')}" + (f" ({j['year']})" if j.get("year") else "")
@@ -2286,6 +2358,7 @@ def enrich_jobs(jobs):
             x = extras_get(j["job_id"])
             j["extras"] = x["state"] if x else None
             j["duplicate"] = duplicate_info(j) if j.get("active") and not x else None
+            j["precheck"] = PRECHECK.get(j["job_id"])
         except Exception:
             pass
     return jobs
@@ -2819,6 +2892,42 @@ def discdb_lookup(title, year, files):
     return best
 
 
+_tmdb_movie = {}
+
+
+def tmdb_movie_info(title, year=""):
+    """Runtime (min) and the names TMDb lists for its trailers/featurettes, cached."""
+    key = (letters(title), str(year)[:4])
+    if key in _tmdb_movie:
+        return _tmdb_movie[key]
+    out = {"runtime": None, "id": None, "videos": []}
+    try:
+        res = tmdb("/search/movie", query=re.sub(r"-+", " ", title), **({"year": str(year)[:4]} if str(year)[:4].isdigit() else {})).get("results", [])
+        if res:
+            mid = res[0]["id"]
+            d = tmdb(f"/movie/{mid}", append_to_response="videos")
+            out = {"runtime": d.get("runtime") or None, "id": mid, "title": d.get("title"),
+                   "videos": [{"name": v.get("name"), "type": v.get("type")} for v in (d.get("videos") or {}).get("results", [])
+                              if v.get("type") in ("Featurette", "Behind the Scenes", "Bloopers", "Trailer", "Teaser", "Clip")][:40]}
+    except Exception as e:
+        out["error"] = str(e)
+    _tmdb_movie[key] = out
+    return out
+
+
+def runtime_match(dur_s, runtime_min):
+    """How well a title's length fits TMDb's runtime: True if within ~6% (min 5 min)."""
+    if not runtime_min or not dur_s:
+        return False
+    return abs(dur_s / 60 - runtime_min) <= max(5, runtime_min * 0.06)
+
+
+def looks_like_gallery(f):
+    """Photo galleries/slideshows are long but tiny: far fewer MB per minute than real video."""
+    mins = (f.get("duration") or 0) / 60
+    return mins >= 3 and f.get("size", 0) / 1e6 / mins < 15
+
+
 def extras_scan(job_id):
     """Probe every ripped file, look the disc up, and build editable suggestions."""
     x = extras_get(job_id)
@@ -2841,6 +2950,10 @@ def extras_scan(job_id):
         why = str(e)
     owned = library_match(x["title"], x["year"])
     longest = max((f["duration"] for f in files), default=0)
+    tm = tmdb_movie_info(x["title"], x["year"])
+    rt = tm.get("runtime")
+    fits = [f for f in files if runtime_match(f["duration"], rt) and not looks_like_gallery(f)]
+    tmdb_main = max(fits, key=lambda f: f["size"])["name"] if fits else None   # several cuts? biggest = best quality
     seen = {}
     for i, f in enumerate(sorted(files, key=lambda f: f["name"])):
         hit = (lookup or {}).get("matches", {}).get(f["name"])
@@ -2850,8 +2963,14 @@ def extras_scan(job_id):
             cat, name, src = "main", x["title"], "TheDiscDB"
         elif hit:
             cat, name, src = DISCDB_TYPES.get(hit["type"], "extras"), hit["name"], "TheDiscDB"
-        elif f["duration"] >= 3600 and f["duration"] >= longest * 0.9:
-            cat, name, src = "main", x["title"], "longest title"
+        elif looks_like_gallery(f):
+            cat, name, src = "skip", f"Photo gallery {i + 1}", "tiny for its length – a slideshow/photo gallery"
+        elif tmdb_main and f["name"] == tmdb_main:
+            cat, name, src = "main", x["title"], f"matches TMDb runtime ({rt} min)"
+        elif tmdb_main and runtime_match(f["duration"], rt):
+            cat, name, src = "skip", f"Other version {i + 1}", f"also ~{rt} min – another cut/language version of the movie"
+        elif not tmdb_main and f["duration"] >= 3600 and f["duration"] >= longest * 0.9:
+            cat, name, src = "main", x["title"], "longest title" + (f" (TMDb says {rt} min)" if rt else "")
         elif f["duration"] < 45:
             cat, name, src = "skip", f"Clip {i + 1}", "too short"
         elif f["duration"] <= 180:
@@ -2862,7 +2981,8 @@ def extras_scan(job_id):
             cat, src = "skip", f"same length as {dup} (likely duplicate)"
         f.update({"cat": cat, "label": clean_name(name), "source": src})
     x["data"].update({"files": files, "discdb": {k: lookup[k] for k in ("release", "disc", "score", "titles")} if lookup else None,
-                      "discdb_note": why, "owned": owned})
+                      "discdb_note": why, "owned": owned, "tmdb_runtime": rt,
+                      "tmdb_names": [v["name"] for v in tm.get("videos", []) if v.get("name")]})
     x["state"] = "review"
     extras_put(x)
     return x
