@@ -1201,11 +1201,20 @@ def opensubs_headers(auth=False):
     return h
 
 
+def _os_step(step, fn):
+    """Run one OpenSubtitles step; tag any HTTP error with the step so the message says what failed."""
+    try:
+        return fn()
+    except urllib.error.HTTPError as e:
+        e.os_step = step
+        raise
+
+
 def opensubs_fetch(tmdb_id, show, season, episode, dir_name=None):
     h = opensubs_headers()
-    q = urllib.parse.urlencode({"parent_tmdb_id": tmdb_id, "season_number": int(season),
-                                "episode_number": int(episode), "languages": "en"})
-    res = http_json(f"https://api.opensubtitles.com/api/v1/subtitles?{q}", headers=h)
+    q = urllib.parse.urlencode({"episode_number": int(episode), "languages": "en",
+                                "parent_tmdb_id": tmdb_id, "season_number": int(season)})   # API wants sorted params
+    res = _os_step("search", lambda: http_json(f"https://api.opensubtitles.com/api/v1/subtitles?{q}", headers=h))
     cands = []
     for d in res.get("data", []):
         a = d.get("attributes", {})
@@ -1215,9 +1224,22 @@ def opensubs_fetch(tmdb_id, show, season, episode, dir_name=None):
         raise RuntimeError("OpenSubtitles has no English subtitles for this episode")
     cands.sort(reverse=True)
     _, file_id, release = cands[0]
-    link = http_json(f"{_os_token['base']}/api/v1/download", "POST", {"file_id": file_id}, opensubs_headers(auth=True))
-    with urllib.request.urlopen(link["link"], timeout=30) as r:
-        text = r.read().decode("utf-8", "replace")
+    ah = _os_step("login", lambda: opensubs_headers(auth=True))
+    try:
+        link = _os_step("download", lambda: http_json(f"{_os_token['base']}/api/v1/download", "POST", {"file_id": file_id}, ah))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:          # token expired early: log in again once
+            _os_token["token"] = None
+            ah = _os_step("login", lambda: opensubs_headers(auth=True))
+            link = _os_step("download", lambda: http_json(f"{_os_token['base']}/api/v1/download", "POST", {"file_id": file_id}, ah))
+        else:
+            raise
+    # the file itself comes from their CDN, which blocks Python's default User-Agent with a 403
+    req = urllib.request.Request(link["link"], headers={"User-Agent": h["User-Agent"]})
+    def grab():
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read().decode("utf-8", "replace")
+    text = _os_step("file", grab)
     name = dir_name or clean_name(show)       # the organiser's exact show name when it asked for these
     dest_dir = SUB_CACHE / name
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1234,21 +1256,23 @@ SUBS_STATE = {}   # folder path -> {"state", "msg", "t", "got", "total"}
 
 
 def _os_error(e):
-    """Turn an OpenSubtitles HTTP error into (fatal?, readable message)."""
+    """Turn an OpenSubtitles HTTP error into (fatal?, readable message) naming the step that failed."""
     code = getattr(e, "code", None)
+    step = getattr(e, "os_step", "request")
     try:
         body = json.loads(e.read().decode("utf-8", "replace"))
         msg = body.get("message") or body.get("errors") or ""
     except Exception:
         msg = ""
     msg = msg if isinstance(msg, str) else "; ".join(map(str, msg))
-    if code == 401:
-        return True, "OpenSubtitles rejected the login (check the username/password in the matcher settings)"
+    tail = f" ({step} step, HTTP {code}{': ' + msg if msg else ''})"
     if code in (406, 429) or "quota" in msg.lower() or "allowed" in msg.lower():
-        return True, f"OpenSubtitles download limit reached{': ' + msg if msg else ''}"
-    if code == 403:
-        return True, f"OpenSubtitles refused the API key{': ' + msg if msg else ''}"
-    return False, f"OpenSubtitles error {code}{': ' + msg if msg else ''}"
+        return True, "OpenSubtitles daily download limit reached" + tail
+    if code == 401 and step == "login":
+        return True, "OpenSubtitles rejected the username/password in the matcher settings" + tail
+    if code == 403 and step == "search":
+        return True, "OpenSubtitles refused the API key" + tail
+    return False, "OpenSubtitles hiccup" + tail     # anything else: retry, then carry on
 
 
 def prefetch_season(folder, req):
@@ -1262,25 +1286,40 @@ def prefetch_season(folder, req):
         return
     st["total"] = len(eps)
     dest = SUB_CACHE / show
-    missing = []
+    missing, hiccup = [], None
     for n in eps:
         if list(dest.glob(f"*S{season:02d}E{n:02d}.srt")):
             st["got"] += 1
             continue
-        try:
-            opensubs_fetch(tmdb_id, show, season, n, dir_name=show)
-            st["got"] += 1
-        except urllib.error.HTTPError as e:
-            fatal, msg = _os_error(e)
+        err = None
+        for attempt in range(2):          # one retry after a pause for anything that isn't clearly fatal
+            try:
+                time.sleep(1.2 if attempt == 0 else 8)   # their API allows ~1 request/second per user
+                opensubs_fetch(tmdb_id, show, season, n, dir_name=show)
+                st["got"] += 1
+                err = None
+                break
+            except urllib.error.HTTPError as e:
+                err = e
+                fatal, msg = _os_error(e)
+                if fatal:
+                    break
+            except Exception as e:
+                err = e
+                if "no English subtitles" in str(e):
+                    break
+        if err is None:
+            continue
+        if isinstance(err, urllib.error.HTTPError):
             if fatal:
                 st.update(state="error", msg=msg)
                 notify_once(f"subs|{show}|{season}", f"❌ Couldn't get subtitles for {show} season {season}: {msg}.\n"
                             f"The TV organiser will wait and retry; open the app's TV organiser tab for details.", True,
                             setting("notify_errors"))
                 return
-            missing.append(n)
-        except Exception:
-            missing.append(n)   # no English subs for that episode – the matcher copes with gaps
+            jlog(f"subtitles {show} S{season:02d}E{n:02d}: {msg}")
+            hiccup = msg
+        missing.append(n)       # no subs for that episode – the matcher copes with gaps
     if st["got"]:
         try:
             (folder / ".needsubs").unlink()
@@ -1289,6 +1328,10 @@ def prefetch_season(folder, req):
         st.update(state="done", msg=f"{st['got']}/{st['total']} episodes' subtitles ready" + (f" (none for E{', E'.join(map(str, missing))})" if missing else ""))
         record("subtitles", f"{show} season {season}", st["msg"])
         notify_once(f"subs|{show}|{season}", "", False, False)   # clear any earlier failure
+    elif hiccup:     # every download failed for some passing reason: say so, and the watcher retries in 30 min
+        st.update(state="error", msg=hiccup)
+        notify_once(f"subs|{show}|{season}", f"❌ Couldn't get subtitles for {show} season {season}: {hiccup}.\n"
+                    "Retrying every 30 minutes.", True, setting("notify_errors"))
     else:
         st.update(state="error", msg="OpenSubtitles has no English subtitles for this season")
         notify_once(f"subs|{show}|{season}", f"❌ No English subtitles on OpenSubtitles for {show} season {season} – "
