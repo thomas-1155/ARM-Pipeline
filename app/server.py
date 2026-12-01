@@ -502,10 +502,11 @@ def docker(method, path, payload=None):
     return r.status, body
 
 
-def arm_exec(shell_cmd, timeout=30):
-    """Run a command inside the ARM container (allowed to signal its own processes)."""
+def arm_exec(shell_cmd, timeout=30, user="root"):
+    """Run a command inside the ARM container (allowed to signal its own processes).
+    MakeMKV must run as ARM's own 'arm' user: that's whose settings hold the MakeMKV key."""
     st, body = docker("POST", f"/containers/{ARM_CONTAINER}/exec",
-                      {"Cmd": ["sh", "-c", shell_cmd], "User": "root", "AttachStdout": False, "AttachStderr": False})
+                      {"Cmd": ["sh", "-c", shell_cmd], "User": user, "AttachStdout": False, "AttachStderr": False})
     if st != 201:
         raise RuntimeError(f"docker exec create failed ({st}): {body[:200].decode('utf-8', 'replace')}")
     eid = json.loads(body)["Id"]
@@ -527,11 +528,14 @@ _mkv = {"t": 0, "locked": None}
 
 def check_makemkv():
     """Every 30 min: is MakeMKV inside ARM refusing to run ('version too old' / expired beta key)?"""
-    if now() - _mkv["t"] < 1800 or running_now().get("rip"):
+    if running_now().get("rip"):
+        _mkv["locked"] = False   # a rip is running, so MakeMKV works
+        return
+    if now() - _mkv["t"] < 1800:
         return
     _mkv["t"] = now()
     try:
-        code = arm_exec("makemkvcon -r info disc:9999 2>/dev/null | grep -q 'MSG:5021'", timeout=90)
+        code = arm_exec("makemkvcon -r info disc:9999 2>/dev/null | grep -q 'MSG:5021'", timeout=90, user="arm")
     except Exception:
         return
     if code is None:
@@ -573,7 +577,7 @@ def precheck_disc(j):
     def work():
         out = ARM_LOGS / f".titles-{jid}.txt"
         try:
-            arm_exec(f"makemkvcon -r --minlength=0 info dev:/dev/sr0 > /home/arm/logs/.titles-{jid}.txt 2>&1", timeout=140)
+            arm_exec(f"makemkvcon -r --minlength=0 info dev:/dev/sr0 > /home/arm/logs/.titles-{jid}.txt 2>&1", timeout=140, user="arm")
             text = out.read_text(errors="replace") if out.exists() else ""
         except Exception as e:
             PRECHECK[jid] = {"state": "error", "error": str(e)}
