@@ -715,7 +715,8 @@ def tdarr_status():
             item = {"file": f.get("_id") or f.get("file"), "size_gb": round((f.get("file_size") or 0) / 1024, 2),
                     "status": tdm, "library": f.get("DB"), "updated": f.get("lastTranscodeDate"),
                     "duration": _num((fp.get("format") or {}).get("duration")),
-                    "height": vstreams[0].get("height") if vstreams else None}
+                    "height": vstreams[0].get("height") if vstreams else None,
+                    "bumped": f.get("bumped") or 0}
             low = tdm.lower()
             if "queued" in low:
                 out["queue"].append(item)
@@ -736,6 +737,8 @@ def tdarr_status():
         out["workers"] = [w for w in out["workers"] if "health" not in str(w.get("type") or "").lower()]
         active = {w["file"] for w in out["workers"] if w.get("file")}
         out["queue"] = [q for q in out["queue"] if q["file"] not in active]
+        # Tdarr works bumped files first (latest bump first); keep its order for the rest
+        out["queue"].sort(key=lambda q: -(q.get("bumped") or 0))
         out["recent"] = sorted(out["recent"], key=_ts)[-30:]
     except Exception as e:
         out["error"] = f"Tdarr API: {e}" + ("" if TDARR_KEY else " (no TDARR_API_KEY set)")

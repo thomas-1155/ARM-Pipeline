@@ -723,7 +723,7 @@ async function retryInbox(p){ try{ const r=await api("/api/retry/inbox",{body:{f
 function tdarr(v){
   const T = S.tdarr;
   const list = (items, empty, pill, act) => items.length ? items.map(f=>`
-    <div class="row"><div class="main"><div class="t">${esc(base(f.file))}</div><div class="d">${esc(f.file)}${f.size_gb?` · ${f.size_gb} GB`:""}</div></div>
+    <div class="row"><div class="main"><div class="t">${f.bumped?`<span class="pill run" style="margin-right:6px">⤒ next up</span>`:""}${esc(base(f.file))}</div><div class="d">${esc(f.file)}${f.size_gb?` · ${f.size_gb} GB`:""}</div></div>
     ${act==="requeue"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdRequeue([this.dataset.f])">↻ Requeue</button>`:""}
     ${act==="bump"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdBump(this.dataset.f)" title="Experimental">⤒ Front</button>`:""}
     <span class="pill ${pill}">${esc(f.status)}</span></div>`).join("") : `<div class="empty">${empty}</div>`;
@@ -790,7 +790,7 @@ async function logs(v){
 }
 
 async function tdRequeue(files){ try{ const r=await api("/api/tdarr/requeue",{body:{files}}); toast(r.ok?`✅ Requeued ${r.requeued}`:"⚠️ "+esc(r.errors.join("; ")), 7000); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
-async function tdBump(file){ try{ await api("/api/tdarr/bump",{body:{file}}); toast("⤒ Asked Tdarr to move it to the front"); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function tdBump(file){ try{ await api("/api/tdarr/bump",{body:{file}}); toast("⤒ Moved to the front of Tdarr's queue"); await poll(); render(); }catch(e){ toast("❌ "+esc(e.message)); } }
 async function tdPause(node, paused){ try{ await api("/api/tdarr/pause",{body:{node, paused}}); toast(paused?"⏸ Node paused – the current encode finishes, no new ones start":"▶ Node resumed"); setTimeout(poll,1500); }catch(e){ toast("❌ "+esc(e.message)); } }
 
 /* ---------------- cleanup ---------------- */
