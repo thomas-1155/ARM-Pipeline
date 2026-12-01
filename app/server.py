@@ -2487,15 +2487,15 @@ BACKUP_ITEMS = [  # (source, name inside the archive)
     (HOST_HOME / "arm" / "docker-compose.yml", "arm/docker-compose.yml"),
     (HOST_HOME / "arm" / ".env", "arm/.env"),
     (HOST_HOME / "arm" / "pipeline-app", "arm/pipeline-app"),
-    (HOST_HOME / "arm" / "tdarr" / "server", "arm/tdarr/server"),
-    (HOST_HOME / "arm" / "tdarr" / "configs", "arm/tdarr/configs"),
+    (Path("/mnt/scratch/tdarr/server"), "tdarr/server"),     # Tdarr's database, flows and libraries
+    (Path("/mnt/scratch/tdarr/configs"), "tdarr/configs"),   # incl. the HandBrake preset (handbrake/)
     (HOST_HOME / "scripts", "scripts"),
     (HOST_HOME / ".config" / "ripper-telegram.env", "config/ripper-telegram.env"),
     (HOST_HOME / ".mkv-episode-matcher" / "config.json", "mkv-episode-matcher/config.json"),
     (HOST_HOME / ".local" / "bin" / "pipeline", "bin/pipeline"),
     (HOST_SYSTEMD, "systemd"),
     (Path("/mnt/scratch/arm/config"), "arm-config"),
-    (Path("/mnt/media/_handbrake"), "handbrake"),
+    (Path("/mnt/media/_handbrake"), "handbrake-old-nas-copy"),  # until it's removed from the NAS
     (SETTINGS_FILE, "pipeline-app/settings.json"),
 ]
 BACKUP_DBS = [(Path(ARM_DB), "arm/db/arm.db"), (HISTORY_DB, "pipeline-app/history.db")]
