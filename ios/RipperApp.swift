@@ -3,6 +3,7 @@
 // Talks to the same API the web app uses (http://10.10.1.77:8090 at home).
 
 import SwiftUI
+import Combine
 import WebKit
 import Security
 
@@ -345,7 +346,7 @@ struct OverviewView: View {
                 Poster(url: poster)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(waiting ? "DISC IN – WAITING" : "RIPPING").font(.caption.bold()).foregroundStyle(waiting ? .orange : .blue)
-                    Text(title).font(.headline) + Text(" \(j.s("year") ?? "")").foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 4) { Text(title).font(.headline); Text(j.s("year") ?? "").foregroundStyle(.secondary) }
                     if waiting, let until = j.d("wait_until") {
                         Text(timerInterval: Date()...Date(timeIntervalSince1970: max(until, Date().timeIntervalSince1970 + 1)), countsDown: true)
                             .font(.title3.monospacedDigit().bold())
@@ -380,7 +381,7 @@ struct OverviewView: View {
                 Poster(url: posters.poster(api, title: t.title, year: t.year, kind: t.kind))
                 VStack(alignment: .leading, spacing: 6) {
                     Text("ENCODING").font(.caption.bold()).foregroundStyle(.green)
-                    Text(t.title).font(.headline) + Text(" \(t.year ?? "")").foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 4) { Text(t.title).font(.headline); Text(t.year ?? "").foregroundStyle(.secondary) }
                     Text(t.sub).font(.caption).foregroundStyle(.secondary)
                     HStack {
                         if let f = w.s("fps") { Chip(text: "\(f) fps") }
