@@ -608,7 +608,7 @@ function arm(v){
     <div class="card"><h2>Drive & ARM</h2>
       <div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div></div>
         <button class="btn sm" onclick="armRestart()">Restart ARM safely</button></div>
-      <div class="small muted">Restart only goes ahead when no rip is running and the tray is closed, so you don't get the "tray open" error.</div>
+      <div class="small muted">Restart only goes ahead when no rip is running. Tray open or closed doesn't matter.</div>
     </div>
     <div class="card"><h2>Previous jobs</h2>${past.length ? past.map(j=>jobCard(j,false)).join("") : `<div class="empty">None yet.</div>`}</div>`;
   tickCountdowns();

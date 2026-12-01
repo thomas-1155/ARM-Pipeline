@@ -630,10 +630,9 @@ def arm_safe_restart():
     run = running_now()
     t = tray_status()
     # closing the tray makes ARM run a few-second "is there a disc?" check - don't count that as a rip
-    if run["rip"] or (run["armjob"] and t != 1):
+    if run["rip"] or (run["armjob"] and t not in (1, 2)):
         return {"ok": False, "msg": "An ARM job is still running (rip in progress). Try again when it's finished."}
-    if t == 2:
-        return {"ok": False, "msg": "The drive tray is open. Push it closed, then press restart again."}
+    # an open tray is fine now: ARM's own Telegram messages are off, so its "tray open" complaint goes nowhere
     if not os.path.exists("/var/run/docker.sock"):
         return {"ok": False, "msg": "The Docker socket isn't mounted into this container, so it can't restart ARM."}
     st, body = docker("POST", f"/containers/{ARM_CONTAINER}/restart?t=20")
