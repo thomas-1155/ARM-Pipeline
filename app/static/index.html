@@ -401,7 +401,7 @@ function overview(v){
           ${!job.extras && job.video_type!=="series" ? `<button class="btn sm" onclick="xArm(${job.job_id}, '${esc(String(job.title||"").replace(/'/g,""))}')">🎞 Extras</button>` : ""}
           <button class="btn sm" onclick="go('arm')">Details</button>` + (job.precheck?.wrong ? `<div class="small" style="color:var(--err);width:100%;margin-top:4px">⚠️ ARM would rip the wrong title (${hms(job.precheck.arm_pick.dur)}) – TMDb says ${job.precheck.runtime} min. Use Extras.</div>` : "")});
     } else {
-      ripHero = hero({kind:"arm", label: r.rip ? "Ripping" : esc(job.status||"working"), poster:pst, backdrop:bd,
+      ripHero = hero({kind:"arm", label: r.rip ? "Ripping · whole disc" : esc(job.status||"working"), poster:pst, backdrop:bd,
         title: `${esc(job.title)} ${job.year?`<span class="yr">${esc(job.year)}</span>`:""}`,
         sub: pr.task ? esc(pr.task) : r.rip ? `${esc(r.rip.mode||"")}` : "", meta,
         pct: pr.overall!=null ? pr.overall : null});
@@ -548,9 +548,9 @@ function arm(v){
     const p = j.progress;
     const prog = p ? `
       <div style="margin-top:12px">
-        <div class="small"><b>${p.overall!=null?Math.round(p.overall)+"%":"…"}</b> <span class="muted">${esc(p.task||"Ripping")}</span></div>
+        <div class="small"><b>${p.overall!=null?Math.round(p.overall)+"%":"…"}</b> <span class="muted">of the whole disc${p.task?" · "+esc(p.task):""}</span></div>
         <div class="bar" style="height:10px"><i style="width:${p.overall||0}%"></i></div>
-        ${p.current!=null?`<div class="small muted" style="margin-top:6px">${esc(p.op||"Current title")} · ${Math.round(p.current)}%</div><div class="bar"><i style="width:${p.current}%;background:var(--ok)"></i></div>`:""}
+        ${p.current!=null?`<div class="small muted" style="margin-top:6px">This title · ${Math.round(p.current)}%${p.op?" · "+esc(p.op):""} <span style="opacity:.7">(the number ARM's own page shows)</span></div><div class="bar"><i style="width:${p.current}%;background:var(--ok)"></i></div>`:""}
       </div>` : "";
     return `
       <div class="${big?"card":"row"}" style="${big?"":"align-items:flex-start"}">
