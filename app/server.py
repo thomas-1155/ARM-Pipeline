@@ -1600,7 +1600,80 @@ def cleanup_with_checks():
             c["check"] = verify_candidate(c)
         except Exception as e:
             c["check"] = {"ok": False, "problems": [str(e)]}
+        k = c["check"]
+        if c["kind"] == "old copy" and k.get("old_dur") and k.get("keep_dur") and k["old_dur"] < 0.5 * k["keep_dur"]:
+            # far shorter than the movie: a bonus feature someone saved next to it, not an old copy
+            c["kind"] = "extra"
+            c["why"] = f"{k['old_dur']/60:.0f} min next to a {k['keep_dur']/60:.0f} min movie – looks like a bonus feature"
+            c["check"] = {"ok": False, "problems": ["not a copy of the movie"], "extra": True}
     return out
+
+
+def make_extra(cid, cat="featurettes"):
+    """Turn a stray bonus video next to a movie into a proper Jellyfin extra (remuxed to MKV, no quality loss)."""
+    if cat not in EXTRA_CATS:
+        raise ValueError("unknown extras type")
+    c = next((x for x in cleanup_candidates() if x["id"] == cid), None)
+    if not c or not c.get("old_video"):
+        raise ValueError("item not found – refresh Cleanup")
+    src = Path(c["old_video"])
+    side = [Path(p) for p in c["paths"] if Path(p) != src]
+    folder = src.parent / cat
+    dst = folder / (clean_name(src.stem) + ".mkv")
+
+    def job(task):
+        folder.mkdir(exist_ok=True)
+        tmp = EXTRAS_WORK / (uuid.uuid4().hex[:10] + ".mkv")
+        EXTRAS_WORK.mkdir(parents=True, exist_ok=True)
+        task["msg"] = f"remuxing {src.name}"
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-map", "0:v", "-map", "0:a?",
+                            "-map", "0:s?", "-c", "copy", "-c:s", "srt", str(tmp)], capture_output=True, text=True)
+        if r.returncode != 0:  # e.g. image subtitles: drop them rather than fail
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-map", "0:v", "-map", "0:a?",
+                                "-c", "copy", str(tmp)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip()[-300:])
+        task["progress"] = 50
+        part = dst.with_name("." + dst.name + ".part")
+        move_file(str(tmp), str(part), task, 50, 45)
+        os.rename(part, dst)
+        for sc in side:  # matching subtitles follow the extra
+            if sc.exists():
+                os.rename(sc, folder / (clean_name(src.stem) + sc.name[len(src.stem):]))
+        moved, errs = move_to_trash([str(src)])
+        chown_tree(folder)
+        record("extras", f"{src.parent.name}", f"{src.name} → {cat}/{dst.name}")
+        _jf["pending"] = True
+        task["msg"] = f"now an extra: {cat}/{dst.name}"
+    return start_task("extras", f"make extra: {src.name}", job)
+
+
+def unidentified_to_movie(folder, title, year):
+    """ARM couldn't name a disc: name it and hand the main title to Tdarr like any other movie."""
+    src = safe_under(folder, UNIDENT)
+    if not src.is_dir() or src == UNIDENT.resolve():
+        raise ValueError("pick a folder inside unidentified")
+    title, year = clean_name(str(title)), str(year).strip()[:4]
+    if not title or not year.isdigit():
+        raise ValueError("need a title and a 4-digit year")
+    vids = sorted((v for v in src.rglob("*") if v.is_file() and v.suffix.lower() in VIDEO_EXT), key=lambda v: v.stat().st_size)
+    if not vids:
+        raise ValueError("no video in that folder")
+    name = f"{title} ({year})"
+    if (DONE_MOV / name).exists() or library_match(title, year):
+        raise ValueError(f"{name} already exists (waiting for Tdarr or in your library)")
+    stage = STAGING / uuid.uuid4().hex[:8] / name
+    stage.mkdir(parents=True)
+    os.rename(vids[-1], stage / f"{name}.mkv")   # biggest title = the movie (same SSD, instant)
+    os.rename(stage, DONE_MOV / name)
+    shutil.rmtree(stage.parent, ignore_errors=True)
+    chown_tree(DONE_MOV / name)
+    rest = [v.name for v in vids[:-1]]
+    if not any(f.is_file() for f in src.rglob("*")):
+        shutil.rmtree(src, ignore_errors=True)
+    record("ripped", name, "named by hand from unidentified")
+    tidy_note(f"{name}: sent to Tdarr from unidentified" + (f" ({len(rest)} other title(s) left behind)" if rest else ""))
+    return {"ok": True, "name": name, "left": rest}
 
 
 def trash_checked(ids, force=False):
@@ -1783,7 +1856,7 @@ def browse(root_key, rel=""):
             continue
         isdir = e.is_dir()
         inuse = any(b == str(p) or b.startswith(str(p) + "/") for b in busy)
-        entries.append({"name": e.name, "dir": isdir, "size": dir_size(p) if isdir else st.st_size,
+        entries.append({"name": e.name, "dir": isdir, "unident": isdir and p.parent == UNIDENT, "size": dir_size(p) if isdir else st.st_size,
                         "mtime": st.st_mtime, "video": (not isdir) and p.suffix.lower() in VIDEO_EXT,
                         "busy": inuse, "path": str(p)})
     relp = str(d.relative_to(root)) if d != root else ""
@@ -3337,6 +3410,10 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json({"error": "bad request"}, 400)
                 return self.send_json(install_update(self.rfile.read(n)))
             b = self.body()
+            if p == "/api/cleanup/extra":
+                return self.send_json({"task": make_extra(b["id"], b.get("cat", "featurettes"))})
+            if p == "/api/files/to-movie":
+                return self.send_json(unidentified_to_movie(b["path"], b["title"], b["year"]))
             if p == "/api/files/trash":
                 return self.send_json(trash_by_hand(b.get("paths", []), b.get("note", "")))
             if p == "/api/update/check":

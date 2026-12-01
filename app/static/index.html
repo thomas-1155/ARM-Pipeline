@@ -786,6 +786,7 @@ async function cleanup(v){
   const chk = c => { const k=c.check||{}; if (k.ok) return `<div class="d" style="color:var(--ok)">✔ checked: keeping ${esc(base(k.keep)||k.keep||"")}${k.keep_dur?` · ${Math.round(k.keep_dur/60)} min`:""}${k.old_dur?` (old ${Math.round(k.old_dur/60)} min)`:""}${k.keep_size?` · ${gb(k.keep_size)}`:""} – plays fine</div>`;
     return `<div class="d" style="color:var(--err)">✖ not safe yet: ${esc((k.problems||["couldn't check"]).join("; "))}</div>`; };
   const groups = {"old copy":"Old copies next to a new encode","duplicate folder":"Duplicate folders","encoded source":"Backlog sources already encoded"};
+  const extras = CL.candidates.filter(c=>c.kind==="extra");
   const tot = ids => CL.candidates.filter(c=>ids.has(c.id)).reduce((a,c)=>a+c.size,0);
   v.innerHTML = `
     <div class="card"><h2>Cleanup</h2>
@@ -796,7 +797,13 @@ async function cleanup(v){
           <div class="main"><div class="t" style="white-space:normal;word-break:break-word">${esc(c.label)}</div><div class="d">${esc(c.why)}${c.paths.length>1?` · +${c.paths.length-1} subtitle/extra file(s)`:""}</div>${chk(c)}</div>
           <span class="pill">${gb(c.size)}</span></label>`).join("")}`:""; }).join("")}
       <div style="display:flex;align-items:center;gap:10px;margin-top:12px">
-        <button class="btn primary" onclick="clTrash()">Move selected to trash</button><span class="small muted">frees <b id="clTot">${gb(tot(clSel))}</b></span></div>`
+        <button class="btn primary" onclick="clTrash()">Move selected to trash</button><span class="small muted">frees <b id="clTot">${gb(tot(clSel))}</b></span></div>
+      ${extras.length ? `<div style="margin-top:16px" class="small muted">Bonus features saved next to a movie – not duplicates, so they're never deleted from here</div>
+        ${extras.map(c=>`<div class="row"><div class="main"><div class="t" style="white-space:normal;word-break:break-word">${esc(c.label)}</div>
+          <div class="d">${esc(c.why)}</div>
+          <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap"><select id="xc_${c.id}" style="width:auto">${Object.entries({featurettes:"Featurettes","behind the scenes":"Behind the scenes","deleted scenes":"Deleted scenes",interviews:"Interviews",trailers:"Trailers",extras:"Other extras"}).map(([k,l])=>`<option value="${k}">${l}</option>`).join("")}</select>
+            <button class="btn sm" onclick="clExtra('${c.id}')">🎁 Make it an extra</button></div></div>
+          <span class="pill">${gb(c.size)}</span></div>`).join("")}` : ""}`
       : `<div class="empty">🎉 Nothing to clean up.</div>`}
     </div>
     <div class="card"><h2 style="display:flex;align-items:center">Trash
@@ -816,6 +823,10 @@ async function cleanup(v){
         <span class="pill ${d.keep_exists_now===false?"err":d.keep_exists_now?"ok":""}">${d.kind==="by hand"?"by hand":d.keep_exists_now===false?"replacement gone!":d.keep_exists_now?"still there":d.verified?"verified":"unchecked"}</span></div>`).join("")
       : `<div class="empty">Nothing deleted yet.</div>`; }).catch(e=>{ const el=$("#dellog"); if(el) el.textContent=e.message; });
   window.tot = tot;
+}
+async function clExtra(id){
+  try { const r = await api("/api/cleanup/extra",{body:{id, cat:$("#xc_"+id).value}}); MINE.add(r.task); toast("🎁 Turning it into a Jellyfin extra (MKV, same quality)…", 6000); setTimeout(()=>cleanup($("#view")), 4000); }
+  catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function clTrash(){
   if (!clSel.size) return;
@@ -944,6 +955,7 @@ async function files(v, keep){
           <div class="main"><div class="t" style="white-space:normal;word-break:break-word">${esc(e.name)}</div>
             <div class="d">${gb(e.size)} · ${ago(e.mtime)}${e.busy?` · <span style="color:var(--accent)">in use</span>`:""}</div>
             ${FB.open===e.path ? infoBox(e) : ""}</div>
+          ${e.unident && !e.busy ? `<button class="btn sm" onclick="event.stopPropagation(); fbToMovie(${i})">🎬 Name it → Tdarr</button>` : ""}
           ${e.dir?`<span class="muted">›</span>`:""}</div>`).join("") : `<div class="empty">Nothing here.</div>`}
     </div>
     ${FB.sel.size ? `<div class="fb-bar"><span>${FB.sel.size} selected · ${gb(selSize)}</span>
@@ -960,6 +972,15 @@ async function fbOpen(p){
     try { FB.info[p] = await api(`/api/files/info?path=${encodeURIComponent(p)}`); } catch(e){ FB.info[p] = {error:e.message}; }
     if (tab==="files") files($("#view"), true);
   }
+}
+async function fbToMovie(i){
+  const e = FB.view[i];
+  const guess = e.name.replace(/[_.]+/g," ").replace(/\s*\(\d{4}\).*/,"").replace(/\b(us|uk|bd|bluray|disc\s*\d)\b/ig,"").trim();
+  const title = prompt("Movie title (as on TMDb):", guess); if (!title) return;
+  const ym = e.name.match(/\((\d{4})\)/), year = prompt("Year:", ym ? ym[1] : ""); if (!year) return;
+  try { const r = await api("/api/files/to-movie",{body:{path:e.path, title, year}});
+        toast(`🎬 ${esc(r.name)} is on its way to Tdarr` + (r.left.length?`<br><span class="muted">${r.left.length} other title(s) left in the folder</span>`:""), 7000); files($("#view")); }
+  catch(err){ toast("❌ "+esc(err.message), 8000); }
 }
 async function fbTrash(list){
   const ents = FB.data.entries.filter(e=>list.includes(e.path)), size = ents.reduce((t,e)=>t+e.size,0);
