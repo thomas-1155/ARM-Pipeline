@@ -900,7 +900,7 @@ async function xRescan(id){ toast("🔎 Looking it up again…"); try { await ap
 async function xDiscard(id){ if(!confirm("Discard every ripped title for this disc? (kept in trash for a few days)")) return; try { await api("/api/extras/discard",{body:{job_id:id}}); extras($("#view")); } catch(e){ toast("❌ "+esc(e.message)); } }
 
 /* ---------------- file browser ---------------- */
-const FB = {root:"movies", path:"", data:null, sel:new Set(), sort:"name", filter:"", open:null, info:{}, hls:null};
+const FB = {root:"ssd", path:"", data:null, sel:new Set(), sort:"name", filter:"", open:null, info:{}, hls:null};
 async function files(v, keep){
   if (!keep || !FB.data) {
     v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
@@ -949,7 +949,7 @@ async function files(v, keep){
     ${FB.sel.size ? `<div class="fb-bar"><span>${FB.sel.size} selected · ${gb(selSize)}</span>
       <button class="btn sm" onclick="FB.sel.clear(); files($('#view'), true)">Clear</button>
       <button class="btn sm danger" onclick="fbTrash([...FB.sel])">🗑 Delete selected</button></div>` : ""}
-    <div class="small muted" style="margin:4px 2px 70px">Deleted items go to a trash folder for ${esc(window.SET?.trash_days ?? 7)} days (restore by moving them back) and are listed in Cleanup → Deletion record. Anything being ripped or encoded can't be deleted.</div>`;
+    <div class="small muted" style="margin:4px 2px 70px">Only the Ripper's own SSD is shown here – the NAS just holds finished encodes. Deleted items go to a trash folder for ${esc(window.SET?.trash_days ?? 7)} days (restore by moving them back) and are listed in Cleanup → Deletion record. Anything being ripped or encoded can't be deleted.</div>`;
 }
 function fbGo(root, path){ FB.root=root; FB.path=path; FB.sel.clear(); FB.open=null; FB.filter=""; files($("#view")); window.scrollTo(0,0); }
 function fbRow(i){ const e = FB.view[i]; if (e.dir) fbGo(FB.root, (FB.data.path ? FB.data.path+"/" : "") + e.name); else fbOpen(e.path); }

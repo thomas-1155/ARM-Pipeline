@@ -1648,11 +1648,11 @@ TRASH_NAME = "_trash"
 
 def trash_root_for(src):
     """Trash lives inside the same top-level folder (= same NAS dataset), so moves stay instant."""
-    if str(src).startswith(str(SCRATCH_MEDIA) + "/"):
+    if str(src).startswith("/mnt/scratch/"):
         # on the Ripper SSD keep trash beside raw/ and completed/ so neither ARM nor Tdarr ever looks in it
         root = SCRATCH_MEDIA / TRASH_NAME
         root.mkdir(parents=True, exist_ok=True)
-        return root, SCRATCH_MEDIA
+        return root, Path("/mnt/scratch")
     base = MEDIA_ROOT
     top = Path(src).relative_to(base).parts[0]
     root = base / top / TRASH_NAME
@@ -1676,7 +1676,7 @@ def move_to_trash(paths):
     for p in paths:
         name = Path(p).name
         try:
-            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV, DONE_TV, UNIDENT)
+            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV, DONE_TV, UNIDENT, READY)
             root, area = trash_root_for(src)
             dst = root / stamp / src.relative_to(area)
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1725,11 +1725,9 @@ def empty_trash(older_than_days=None):
 
 
 # ------------------------------------------------------------------ file browser
-FILE_ROOTS = {  # key: (label, path, note)
-    "movies": ("Movies", MOVIES, "NAS library"),
-    "tv": ("TV Shows", TVSHOWS, "NAS library"),
-    "rips": ("_rips", RIPS, "NAS – originals, unmatched"),
-    "ssd": ("Ripper SSD", SCRATCH_MEDIA / "completed", "finished rips waiting to move on"),
+FILE_ROOTS = {  # key: (label, path, note) - Ripper SSD only; the NAS holds finished encodes and is left alone
+    "ssd": ("Finished rips", SCRATCH_MEDIA / "completed", "Ripper SSD · movies, TV, unidentified"),
+    "tvready": ("TV for Tdarr", READY, "Ripper SSD · matched episodes"),
 }
 _dirsize = {}
 
@@ -1808,8 +1806,12 @@ def trash_by_hand(paths, note=""):
     busy = {_tdarr_to_local(b) for b in busy_paths()}
     ok_paths, refused = [], []
     for p in paths:
-        rp = safe_under(p, *roots)
-        protected = {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT, UNMATCHED, RIPS / "movies", RIPS / "tv")}
+        try:
+            rp = safe_under(p, *roots)
+        except PermissionError:
+            refused.append(f"{Path(p).name}: only the Ripper SSD can be cleaned from here")
+            continue
+        protected = {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT)}
         if rp in protected:
             refused.append(f"{rp.name}: that's one of the pipeline's own folders")
             continue
@@ -1820,7 +1822,7 @@ def trash_by_hand(paths, note=""):
     moved, errors = move_to_trash([p for p, _ in ok_paths])
     for p, size in ok_paths:
         if not os.path.exists(p):
-            record("trashed", p.replace("/mnt/media/", "").replace(str(SCRATCH_MEDIA) + "/", "Ripper SSD/"),
+            record("trashed", p.replace(str(SCRATCH_MEDIA) + "/", "Ripper SSD/").replace("/mnt/scratch/", "Ripper SSD/"),
                    json.dumps({"kind": "by hand", "why": note or "deleted from the file browser", "keep": None, "verified": None}),
                    round(size / 1e9, 2), None)
     _dirsize.clear()
@@ -3080,7 +3082,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/suggest":
                 return self.send_json(suggest_episode(q["path"], q["tmdb"], q["season"], q.get("show", "")))
             if p == "/api/files":
-                return self.send_json(browse(q.get("root", "movies"), q.get("path", "")))
+                return self.send_json(browse(q.get("root", "ssd"), q.get("path", "")))
             if p == "/api/files/info":
                 return self.send_json(file_info(q["path"]))
             if p == "/api/poster":
