@@ -946,6 +946,9 @@ async function files(v, keep){
       <div style="display:flex;gap:8px;margin:10px 0;flex-wrap:wrap">
         <input type="text" placeholder="Filter this folder…" value="${esc(FB.filter)}" oninput="FB.filter=this.value; files($('#view'), true)" style="flex:1;min-width:160px">
         <select onchange="FB.sort=this.value; files($('#view'), true)" style="width:auto">${[["name","Name"],["size","Biggest first"],["date","Newest first"]].map(([k,l])=>`<option value="${k}" ${FB.sort===k?"selected":""}>${l}</option>`).join("")}</select></div>
+      ${d.unident_folder ? `<div class="alert info" style="cursor:default;margin-bottom:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span style="flex:1;min-width:200px">ARM couldn't identify this disc, so Tdarr won't touch it. Give it a name and the biggest title goes off to be encoded like any movie.</span>
+        <button class="btn sm primary" onclick="fbToMovie(-1)">🎬 Name it → Tdarr</button></div>` : ""}
       <div class="small muted" style="margin-bottom:4px">${d.entries.length} item(s) · ${gb(d.total)}</div>
       ${d.path ? `<div class="row fb-row" onclick="fbGo(FB.root, FB.data.path.split('/').slice(0,-1).join('/'))"><span class="fb-ic">↩</span><div class="main"><div class="t muted">Up one level</div></div></div>` : ""}
       ${ents.length ? ents.map((e,i)=>`
@@ -974,12 +977,14 @@ async function fbOpen(p){
   }
 }
 async function fbToMovie(i){
-  const e = FB.view[i];
+  const e = i < 0 ? {path: FB.data.unident_folder, name: base(FB.data.unident_folder)} : FB.view[i];
   const guess = e.name.replace(/[_.]+/g," ").replace(/\s*\(\d{4}\).*/,"").replace(/\b(us|uk|bd|bluray|disc\s*\d)\b/ig,"").trim();
   const title = prompt("Movie title (as on TMDb):", guess); if (!title) return;
   const ym = e.name.match(/\((\d{4})\)/), year = prompt("Year:", ym ? ym[1] : ""); if (!year) return;
   try { const r = await api("/api/files/to-movie",{body:{path:e.path, title, year}});
-        toast(`🎬 ${esc(r.name)} is on its way to Tdarr` + (r.left.length?`<br><span class="muted">${r.left.length} other title(s) left in the folder</span>`:""), 7000); files($("#view")); }
+        toast(`🎬 ${esc(r.name)} is on its way to Tdarr` + (r.left.length?`<br><span class="muted">${r.left.length} other title(s) left in the folder</span>`:""), 7000);
+        if (i < 0 && !r.left.length) FB.path = FB.path.split("/").slice(0,-1).join("/");
+        files($("#view")); }
   catch(err){ toast("❌ "+esc(err.message), 8000); }
 }
 async function fbTrash(list){

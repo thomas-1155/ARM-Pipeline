@@ -1860,8 +1860,10 @@ def browse(root_key, rel=""):
                         "mtime": st.st_mtime, "video": (not isdir) and p.suffix.lower() in VIDEO_EXT,
                         "busy": inuse, "path": str(p)})
     relp = str(d.relative_to(root)) if d != root else ""
+    in_unident = d.parent.resolve() == UNIDENT.resolve()
     return {"roots": [{"key": k, "label": v[0], "note": v[2]} for k, v in FILE_ROOTS.items() if v[1].exists()],
             "root": root_key, "label": label, "path": relp, "entries": entries,
+            "unident_folder": str(d) if in_unident else None,
             "total": sum(e["size"] for e in entries)}
 
 
