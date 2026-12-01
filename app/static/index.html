@@ -721,7 +721,9 @@ function organiser(v){
     <div class="card"><h2>Inbox (ripped TV waiting to be matched)</h2>
       ${inbox.length ? inbox.map(i=>`
         <div class="row"><div class="main"><div class="t">${esc(i.name)}</div>
-          <div class="d">${i.files} file(s) · ${gb(i.size)} ${i.nosubs?`· subtitle download failed, auto-retry ${i.retry_at? "after "+new Date(i.retry_at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):""}`:""}</div></div>
+          <div class="d">${i.files} file(s) · ${gb(i.size)} ${i.nosubs?`· subtitle download failed, auto-retry ${i.retry_at? "after "+new Date(i.retry_at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):""}`:""}</div>
+          ${i.subs ? `<div class="d" style="color:${i.subs.state==="error"?"var(--err)":i.subs.state==="done"?"var(--ok)":"var(--accent)"}">💬 ${i.subs.state==="fetching"?`<span class="spin"></span> `:""}${esc(i.subs.msg)}${i.subs.state==="fetching"&&i.subs.total?` (${i.subs.got}/${i.subs.total})`:""}${i.subs.state==="error"?" – retrying every 30 min":""}</div>`
+            : i.needsubs ? `<div class="d" style="color:var(--accent)">💬 waiting for subtitles to be fetched…</div>` : ""}</div>
           ${i.nosubs?`<button class="btn sm" onclick="retryInbox('${encodeURIComponent(i.path)}')">Retry now</button>`:`<span class="pill">waiting</span>`}
         </div>`).join("") : `<div class="empty">Inbox is empty.</div>`}
     </div>
