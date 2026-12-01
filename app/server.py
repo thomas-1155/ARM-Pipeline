@@ -135,11 +135,14 @@ def matcher_secrets():
             if all(n in k for n in need) and not any(a in k for a in avoid) and isinstance(v, str) and v:
                 return v
         return ""
+    exact = lambda *ks: next((cfg[k] for k in ks if isinstance(cfg.get(k), str) and cfg[k]), "")
     return {
-        "tmdb": pick("tmdb"),
-        "os_key": pick("open", "key") or pick("subtitle", "api") or pick("api_key", avoid=("tmdb",)),
-        "os_user": pick("open", "user") or pick("username"),
-        "os_pass": pick("open", "pass") or pick("password"),
+        "tmdb": exact("tmdb_api_key") or pick("tmdb"),
+        # exact names first: "open_subtitles_user_agent" also contains "open" and "user"
+        "os_key": exact("open_subtitles_api_key") or pick("open", "key") or pick("subtitle", "api") or pick("api_key", avoid=("tmdb",)),
+        "os_user": exact("open_subtitles_username") or pick("open", "username") or pick("username"),
+        "os_pass": exact("open_subtitles_password") or pick("open", "pass") or pick("password"),
+        "os_agent": exact("open_subtitles_user_agent"),
     }
 
 
@@ -1185,7 +1188,7 @@ def opensubs_headers(auth=False):
     s = matcher_secrets()
     if not s["os_key"]:
         raise RuntimeError("no OpenSubtitles API key found in the matcher config")
-    h = {"Api-Key": s["os_key"], "User-Agent": "RipperPipeline v1"}
+    h = {"Api-Key": s["os_key"], "User-Agent": s.get("os_agent") or "RipperPipeline v1"}
     if auth:
         if not _os_token["token"] or now() - _os_token["t"] > 3600 * 12:
             r = http_json(f"{_os_token['base']}/api/v1/login", "POST",
