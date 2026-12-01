@@ -864,7 +864,7 @@ async function extras(v){
           <button class="btn primary" onclick="xApprove(${x.job_id})">✅ Approve & move</button>
           <button class="btn sm" onclick="xRescan(${x.job_id})">↻ Look up again</button>
           <button class="btn sm danger" style="margin-left:auto" onclick="xDiscard(${x.job_id})">Discard all</button></div>
-        <div class="small muted" style="margin-top:6px">Extras go to <span class="mono">Movies/${esc(d.owned?.folder || x.title+" ("+x.year+")")}/&lt;type&gt;/</span> as ripped (not re-encoded). “Main feature” goes to Tdarr as usual. Skipped files go to a trash folder for ${esc(window.SET?.trash_days ?? 7)} days.</div>` : ""}
+        <div class="small muted" style="margin-top:6px">Extras go to <span class="mono">Movies/${esc(d.owned?.folder || x.title+" ("+x.year+")")}/&lt;type&gt;/</span> encoded to HEVC on the Ripper first, so only the finished MKVs land on the NAS. “Main feature” goes to Tdarr as usual. Skipped files go to a trash folder for ${esc(window.SET?.trash_days ?? 7)} days.</div>` : ""}
     </div>`;
   };
   v.innerHTML = `
@@ -1074,7 +1074,7 @@ async function settingsView(v){
       <div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm" onclick="testJf()">Test connection</button><button class="btn sm" onclick="jfScan()">Scan library now</button></div>
     </div>
     <div class="card"><h2>Config backup</h2>
-      ${tog("backup_enabled","Back up the Ripper's setup every night","Compose file, .env, scripts, ARM/Tdarr/matcher configs, HandBrake presets, ARM database, this app's settings + history → NAS")}
+      ${tog("backup_enabled","Back up the Ripper's setup every night","Compose file, .env, scripts, ARM/Tdarr/matcher configs, HandBrake presets, ARM database, this app's settings + history – kept on the Ripper")}
       ${num("backup_hour","At","h")}
       ${num("backup_keep","Keep the last","copies")}
       <div id="bklist" class="small muted"></div>

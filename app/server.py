@@ -33,7 +33,8 @@ UNIDENT    = Path("/mnt/scratch/arm/media/completed/unidentified")
 WORK       = Path("/mnt/scratch/tvmatch/work")
 READY      = Path("/mnt/scratch/tvmatch/ready")
 STAGING    = Path("/mnt/scratch/tvmatch/staging")
-UNMATCHED  = Path("/mnt/media/_rips/_unmatched")
+UNMATCHED  = Path(E("UNMATCHED_DIR", "/mnt/scratch/tvmatch/unmatched"))   # on the Ripper, not the NAS
+OLD_UNMATCHED = Path("/mnt/media/_rips/_unmatched")                          # where it used to be
 MOVIES     = Path("/mnt/media/Movies")
 TVSHOWS    = Path("/mnt/media/TV Shows")
 TVLOG      = Path("/mnt/scratch/tvmatch/tvmatch.log")
@@ -1676,7 +1677,7 @@ def move_to_trash(paths):
     for p in paths:
         name = Path(p).name
         try:
-            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV, DONE_TV, UNIDENT, READY)
+            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV, DONE_TV, UNIDENT, READY, UNMATCHED)
             root, area = trash_root_for(src)
             dst = root / stamp / src.relative_to(area)
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1728,6 +1729,7 @@ def empty_trash(older_than_days=None):
 FILE_ROOTS = {  # key: (label, path, note) - Ripper SSD only; the NAS holds finished encodes and is left alone
     "ssd": ("Finished rips", SCRATCH_MEDIA / "completed", "Ripper SSD · movies, TV, unidentified"),
     "tvready": ("TV for Tdarr", READY, "Ripper SSD · matched episodes"),
+    "unmatched": ("Unmatched", UNMATCHED, "Ripper SSD · episodes that need you"),
 }
 _dirsize = {}
 
@@ -1811,7 +1813,7 @@ def trash_by_hand(paths, note=""):
         except PermissionError:
             refused.append(f"{Path(p).name}: only the Ripper SSD can be cleaned from here")
             continue
-        protected = {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT)}
+        protected = {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT, UNMATCHED)}
         if rp in protected:
             refused.append(f"{rp.name}: that's one of the pipeline's own folders")
             continue
@@ -2402,7 +2404,8 @@ def _restart_self():
 
 
 # ------------------------------------------------------------------ nightly config backup to the NAS
-BACKUP_DIR = Path(E("BACKUP_DIR", "/mnt/media/_backups/ripper"))
+BACKUP_DIR = Path(E("BACKUP_DIR", "/mnt/scratch/pipeline-app/backups"))
+OLD_BACKUP_DIR = Path("/mnt/media/_backups/ripper")
 HOST_HOME = Path(E("HOST_HOME", "/host/home"))
 HOST_SYSTEMD = Path(E("HOST_SYSTEMD", "/host/systemd"))
 BACKUP_ITEMS = [  # (source, name inside the archive)
@@ -2427,9 +2430,6 @@ SKIP_DIRS = {"logs", "Logs", "cache", "Cache", "Backups", "backup", "node_module
 def run_backup():
     import tarfile
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    ign = BACKUP_DIR.parent / ".ignore"
-    if not ign.exists():
-        ign.write_text("backups - ignored by Jellyfin\n")
     stamp = time.strftime("%Y%m%d-%H%M")
     out = BACKUP_DIR / f"ripper-config-{stamp}.tar.gz"
     tmp = out.with_suffix(".part")
@@ -2890,11 +2890,16 @@ def extras_approve(job_id, rows, title=None, year=None):
                 os.rename(stage / dst.name, dst)
                 shutil.rmtree(stage, ignore_errors=True)
                 chown_tree(dst.parent)
-            else:
+            else:  # encode on the Ripper, then only the finished MKV goes to the NAS
+                enc = EXTRAS_WORK / (uuid.uuid4().hex[:10] + ".mkv")
+                encode_extra(src, enc, task, 100 * i / n, 85 / n)
                 tmp = dst.with_name("." + dst.name + ".part")
-                move_file(src, str(tmp), task, 100 * i / n, 100 / n)
+                move_file(str(enc), str(tmp), task, 100 * i / n + 85 / n, 15 / n)
                 os.rename(tmp, dst)
                 chown_tree(movie_dir)
+                t = EXTRAS_TRASH / stamp / Path(src).name  # keep the original rip a few days, on the Ripper
+                t.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(src, t)
             moved += 1
         remove_if_empty(x["folder"])
         x["state"] = "done"
@@ -2905,6 +2910,98 @@ def extras_approve(job_id, rows, title=None, year=None):
         _jf["pending"] = True
         task["msg"] = x["data"]["result"]
     return start_task("extras", f"extras → {movie_dir.name}", job)
+
+
+EXTRAS_WORK = Path("/mnt/scratch/pipeline-app/extras-work")
+
+
+def _interlaced(path):
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=field_order",
+                            "-of", "csv=p=0", path], capture_output=True, text=True, timeout=30)
+        return r.stdout.strip() not in ("", "progressive", "unknown")
+    except Exception:
+        return False
+
+
+def encode_extra(src, out, task, base=0, span=100):
+    """Shrink one extra to HEVC (GPU) with stereo AAC; subtitles copied. Falls back to H.264 / CPU."""
+    EXTRAS_WORK.mkdir(parents=True, exist_ok=True)
+    dur = probe(src)["duration"] or 1
+    inter = _interlaced(src)
+    common_in = ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+                 "-c:s", "copy", "-max_muxing_queue_size", "4096", "-progress", "pipe:1", "-nostats"]
+    attempts = []
+    if vaapi_ok():
+        vf = "format=nv12,hwupload" + (",deinterlace_vaapi" if inter else "")
+        for codec in ("hevc_vaapi", "h264_vaapi"):
+            attempts.append(["-vaapi_device", VAAPI_DEVICE, "-i", src, *common_in, "-vf", vf, "-c:v", codec,
+                             "-rc_mode", "CQP", "-qp", "24" if codec == "hevc_vaapi" else "22"])
+    attempts.append(["-i", src, *common_in, *(["-vf", "yadif"] if inter else []), "-c:v", "libx264",
+                     "-preset", "veryfast", "-crf", "21"])
+    last = ""
+    for args in attempts:
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args, str(out)]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for line in p.stdout:
+            if line.startswith("out_time_ms="):
+                try:
+                    task["progress"] = int(base + span * min(1, int(line.split("=")[1]) / 1e6 / dur))
+                except ValueError:
+                    pass
+        p.wait()
+        last = p.stderr.read()[-300:]
+        if p.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            return
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+    raise RuntimeError(f"couldn't encode {Path(src).name}: {last.strip()}")
+
+
+# ------------------------------------------------------------------ keep everything but final encodes off the NAS
+_mig = {"t": 0}
+
+
+def migrate_off_nas():
+    """Move leftovers of the old layout (unmatched episodes, config backups) from the NAS to the Ripper."""
+    if now() - _mig["t"] < 120 or any(t["kind"] == "migrate" and t["state"] == "running" for t in TASKS.values()):
+        return
+    _mig["t"] = now()
+    if OLD_BACKUP_DIR.exists():
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        for f in OLD_BACKUP_DIR.glob("ripper-config-*.tar.gz"):
+            try:
+                shutil.copy2(f, BACKUP_DIR / f.name)
+                f.unlink()
+            except OSError:
+                pass
+        for d in (OLD_BACKUP_DIR, OLD_BACKUP_DIR.parent):
+            for junk in d.glob(".ignore"):
+                junk.unlink()
+            remove_if_empty(d)
+    if UNMATCHED.resolve() == OLD_UNMATCHED.resolve() or not OLD_UNMATCHED.exists():
+        return
+    files = [f for f in OLD_UNMATCHED.rglob("*") if f.is_file() and now() - f.stat().st_mtime > 120]
+    if not files:
+        return
+
+    def job(task):
+        for i, f in enumerate(files):
+            if not f.exists():
+                continue
+            dst = UNMATCHED / f.relative_to(OLD_UNMATCHED)
+            task["msg"] = f"{i + 1}/{len(files)}: {f.name}"
+            tmp = dst.with_name("." + dst.name + ".part")
+            move_file(str(f), str(tmp), task, 100 * i / len(files), 100 / len(files))
+            os.rename(tmp, dst)
+        for d in sorted((d for d in OLD_UNMATCHED.rglob("*") if d.is_dir()), key=lambda d: -len(d.parts)):
+            remove_if_empty(d)
+        remove_if_empty(OLD_UNMATCHED)
+        task["msg"] = f"moved {len(files)} file(s) from the NAS to the Ripper"
+        tidy_note(f"Moved {len(files)} unmatched file(s) off the NAS onto the Ripper")
+    start_task("migrate", "unmatched episodes → Ripper", job)
 
 
 def extras_discard(job_id):
@@ -2962,6 +3059,7 @@ def watch_loop():
             health_alerts(health())
             watch_events()
             extras_watch()
+            migrate_off_nas()
             maybe_backup()
             jellyfin_watch()
         except Exception as e:
