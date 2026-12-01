@@ -568,11 +568,19 @@ def _parse_makemkv_info(text):
 def precheck_disc(j):
     """During ARM's countdown, list the disc's titles and compare ARM's main-feature pick with TMDb's runtime."""
     jid = j["job_id"]
-    if jid in PRECHECK or j.get("video_type") == "series" or j.get("extras") or not j.get("mainfeature"):
+    if j.get("video_type") == "series" or j.get("extras") or not j.get("mainfeature"):
+        return
+    prev = PRECHECK.get(jid)
+    key = (letters(j.get("title") or ""), str(j.get("year") or "")[:4])
+    if prev and prev.get("key") == key:
+        return
+    if prev and prev.get("state") == "done" and prev.get("titles"):   # title edited: re-judge without re-reading the disc
+        tm = tmdb_movie_info(j.get("title") or "", j.get("year") or "")
+        PRECHECK[jid] = judge_titles(prev["titles"], prev.get("arm_pick"), tm.get("runtime"), key)
         return
     if not j.get("wait_until") or j["wait_until"] - now() < 150:   # not enough time left to read the disc safely
         return
-    PRECHECK[jid] = {"state": "reading"}
+    PRECHECK[jid] = {"state": "reading", "key": key}
 
     def work():
         out = ARM_LOGS / f".titles-{jid}.txt"
@@ -590,12 +598,9 @@ def precheck_disc(j):
         cand = [t for t in titles if cfg_min <= t["dur"] <= cfg_max]
         arm_pick = sorted(cand, key=lambda t: (-t.get("chapters", 0), -t.get("size", 0), t["id"]))[0] if cand else None
         tm = tmdb_movie_info(j.get("title") or "", j.get("year") or "")
-        rt = tm.get("runtime")
-        fits = [t for t in titles if runtime_match(t["dur"], rt) and not looks_like_gallery({"duration": t["dur"], "size": t.get("size", 0)})]
-        best = max(fits, key=lambda t: t.get("size", 0)) if fits else None
-        wrong = bool(arm_pick and best and arm_pick["id"] != best["id"] and not runtime_match(arm_pick["dur"], rt))
-        PRECHECK[jid] = {"state": "done", "titles": sorted(titles, key=lambda t: -t["dur"])[:12], "arm_pick": arm_pick,
-                         "best": best, "runtime": rt, "wrong": wrong}
+        res = judge_titles(sorted(titles, key=lambda t: -t["dur"])[:12], arm_pick, tm.get("runtime"), key)
+        PRECHECK[jid] = res
+        rt, best, wrong = res["runtime"], res["best"], res["wrong"]
         if wrong:
             notify("error", f"⚠️ {j.get('title')}: ARM is about to rip title {arm_pick['id']} ({hms(arm_pick['dur'])}) as the movie, "
                             f"but TMDb says it runs {rt} min – title {best['id']} ({hms(best['dur'])}) fits.\n"
@@ -605,6 +610,15 @@ def precheck_disc(j):
         except OSError:
             pass
     threading.Thread(target=work, daemon=True).start()
+
+
+def judge_titles(titles, arm_pick, rt, key):
+    fits = [t for t in titles if runtime_match(t["dur"], rt) and not looks_like_gallery({"duration": t["dur"], "size": t.get("size", 0)})]
+    best = max(fits, key=lambda t: t.get("size", 0)) if fits else None
+    pick_ok = bool(arm_pick and runtime_match(arm_pick["dur"], rt))
+    wrong = bool(arm_pick and best and arm_pick["id"] != best["id"] and not pick_ok)
+    return {"state": "done", "key": key, "titles": titles, "arm_pick": arm_pick, "best": best, "runtime": rt,
+            "wrong": wrong, "pick_ok": pick_ok}
 
 
 def hms(sec):
