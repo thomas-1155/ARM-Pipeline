@@ -520,9 +520,13 @@ function afterOverview(){ setTimeout(loadRecent, 0); }
 function toggleStage(k){ openStage = openStage===k ? null : k; render(); }
 function stageList(k){
   const keys = k==="tvinbox" ? ["tvinbox","work"] : k==="ready" ? ["movies","ready"] : [k];
-  const items = keys.flatMap(x => stage(x).files.map(f=>({...f, st: stage(x).label})));
+  const active = (S.tdarr.workers||[]).filter(w=>w.file);
+  const items = keys.flatMap(x => stage(x).files.map(f=>{
+      const w = active.find(w => String(w.file).endsWith("/"+f.rel));
+      return {...f, st: w ? `🎞 encoding now · ${Math.round(w.percentage||0)}%` : stage(x).label, now: !!w};
+    })).sort((a,b)=> b.now - a.now);
   return `<div style="margin-top:12px">${items.length ? items.map(f=>`
-    <div class="row" ${f.encoded?`style="opacity:.7;cursor:pointer" onclick="go('cleanup')"`:""}><div class="main"><div class="t">${esc(f.rel)}</div><div class="d">${f.encoded?`<span style="color:var(--ok)">✔ already encoded into your library</span> – leftover original, clear it in Cleanup`:esc(f.st)} · ${gb(f.size)} · ${ago(f.mtime)}</div></div></div>`).join("")
+    <div class="row" ${f.encoded?`style="opacity:.7;cursor:pointer" onclick="go('cleanup')"`:""}><div class="main"><div class="t">${esc(f.rel)}</div><div class="d">${f.encoded?`<span style="color:var(--ok)">✔ already encoded into your library</span> – leftover original, clear it in Cleanup`:f.now?`<span style="color:var(--accent)">${esc(f.st)}</span>`:esc(f.st)} · ${gb(f.size)} · ${ago(f.mtime)}</div></div></div>`).join("")
     : `<div class="empty">Nothing here.</div>`}</div>`;
 }
 
