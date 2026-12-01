@@ -973,6 +973,35 @@ def tmdb(path, **params):
     return http_json(f"https://api.themoviedb.org/3{path}?{urllib.parse.urlencode(params)}")
 
 
+_posters = {}
+
+
+def poster_for(title, year="", kind=""):
+    """TMDb poster + backdrop for a title (cached). kind: 'tv' | 'movie' | ''."""
+    key = (letters(title), str(year)[:4], kind)
+    hit = _posters.get(key)
+    if hit and now() - hit["t"] < 86400 * 7:
+        return hit["data"]
+    data = {"poster": None, "backdrop": None, "title": None}
+    try:
+        if kind == "tv":
+            res = tmdb("/search/tv", query=title, **({"first_air_date_year": year} if year else {})).get("results", [])
+        elif kind == "movie":
+            res = tmdb("/search/movie", query=title, **({"year": year} if year else {})).get("results", [])
+        else:
+            res = [r for r in tmdb("/search/multi", query=title).get("results", []) if r.get("media_type") in ("movie", "tv")]
+        if res:
+            r = res[0]
+            img = "https://image.tmdb.org/t/p/"
+            data = {"poster": img + "w342" + r["poster_path"] if r.get("poster_path") else None,
+                    "backdrop": img + "w780" + r["backdrop_path"] if r.get("backdrop_path") else None,
+                    "title": r.get("title") or r.get("name")}
+    except Exception as e:
+        data["error"] = str(e)
+    _posters[key] = {"t": now(), "data": data}
+    return data
+
+
 def parse_folder_guess(name):
     """'Ted Lasso (2020) S03 20261126-0728' -> show, year, season."""
     n = re.sub(r"\s\d{8}-\d{4}$", "", name)
@@ -2900,6 +2929,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_file(extras_thumb(q["path"]), "image/jpeg", "max-age=86400")
             if p == "/api/suggest":
                 return self.send_json(suggest_episode(q["path"], q["tmdb"], q["season"], q.get("show", "")))
+            if p == "/api/poster":
+                return self.send_json(poster_for(q.get("title", ""), q.get("year", ""), q.get("kind", "")))
             if p == "/api/update/status":
                 return self.send_json(update_status())
             if p == "/api/system":
