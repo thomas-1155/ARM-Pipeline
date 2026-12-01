@@ -696,11 +696,41 @@ def tv_inbox():
 
 
 # ------------------------------------------------------------------ status
+_libidx = {"t": 0, "idx": {}}
+
+
+def library_encoded_index():
+    """(letters(title), year) -> Movies folder that already holds a new ' - 1080p/2160p.mkv' encode (cached 60 s)."""
+    if now() - _libidx["t"] < 60:
+        return _libidx["idx"]
+    idx = {}
+    if MOVIES.exists():
+        for d in MOVIES.iterdir():
+            m = FOLDER_RE.match(d.name)
+            if d.is_dir() and m:
+                try:
+                    if any(NEW_ENC.search(e.name) for e in d.iterdir() if e.is_file()):
+                        idx[(letters(m["name"]), m["year"])] = d
+                except OSError:
+                    pass
+    _libidx.update(t=now(), idx=idx)
+    return idx
+
+
 def stage_summary():
     out = []
+    idx = None
     for key, label, root in STAGES:
         vids = list_videos(root)
-        out.append({"key": key, "label": label, "path": str(root), "count": len(vids),
+        leftovers = 0
+        if key == "movies" and vids:
+            idx = idx if idx is not None else library_encoded_index()
+            for v in vids:
+                m = FOLDER_RE.match(Path(v["rel"]).parts[0])
+                if m and (letters(m["name"]), m["year"]) in idx:
+                    v["encoded"] = True
+                    leftovers += 1
+        out.append({"key": key, "label": label, "path": str(root), "count": len(vids) - leftovers, "leftovers": leftovers,
                     "size": sum(v["size"] for v in vids), "files": vids[:200]})
     return out
 
@@ -1435,6 +1465,11 @@ def _size(p):
     return total
 
 
+def tdarr_busy_files():
+    td = _tdarr_cache.get("data") or {}
+    return [str(x.get("file")) for x in td.get("queue", []) + td.get("workers", [])]
+
+
 def cleanup_candidates():
     cands = []
     lib_new = {}  # normalized "title year" -> folder with a new encode
@@ -1478,15 +1513,17 @@ def cleanup_candidates():
                                   "paths": [str(d)], "label": f"Movies/{d.name}", "size": _size(d),
                                   "keep": [str(newest_encode(twin) or "")], "old_video": biggest_video(d)})
     # backlog sources that are already encoded into the library
-    src_movies = RIPS / "movies"
-    if src_movies.exists():
+    busy = tdarr_busy_files()
+    for src_movies, where in ((RIPS / "movies", "_rips/movies"), (DONE_MOV, "Ripper SSD · completed/movies")):
+        if not src_movies.exists():
+            continue
         for d in src_movies.iterdir():
             m = FOLDER_RE.match(d.name)
             if d.is_dir() and m:
                 key = (letters(m["name"]), m["year"])
-                if key in lib_new:
+                if key in lib_new and not any(d.name in b for b in busy):
                     cands.append({"kind": "encoded source", "why": f"already in library as {lib_new[key].name}",
-                                  "paths": [str(d)], "label": f"_rips/movies/{d.name}", "size": _size(d),
+                                  "paths": [str(d)], "label": f"{where}/{d.name}", "size": _size(d),
                                   "keep": [str(newest_encode(lib_new[key]) or "")], "old_video": biggest_video(d)})
     src_tv = RIPS / "tv"
     if src_tv.exists() and TVSHOWS.exists():
@@ -1605,22 +1642,32 @@ def deletion_log(limit=200):
 
 
 MEDIA_ROOT = Path("/mnt/media")
+SCRATCH_MEDIA = Path("/mnt/scratch/arm/media")
 TRASH_NAME = "_trash"
 
 
 def trash_root_for(src):
     """Trash lives inside the same top-level folder (= same NAS dataset), so moves stay instant."""
-    top = Path(src).relative_to(MEDIA_ROOT).parts[0]
-    root = MEDIA_ROOT / top / TRASH_NAME
+    if str(src).startswith(str(SCRATCH_MEDIA) + "/"):
+        # on the Ripper SSD keep trash beside raw/ and completed/ so neither ARM nor Tdarr ever looks in it
+        root = SCRATCH_MEDIA / TRASH_NAME
+        root.mkdir(parents=True, exist_ok=True)
+        return root, SCRATCH_MEDIA
+    base = MEDIA_ROOT
+    top = Path(src).relative_to(base).parts[0]
+    root = base / top / TRASH_NAME
     root.mkdir(parents=True, exist_ok=True)
     ign = root / ".ignore"  # Jellyfin skips folders containing .ignore
     if not ign.exists():
         ign.write_text("Ripper Pipeline trash - ignored by Jellyfin\n")
-    return root, top
+    return root, base / top
 
 
 def trash_roots():
-    return [d for d in MEDIA_ROOT.glob(f"*/{TRASH_NAME}") if d.is_dir()]
+    roots = [d for d in MEDIA_ROOT.glob(f"*/{TRASH_NAME}") if d.is_dir()]
+    if (SCRATCH_MEDIA / TRASH_NAME).is_dir():
+        roots.append(SCRATCH_MEDIA / TRASH_NAME)
+    return roots
 
 
 def move_to_trash(paths):
@@ -1629,9 +1676,9 @@ def move_to_trash(paths):
     for p in paths:
         name = Path(p).name
         try:
-            src = safe_under(p, MOVIES, TVSHOWS, RIPS)
-            root, top = trash_root_for(src)
-            dst = root / stamp / src.relative_to(MEDIA_ROOT / top)
+            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV)
+            root, area = trash_root_for(src)
+            dst = root / stamp / src.relative_to(area)
             dst.parent.mkdir(parents=True, exist_ok=True)
             os.rename(src, dst)
             moved += 1
@@ -1647,7 +1694,7 @@ def move_to_trash(paths):
 def trash_list():
     out = []
     for root in trash_roots():
-        area = root.parent.name
+        area = "Ripper SSD" if str(root).startswith(str(SCRATCH_MEDIA)) else root.parent.name
         for d in sorted((x for x in root.iterdir() if x.is_dir()), reverse=True):
             out.append({"name": f"{area} · {d.name}", "size": _size(d),
                         "items": [f"{area}/{x.relative_to(d)}" for x in d.glob("*")][:20]})

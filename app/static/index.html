@@ -509,7 +509,7 @@ function stageList(k){
   const keys = k==="tvinbox" ? ["tvinbox","work"] : k==="ready" ? ["movies","ready"] : [k];
   const items = keys.flatMap(x => stage(x).files.map(f=>({...f, st: stage(x).label})));
   return `<div style="margin-top:12px">${items.length ? items.map(f=>`
-    <div class="row"><div class="main"><div class="t">${esc(f.rel)}</div><div class="d">${esc(f.st)} · ${gb(f.size)} · ${ago(f.mtime)}</div></div></div>`).join("")
+    <div class="row" ${f.encoded?`style="opacity:.7;cursor:pointer" onclick="go('cleanup')"`:""}><div class="main"><div class="t">${esc(f.rel)}</div><div class="d">${f.encoded?`<span style="color:var(--ok)">✔ already encoded into your library</span> – leftover original, clear it in Cleanup`:esc(f.st)} · ${gb(f.size)} · ${ago(f.mtime)}</div></div></div>`).join("")
     : `<div class="empty">Nothing here.</div>`}</div>`;
 }
 
