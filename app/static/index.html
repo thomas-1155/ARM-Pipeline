@@ -983,6 +983,15 @@ async function fbPlay(path){
 function fbStop(){ const fv=$("#fvid"); if(FB.hls){FB.hls.destroy();FB.hls=null;} fv.pause(); fv.removeAttribute("src"); fv.load(); $("#fplayer").style.display="none"; api("/api/play/stop",{body:{}}).catch(()=>{}); }
 
 /* ---------------- history ---------------- */
+function days7(rows){  // last 7 days, oldest first, zero-filled: [isoDate, count, label]
+  const m = Object.fromEntries(rows), out = [];
+  for (let i=6;i>=0;i--){
+    const d = new Date(Date.now() - i*86400000);
+    const iso = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+    out.push([iso, m[iso]||0, i===0 ? "Today" : d.toLocaleDateString([], {weekday:"short"})]);
+  }
+  return out;
+}
 async function history(v){
   v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
   let r; try { r = await api("/api/history?limit=120&days=7"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
@@ -995,8 +1004,12 @@ async function history(v){
       <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;text-align:center">
         ${[["Discs ripped",c("ripped")],["Encodes",c("encoded")],["Space saved",(b.encoded?.saved_gb||0)+" GB"],["Failures",c("rip_failed")+c("encode_failed")],["All-time saved",r.stats.total_saved_gb+" GB"]].map(([k,val])=>`
           <div class="step" style="cursor:default"><div class="k">${k}</div><div class="v" style="font-size:20px">${val}</div></div>`).join("")}</div>
-      ${r.stats.encodes_per_day.length ? `<div style="display:flex;align-items:flex-end;gap:6px;height:80px;margin-top:14px">${r.stats.encodes_per_day.map(([d,n])=>`
-        <div style="flex:1;text-align:center" title="${esc(d)}: ${n}"><div style="background:var(--accent);border-radius:4px 4px 0 0;height:${Math.max(4, 60*n/maxDay)}px"></div><div class="small muted">${esc(d.slice(5))}</div></div>`).join("")}</div>` : ""}
+      <div class="small muted" style="margin:14px 0 6px">Encodes per day</div>
+      <div style="display:flex;align-items:flex-end;gap:8px;height:96px">${days7(r.stats.encodes_per_day).map(([d,n,label])=>`
+        <div style="flex:1;text-align:center;display:flex;flex-direction:column;justify-content:flex-end;height:100%" title="${esc(d)}: ${n} encode(s)">
+          <div class="small" style="margin-bottom:2px;${n?"":"visibility:hidden"}">${n}</div>
+          <div style="background:${n?"var(--accent)":"var(--line)"};border-radius:4px 4px 0 0;height:${n ? Math.max(6, 60*n/maxDay) : 3}px;max-width:44px;width:100%;margin:0 auto"></div>
+          <div class="small muted" style="margin-top:4px">${esc(label)}</div></div>`).join("")}</div>
     </div>
     <div class="card"><h2>Activity</h2>${r.events.length ? r.events.map(e=>`
       <div class="row"><div class="main"><div class="t" style="white-space:normal">${icon[e.kind]||"•"} ${esc(e.title)}</div>
