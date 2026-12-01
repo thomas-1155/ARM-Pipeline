@@ -459,7 +459,7 @@ function overview(v){
       <div class="stat"><div class="sv">${Math.round(b.encoded?.saved_gb||0)}<small> GB</small></div><div class="sk">space saved</div></div>
       <div class="stat"><div class="sv">${Math.round(hs.total_saved_gb||0)}<small> GB</small></div><div class="sk">saved all-time</div></div>
     </div>` : "";
-  const icon = {ripped:"💿",rip_failed:"❌",organised:"📺",organiser_error:"⚠️",encoded:"🎞",encode_failed:"❌",extras:"🎁",backup:"💾",backup_failed:"❌",trashed:"🗑",purged:"🔥",app_update:"⬆️"};
+  const icon = {renamed:"✏️",ripped:"💿",rip_failed:"❌",organised:"📺",organiser_error:"⚠️",encoded:"🎞",encode_failed:"❌",extras:"🎁",backup:"💾",backup_failed:"❌",trashed:"🗑",purged:"🔥",app_update:"⬆️"};
   const verb = {ripped:"Ripped",rip_failed:"Rip failed",organised:"Organised",organiser_error:"Organiser problem",encoded:"Encoded",encode_failed:"Encode failed",extras:"Extras added",backup:"Backed up",backup_failed:"Backup failed",trashed:"Cleaned up",purged:"Emptied trash",app_update:"App updated"};
   const acts = (OV.hist?.events||[]).slice(0,7).map(e=>`
     <div class="act"><span class="ai">${icon[e.kind]||"•"}</span><div class="main"><div class="t">${esc(verb[e.kind]||e.kind)} <span class="muted">·</span> ${esc(String(e.title).replace(/ - (1080p|2160p)\.mkv$/,""))}</div>
@@ -963,6 +963,7 @@ async function files(v, keep){
         <div class="small muted">💬 ${i.subs.map(a=>esc(`${a.lang} ${a.codec}`)).join(" · ") || "no subtitles"}</div>`}
       <div style="display:flex;gap:8px;margin-top:10px">
         <button class="btn sm primary" onclick="fbPlay(FB.open)">▶ Play</button>
+        ${e.busy ? "" : `<button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>`}
         ${e.busy ? `<span class="pill run">in use</span>` : `<button class="btn sm danger" onclick="fbTrash([FB.open])">🗑 Delete</button>`}</div></div>`;
   };
   v.innerHTML = `
@@ -987,6 +988,7 @@ async function files(v, keep){
             <div class="d">${gb(e.size)} · ${ago(e.mtime)}${e.busy?` · <span style="color:var(--accent)">in use</span>`:""}</div>
             ${FB.open===e.path ? infoBox(e) : ""}</div>
           ${e.unident && !e.busy ? `<button class="btn sm" onclick="event.stopPropagation(); fbToMovie(${i})">🎬 Name it → Tdarr</button>` : ""}
+          ${e.dir && !e.busy ? `<button class="btn sm" title="Rename" onclick="event.stopPropagation(); fbRename(FB.view[${i}].path)">✏️</button>` : ""}
           ${e.dir?`<span class="muted">›</span>`:""}</div>`).join("") : `<div class="empty">Nothing here.</div>`}
     </div>
     ${FB.sel.size ? `<div class="fb-bar"><span>${FB.sel.size} selected · ${gb(selSize)}</span>
@@ -1014,6 +1016,13 @@ async function fbToMovie(i){
         if (i < 0 && !r.left.length) FB.path = FB.path.split("/").slice(0,-1).join("/");
         files($("#view")); }
   catch(err){ toast("❌ "+esc(err.message), 8000); }
+}
+async function fbRename(path){
+  const old = base(path), name = prompt("New name:", old);
+  if (!name || name === old) return;
+  try { const r = await api("/api/files/rename",{body:{path, name}});
+        toast(`✏️ Renamed to <b>${esc(r.name)}</b>`); if (FB.open===path) FB.open = r.path; files($("#view")); }
+  catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function fbTrash(list){
   const ents = FB.data.entries.filter(e=>list.includes(e.path)), size = ents.reduce((t,e)=>t+e.size,0);
@@ -1051,7 +1060,7 @@ async function history(v){
   let r; try { r = await api("/api/history?limit=120&days=7"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
   if (tab!=="history") return;
   const b = r.stats.by_kind, c = k => b[k]?.count || 0;
-  const icon = {ripped:"💿",rip_failed:"❌",organised:"📺",organiser_error:"⚠️",encoded:"🎞",encode_failed:"❌",extras:"🎁",backup:"💾",backup_failed:"❌",trashed:"🗑",purged:"🔥",app_update:"⬆️"};
+  const icon = {renamed:"✏️",ripped:"💿",rip_failed:"❌",organised:"📺",organiser_error:"⚠️",encoded:"🎞",encode_failed:"❌",extras:"🎁",backup:"💾",backup_failed:"❌",trashed:"🗑",purged:"🔥",app_update:"⬆️"};
   const maxDay = Math.max(1, ...r.stats.encodes_per_day.map(d=>d[1]));
   v.innerHTML = `
     <div class="card"><h2>Last 7 days</h2>

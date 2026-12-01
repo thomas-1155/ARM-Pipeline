@@ -1987,6 +1987,35 @@ def file_info(path):
             "audio": tr("audio"), "subs": tr("subtitle"), "size": p.stat().st_size}
 
 
+def rename_by_hand(path, new_name):
+    """Rename a file or folder on the Ripper SSD (same folder, new name)."""
+    roots = [v[1] for v in FILE_ROOTS.values()]
+    try:
+        src = safe_under(path, *roots)
+    except PermissionError:
+        raise PermissionError("only the Ripper SSD can be changed from here")
+    new_name = str(new_name).strip()
+    if not new_name or new_name in (".", "..") or "/" in new_name or new_name.startswith("."):
+        raise ValueError("that isn't a usable name")
+    new_name = re.sub(r'[\\:*?"<>|]', "", new_name)
+    protected = {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT, UNMATCHED)}
+    if src in protected:
+        raise PermissionError("that's one of the pipeline's own folders")
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    if any(b == str(src) or b.startswith(str(src) + "/") for b in busy):
+        raise PermissionError("in use right now (ripping or in Tdarr)")
+    if src.is_file() and src.suffix and not Path(new_name).suffix:
+        new_name += src.suffix          # keep .mkv if it was left off
+    dst = src.with_name(new_name)
+    if dst.exists():
+        raise FileExistsError(f"'{new_name}' already exists here")
+    os.rename(src, dst)
+    _dirsize.clear()
+    record("renamed", str(dst).replace(str(SCRATCH_MEDIA) + "/", "Ripper SSD/").replace("/mnt/scratch/", "Ripper SSD/"),
+           f"was {src.name}")
+    return {"ok": True, "path": str(dst), "name": dst.name}
+
+
 def trash_by_hand(paths, note=""):
     roots = [v[1] for v in FILE_ROOTS.values()]
     busy = {_tdarr_to_local(b) for b in busy_paths()}
@@ -3580,6 +3609,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"task": make_extra(b["id"], b.get("cat", "featurettes"))})
             if p == "/api/files/to-movie":
                 return self.send_json(unidentified_to_movie(b["path"], b["title"], b["year"]))
+            if p == "/api/files/rename":
+                return self.send_json(rename_by_hand(b["path"], b["name"]))
             if p == "/api/files/trash":
                 return self.send_json(trash_by_hand(b.get("paths", []), b.get("note", "")))
             if p == "/api/update/check":
