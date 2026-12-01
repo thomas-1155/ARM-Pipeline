@@ -148,6 +148,19 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
 .act .main{min-width:0;flex:1}
 .shelf{display:grid;grid-auto-flow:column;grid-auto-columns:104px;gap:10px;overflow-x:auto;padding-bottom:6px;scroll-snap-type:x mandatory}
 .shelf>a{scroll-snap-align:start}
+
+.fb-roots{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:12px}
+.seg{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;text-align:left;cursor:pointer;font-weight:650}
+.seg small{display:block;font-weight:400;color:var(--dim);font-size:11px;margin-top:2px}
+.seg.on{border-color:var(--accent);background:rgba(106,168,255,.08)}
+.crumbs{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:14px}
+.crumbs a{color:var(--accent);cursor:pointer}.crumbs span{color:var(--dim)}
+.fb-row{cursor:pointer;align-items:flex-start}.fb-row:hover{background:rgba(255,255,255,.02)}
+.fb-row input[type=checkbox]{margin-top:4px;width:18px;height:18px;accent-color:var(--accent)}
+.fb-ic{font-size:18px;width:24px;text-align:center}
+.fb-info{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px;cursor:default}
+.fb-bar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 14px);z-index:30;display:flex;gap:10px;align-items:center;
+  background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 12px;box-shadow:0 10px 30px rgba(0,0,0,.5);font-size:14px}
 </style>
 </head>
 <body>
@@ -260,7 +273,7 @@ async function api(path, opts={}) {
 function toast(msg, ms=4500){ const t=document.createElement("div"); t.className="toast"; t.innerHTML=msg; $("#toasts").appendChild(t); setTimeout(()=>t.remove(), ms); }
 
 /* ---------------- tabs ---------------- */
-const TABS = [["overview","Overview"],["arm","ARM"],["organiser","TV organiser"],["tdarr","Tdarr"],["unmatched","Unmatched"],["extras","Extras"],["history","History"],["cleanup","Cleanup"],["logs","Logs"],["settings","Settings"]];
+const TABS = [["overview","Overview"],["arm","ARM"],["organiser","TV organiser"],["tdarr","Tdarr"],["unmatched","Unmatched"],["extras","Extras"],["history","History"],["cleanup","Cleanup"],["files","Files"],["logs","Logs"],["settings","Settings"]];
 let tab = location.hash.slice(1) || "overview", S = null, openStage = null;
 function renderTabs(){
   const un = S ? (S.stages.find(x=>x.key==="unmatched")||{}).count : 0;
@@ -281,7 +294,7 @@ async function poll(){
     $("#pulse").classList.remove("stale");
     $("#updated").textContent = "updated " + new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
     renderTabs();
-    if (!["logs","unmatched","cleanup","settings","search","extras","history"].includes(tab) && !(tab==="arm" && editingJob)) render();
+    if (!["logs","unmatched","cleanup","settings","search","extras","history","files"].includes(tab) && !(tab==="arm" && editingJob)) render();
     trackTasks();
   } catch(e) { if (e.message!=="login") { $("#pulse").classList.add("stale"); $("#updated").textContent="offline – retrying"; } }
 }
@@ -299,8 +312,8 @@ function trackTasks(){
 /* ---------------- views ---------------- */
 function render(){
   const v = $("#view");
-  if (!S && !["logs","settings","cleanup","search","extras","history"].includes(tab)) { v.innerHTML = `<div class="card"><span class="spin"></span> Loading…</div>`; return; }
-  ({overview, arm, organiser, tdarr, unmatched, logs, cleanup, settingsView, search, extras, history})[tab==="settings"?"settingsView":tab]?.(v);
+  if (!S && !["logs","settings","cleanup","search","extras","history","files"].includes(tab)) { v.innerHTML = `<div class="card"><span class="spin"></span> Loading…</div>`; return; }
+  ({overview, arm, organiser, tdarr, unmatched, logs, cleanup, settingsView, search, extras, history, files})[tab==="settings"?"settingsView":tab]?.(v);
 }
 
 function stage(k){ return S.stages.find(x=>x.key===k) || {count:0,size:0,files:[]}; }
@@ -799,8 +812,8 @@ async function cleanup(v){
       <div class="row"><div class="main"><div class="t">🔥 Permanently deleted ${esc(d.label)}</div><div class="d">${new Date(d.ts*1000).toLocaleString()}${(d.files||[]).length?" · "+d.files.map(f=>esc(base(f))).join(" · "):""}</div></div></div>` : `
       <div class="row"><div class="main"><div class="t" style="white-space:normal;word-break:break-word">🗑 ${esc(d.label)}</div>
         <div class="d">${new Date(d.ts*1000).toLocaleString()} · ${d.size_gb!=null?d.size_gb+" GB · ":""}${esc(d.why||"")}</div>
-        <div class="d">kept: ${esc(d.keep||"?")}${d.keep_dur?` · ${Math.round(d.keep_dur/60)} min`:""}${d.old_dur?` (old ${Math.round(d.old_dur/60)} min)`:""}</div></div>
-        <span class="pill ${d.keep_exists_now===false?"err":d.keep_exists_now?"ok":""}">${d.keep_exists_now===false?"replacement gone!":d.keep_exists_now?"still there":d.verified?"verified":"unchecked"}</span></div>`).join("")
+        <div class="d">${d.kind==="by hand" ? "deleted by hand from Files" : "kept: "+esc(d.keep||"?")}${d.keep_dur?` · ${Math.round(d.keep_dur/60)} min`:""}${d.old_dur?` (old ${Math.round(d.old_dur/60)} min)`:""}</div></div>
+        <span class="pill ${d.keep_exists_now===false?"err":d.keep_exists_now?"ok":""}">${d.kind==="by hand"?"by hand":d.keep_exists_now===false?"replacement gone!":d.keep_exists_now?"still there":d.verified?"verified":"unchecked"}</span></div>`).join("")
       : `<div class="empty">Nothing deleted yet.</div>`; }).catch(e=>{ const el=$("#dellog"); if(el) el.textContent=e.message; });
   window.tot = tot;
 }
@@ -885,6 +898,89 @@ async function xApprove(id){
 }
 async function xRescan(id){ toast("🔎 Looking it up again…"); try { await api("/api/extras/rescan",{body:{job_id:id}}); extras($("#view")); } catch(e){ toast("❌ "+esc(e.message)); } }
 async function xDiscard(id){ if(!confirm("Discard every ripped title for this disc? (kept in trash for a few days)")) return; try { await api("/api/extras/discard",{body:{job_id:id}}); extras($("#view")); } catch(e){ toast("❌ "+esc(e.message)); } }
+
+/* ---------------- file browser ---------------- */
+const FB = {root:"movies", path:"", data:null, sel:new Set(), sort:"name", filter:"", open:null, info:{}, hls:null};
+async function files(v, keep){
+  if (!keep || !FB.data) {
+    v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
+    try { FB.data = await api(`/api/files?root=${FB.root}&path=${encodeURIComponent(FB.path)}`); }
+    catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)} <button class="btn sm" onclick="fbGo('${FB.root}','')">Back to top</button></div>`; return; }
+    if (tab!=="files") return;
+  }
+  const d = FB.data;
+  const crumbs = [{n:d.label, p:""}, ...(d.path ? d.path.split("/").map((n,i,a)=>({n, p:a.slice(0,i+1).join("/")})) : [])];
+  let ents = d.entries.filter(e => !FB.filter || e.name.toLowerCase().includes(FB.filter.toLowerCase()));
+  ents.sort((a,b)=> (b.dir - a.dir) || (FB.sort==="size" ? b.size-a.size : FB.sort==="date" ? b.mtime-a.mtime : a.name.localeCompare(b.name, undefined, {numeric:true})));
+  FB.view = ents; FB.crumbs = crumbs;
+  const selSize = d.entries.filter(e=>FB.sel.has(e.path)).reduce((t,e)=>t+e.size,0);
+  const icon = e => e.dir ? "📁" : e.video ? "🎞" : /\.(srt|sup|ass|vtt)$/i.test(e.name) ? "💬" : /\.(jpg|png|nfo)$/i.test(e.name) ? "🖼" : "📄";
+  const infoBox = e => {
+    const i = FB.info[e.path];
+    return `<div class="fb-info" onclick="event.stopPropagation()">
+      ${i===undefined ? `<span class="spin"></span>` : i.error ? `<span class="muted">${esc(i.error)}</span>` : `
+        <div class="chips" style="margin-top:0">${chip("⏱ "+hms(i.duration))}${i.video?chip(esc(i.video)):""}${chip(gb(i.size))}</div>
+        <div class="small" style="margin-top:6px">🔊 ${i.audio.map(a=>esc(`${a.lang} ${a.codec}${a.ch?" "+a.ch+"ch":""}`)).join(" · ") || "no audio"}</div>
+        <div class="small muted">💬 ${i.subs.map(a=>esc(`${a.lang} ${a.codec}`)).join(" · ") || "no subtitles"}</div>`}
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <button class="btn sm primary" onclick="fbPlay(FB.open)">▶ Play</button>
+        ${e.busy ? `<span class="pill run">in use</span>` : `<button class="btn sm danger" onclick="fbTrash([FB.open])">🗑 Delete</button>`}</div></div>`;
+  };
+  v.innerHTML = `
+    <div class="fb-roots">${d.roots.map(r=>`<button class="seg ${r.key===FB.root?"on":""}" onclick="fbGo('${r.key}','')">${esc(r.label)}<small>${esc(r.note)}</small></button>`).join("")}</div>
+    <div class="card" id="fplayer" style="display:none"><h2 style="display:flex;align-items:center"><span id="fpt" style="text-transform:none;letter-spacing:0"></span><button class="btn sm" style="margin-left:auto" onclick="fbStop()">✕</button></h2>
+      <video id="fvid" controls playsinline style="width:100%;border-radius:8px;background:#000"></video><div class="small muted" id="fpm"></div></div>
+    <div class="card">
+      <div class="crumbs">${crumbs.map((c,i)=>i<crumbs.length-1?`<a onclick="fbGo(FB.root, FB.crumbs[${i}].p)">${esc(c.n)}</a><span>›</span>`:`<b>${esc(c.n)}</b>`).join("")}</div>
+      <div style="display:flex;gap:8px;margin:10px 0;flex-wrap:wrap">
+        <input type="text" placeholder="Filter this folder…" value="${esc(FB.filter)}" oninput="FB.filter=this.value; files($('#view'), true)" style="flex:1;min-width:160px">
+        <select onchange="FB.sort=this.value; files($('#view'), true)" style="width:auto">${[["name","Name"],["size","Biggest first"],["date","Newest first"]].map(([k,l])=>`<option value="${k}" ${FB.sort===k?"selected":""}>${l}</option>`).join("")}</select></div>
+      <div class="small muted" style="margin-bottom:4px">${d.entries.length} item(s) · ${gb(d.total)}</div>
+      ${d.path ? `<div class="row fb-row" onclick="fbGo(FB.root, FB.data.path.split('/').slice(0,-1).join('/'))"><span class="fb-ic">↩</span><div class="main"><div class="t muted">Up one level</div></div></div>` : ""}
+      ${ents.length ? ents.map((e,i)=>`
+        <div class="row fb-row ${FB.open===e.path?"open":""}" onclick="fbRow(${i})">
+          <input type="checkbox" ${FB.sel.has(e.path)?"checked":""} ${e.busy?"disabled":""} onclick="event.stopPropagation(); fbSel(${i}, this.checked)">
+          <span class="fb-ic">${icon(e)}</span>
+          <div class="main"><div class="t" style="white-space:normal;word-break:break-word">${esc(e.name)}</div>
+            <div class="d">${gb(e.size)} · ${ago(e.mtime)}${e.busy?` · <span style="color:var(--accent)">in use</span>`:""}</div>
+            ${FB.open===e.path ? infoBox(e) : ""}</div>
+          ${e.dir?`<span class="muted">›</span>`:""}</div>`).join("") : `<div class="empty">Nothing here.</div>`}
+    </div>
+    ${FB.sel.size ? `<div class="fb-bar"><span>${FB.sel.size} selected · ${gb(selSize)}</span>
+      <button class="btn sm" onclick="FB.sel.clear(); files($('#view'), true)">Clear</button>
+      <button class="btn sm danger" onclick="fbTrash([...FB.sel])">🗑 Delete selected</button></div>` : ""}
+    <div class="small muted" style="margin:4px 2px 70px">Deleted items go to a trash folder for ${esc(window.SET?.trash_days ?? 7)} days (restore by moving them back) and are listed in Cleanup → Deletion record. Anything being ripped or encoded can't be deleted.</div>`;
+}
+function fbGo(root, path){ FB.root=root; FB.path=path; FB.sel.clear(); FB.open=null; FB.filter=""; files($("#view")); window.scrollTo(0,0); }
+function fbRow(i){ const e = FB.view[i]; if (e.dir) fbGo(FB.root, (FB.data.path ? FB.data.path+"/" : "") + e.name); else fbOpen(e.path); }
+function fbSel(i, on){ const p = FB.view[i].path; on ? FB.sel.add(p) : FB.sel.delete(p); files($("#view"), true); }
+async function fbOpen(p){
+  FB.open = FB.open===p ? null : p; files($("#view"), true);
+  if (FB.open && FB.info[p]===undefined) {
+    try { FB.info[p] = await api(`/api/files/info?path=${encodeURIComponent(p)}`); } catch(e){ FB.info[p] = {error:e.message}; }
+    if (tab==="files") files($("#view"), true);
+  }
+}
+async function fbTrash(list){
+  const ents = FB.data.entries.filter(e=>list.includes(e.path)), size = ents.reduce((t,e)=>t+e.size,0);
+  if (!confirm(`Delete ${list.length===1 ? `"${base(list[0])}"` : list.length+" items"} (${gb(size)})?\n\nIt goes to trash for ${window.SET?.trash_days ?? 7} days first.`)) return;
+  try {
+    const r = await api("/api/files/trash",{body:{paths:list}});
+    toast(`🗑 Moved ${r.moved} item(s) to trash` + (r.errors.length?`<br><span class="muted">${r.errors.map(esc).join("<br>")}</span>`:""), r.errors.length?9000:4000);
+    FB.sel.clear(); FB.open=null; files($("#view"));
+  } catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
+async function fbPlay(path){
+  $("#fplayer").style.display="block"; $("#fpt").textContent=base(path); $("#fpm").innerHTML=`<span class="spin"></span> preparing…`; window.scrollTo({top:0,behavior:"smooth"});
+  try {
+    const p = await api("/api/play/start",{body:{path, t:0}}), url = `/hls/${p.sid}/index.m3u8`, fv = $("#fvid");
+    for (let i=0;i<60;i++){ const r=await fetch(url,{cache:"no-store"}); if(r.ok && ((await r.text()).match(/\.ts/g)||[]).length>=2) break; await new Promise(r=>setTimeout(r,500)); }
+    if (FB.hls){ FB.hls.destroy(); FB.hls=null; }
+    if (fv.canPlayType("application/vnd.apple.mpegurl")) fv.src=url; else { await loadHlsJs(); FB.hls=new Hls(); FB.hls.loadSource(url); FB.hls.attachMedia(fv); }
+    fv.play().catch(()=>{}); $("#fpm").textContent = `${hms(p.duration)} long`;
+  } catch(e){ $("#fpm").textContent = "Playback failed: "+e.message; }
+}
+function fbStop(){ const fv=$("#fvid"); if(FB.hls){FB.hls.destroy();FB.hls=null;} fv.pause(); fv.removeAttribute("src"); fv.load(); $("#fplayer").style.display="none"; api("/api/play/stop",{body:{}}).catch(()=>{}); }
 
 /* ---------------- history ---------------- */
 async function history(v){

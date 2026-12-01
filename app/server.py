@@ -952,7 +952,7 @@ def stop_play(sid=None):
 
 
 def start_play(path, t=0.0, audio=None):
-    path = str(safe_under(path, UNMATCHED, DONE_TV, UNIDENT, READY, DONE_MOV, WORK, RAW, MOVIES, TVSHOWS))
+    path = str(safe_under(path, UNMATCHED, DONE_TV, UNIDENT, READY, DONE_MOV, WORK, RAW, MOVIES, TVSHOWS, RIPS))
     info = probe(path)
     auds = [s for s in info["streams"] if s.get("codec_type") == "audio"]
     if audio is None:
@@ -1676,7 +1676,7 @@ def move_to_trash(paths):
     for p in paths:
         name = Path(p).name
         try:
-            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV)
+            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV, DONE_TV, UNIDENT)
             root, area = trash_root_for(src)
             dst = root / stamp / src.relative_to(area)
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1722,6 +1722,109 @@ def empty_trash(older_than_days=None):
             except Exception:
                 pass
     return n
+
+
+# ------------------------------------------------------------------ file browser
+FILE_ROOTS = {  # key: (label, path, note)
+    "movies": ("Movies", MOVIES, "NAS library"),
+    "tv": ("TV Shows", TVSHOWS, "NAS library"),
+    "rips": ("_rips", RIPS, "NAS – originals, unmatched"),
+    "ssd": ("Ripper SSD", SCRATCH_MEDIA / "completed", "finished rips waiting to move on"),
+}
+_dirsize = {}
+
+
+def dir_size(p):
+    """Folder size, cached by the folder's mtime so browsing big folders stays quick."""
+    try:
+        mt = p.stat().st_mtime
+    except OSError:
+        return 0
+    hit = _dirsize.get(str(p))
+    if hit and hit[0] == mt and now() - hit[2] < 600:
+        return hit[1]
+    size = _size(p)
+    _dirsize[str(p)] = (mt, size, now())
+    return size
+
+
+def busy_paths():
+    """Files ARM, the matcher or Tdarr are using right now – never offer those for deletion."""
+    out = set(tdarr_busy_files())
+    run = running_now()
+    if run.get("rip"):
+        out.add(str(run["rip"].get("target") or ""))
+    return {b for b in out if b}
+
+
+def _tdarr_to_local(p):
+    for pre, root in (("/rips/movies/", DONE_MOV), ("/tvready/", READY), ("/nas/", MEDIA_ROOT), ("/rips/", SCRATCH_MEDIA / "completed")):
+        if p.startswith(pre):
+            return str(root / p[len(pre):])
+    return p
+
+
+def browse(root_key, rel=""):
+    if root_key not in FILE_ROOTS:
+        raise ValueError("unknown place")
+    label, root, _ = FILE_ROOTS[root_key]
+    d = safe_under(root / rel, root) if rel else root
+    if not d.is_dir():
+        raise FileNotFoundError("folder not found")
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    entries = []
+    for e in sorted(os.scandir(d), key=lambda e: (not e.is_dir(), e.name.lower())):
+        if e.name.startswith(".") or e.name == TRASH_NAME:
+            continue
+        p = Path(e.path)
+        try:
+            st = e.stat()
+        except OSError:
+            continue
+        isdir = e.is_dir()
+        inuse = any(b == str(p) or b.startswith(str(p) + "/") for b in busy)
+        entries.append({"name": e.name, "dir": isdir, "size": dir_size(p) if isdir else st.st_size,
+                        "mtime": st.st_mtime, "video": (not isdir) and p.suffix.lower() in VIDEO_EXT,
+                        "busy": inuse, "path": str(p)})
+    relp = str(d.relative_to(root)) if d != root else ""
+    return {"roots": [{"key": k, "label": v[0], "note": v[2]} for k, v in FILE_ROOTS.items() if v[1].exists()],
+            "root": root_key, "label": label, "path": relp, "entries": entries,
+            "total": sum(e["size"] for e in entries)}
+
+
+def file_info(path):
+    p = safe_under(path, *[v[1] for v in FILE_ROOTS.values()])
+    info = probe(str(p))
+    v = next((x for x in info["streams"] if x.get("codec_type") == "video"), {})
+    tr = lambda t: [{"lang": (x.get("tags") or {}).get("language", "?"), "codec": x.get("codec_name"),
+                     "ch": x.get("channels"), "title": (x.get("tags") or {}).get("title")}
+                    for x in info["streams"] if x.get("codec_type") == t]
+    return {"duration": info["duration"], "video": f"{v.get('codec_name', '?')} {v.get('width', '?')}×{v.get('height', '?')}" if v else None,
+            "audio": tr("audio"), "subs": tr("subtitle"), "size": p.stat().st_size}
+
+
+def trash_by_hand(paths, note=""):
+    roots = [v[1] for v in FILE_ROOTS.values()]
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    ok_paths, refused = [], []
+    for p in paths:
+        rp = safe_under(p, *roots)
+        protected = {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT, UNMATCHED, RIPS / "movies", RIPS / "tv")}
+        if rp in protected:
+            refused.append(f"{rp.name}: that's one of the pipeline's own folders")
+            continue
+        if any(b == str(rp) or b.startswith(str(rp) + "/") for b in busy):
+            refused.append(f"{rp.name}: in use right now (ripping or in Tdarr)")
+            continue
+        ok_paths.append((str(rp), dir_size(rp) if rp.is_dir() else rp.stat().st_size))
+    moved, errors = move_to_trash([p for p, _ in ok_paths])
+    for p, size in ok_paths:
+        if not os.path.exists(p):
+            record("trashed", p.replace("/mnt/media/", "").replace(str(SCRATCH_MEDIA) + "/", "Ripper SSD/"),
+                   json.dumps({"kind": "by hand", "why": note or "deleted from the file browser", "keep": None, "verified": None}),
+                   round(size / 1e9, 2), None)
+    _dirsize.clear()
+    return {"moved": moved, "errors": errors + refused}
 
 
 # ------------------------------------------------------------------ Tdarr controls
@@ -2976,6 +3079,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_file(extras_thumb(q["path"]), "image/jpeg", "max-age=86400")
             if p == "/api/suggest":
                 return self.send_json(suggest_episode(q["path"], q["tmdb"], q["season"], q.get("show", "")))
+            if p == "/api/files":
+                return self.send_json(browse(q.get("root", "movies"), q.get("path", "")))
+            if p == "/api/files/info":
+                return self.send_json(file_info(q["path"]))
             if p == "/api/poster":
                 return self.send_json(poster_for(q.get("title", ""), q.get("year", ""), q.get("kind", "")))
             if p == "/api/update/status":
@@ -3130,6 +3237,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json({"error": "bad request"}, 400)
                 return self.send_json(install_update(self.rfile.read(n)))
             b = self.body()
+            if p == "/api/files/trash":
+                return self.send_json(trash_by_hand(b.get("paths", []), b.get("note", "")))
             if p == "/api/update/check":
                 return self.send_json(request_update())
             if p == "/api/update/rollback":
