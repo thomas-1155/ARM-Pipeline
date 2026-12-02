@@ -1396,6 +1396,7 @@ async function shows(v, force){
           <button class="btn sm" onclick="reviewWrong(${i})">🔍 Review</button>
           <button class="btn sm primary" onclick="verifyFix(${i})">Make it E${String(r.best).padStart(2,"0")}</button></div></div>`).join("")}
       <div class="small muted" style="margin-top:6px">“Make it” renames the file (and its subtitles) on the NAS. If that episode number is already taken, the two files swap names – usually they were simply swapped. Not sure? Play it from Files first.</div></div>` : ""}
+    ${!VR.running ? `<div class="small muted" style="margin:-4px 2px 10px">🌙 ${VR.nightly ? `Episode check runs by itself every night at ${VR.hour}:00 – it works through everything not confirmed yet and retries ones it couldn't decide` : `Nightly episode check is off (System → Settings)`}${VR.last_run?` · last checked ${ago(VR.last_run)}`:""}</div>` : ""}
     ${(()=>{ const un = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="unsure"));
       return un.length ? `<details class="card"><summary class="small" style="color:var(--warn)">⚠ ${un.length} episode(s) the check couldn't decide – review them yourself</summary>
         ${un.slice(0,150).map(r=>`<div class="row"><div class="main"><div class="t">${esc(base(r.path))}</div><div class="d">${esc(r.detail)}</div></div>
@@ -1502,7 +1503,7 @@ async function settingsView(v){
       ${tog("tidy_arm_titles","Fix dashed titles during ARM's wait","'The-Monuments-Men' → 'The Monuments Men' using TMDb")}
     </div>
     <div class="card"><h2>Episode check</h2>
-      ${tog("verify_nightly","Check new TV episodes every night","Listens to each new episode and compares it with the subtitles to make sure it's labelled with the right episode number")}
+      ${tog("verify_nightly","Check TV episodes every night","Works through every episode that isn't confirmed yet (new ones, and retries of ones it couldn't decide) and messages you only if one looks mislabelled")}
       ${num("verify_hour","At","h")}
     </div>
     <div class="card"><h2>Library tidy-up</h2>

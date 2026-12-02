@@ -2653,7 +2653,11 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1):
         if e:
             seasons.setdefault(int(e.group(1)), []).append(f)
     con = verify_db()
-    done = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify")}
+    # "done" = settled answers. Unsure results caused by a failure (couldn't listen / no subtitles) or older than a
+    # week get another go, so the nightly run keeps working through the whole library by itself.
+    done = {r[0]: r[1] for r in con.execute(
+        "SELECT path, mtime FROM verify WHERE verdict!='unsure' OR (ts > ? AND detail NOT LIKE 'couldn%' AND detail NOT LIKE 'no subtitles%')",
+        (now() - 7 * 86400,))}
     confirmed = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify WHERE verdict='ok'")}
     con.close()
     counts = {"ok": 0, "wrong": 0, "unsure": 0, "why": {}, "kept": 0}
@@ -2755,7 +2759,9 @@ def verify_results():
             continue
         out.setdefault(show, []).append({"path": p, "season": se, "episode": ep, "verdict": verdict, "best": best,
                                          "score": sc, "best_score": bsc, "detail": detail, "ts": ts})
-    return {"running": VERIFY["running"], "task": VERIFY["task"], "shows": out}
+    return {"running": VERIFY["running"], "task": VERIFY["task"], "shows": out,
+            "last_run": max((r[9] for r in rows), default=None), "nightly": bool(setting("verify_nightly")),
+            "hour": int(setting("verify_hour") or 3)}
 
 
 def _ep_rename(path, season, new_ep):
