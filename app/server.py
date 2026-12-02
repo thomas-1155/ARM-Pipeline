@@ -60,8 +60,15 @@ def now():
     return time.time()
 
 
+APP_LOG = []   # last lines this app printed, for the Logs page (no shell needed to debug remotely)
+
+
 def jlog(*a):
-    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+    line = " ".join([time.strftime("%Y-%m-%d %H:%M:%S"), *map(str, a)])
+    print(line, flush=True)
+    if '"GET /' not in line and '"POST /' not in line:
+        APP_LOG.append(line)
+        del APP_LOG[:-600]
 
 
 def safe_under(path, *roots):
@@ -2501,7 +2508,7 @@ def show_checklist(force=False):
 # subtitles of every episode in that season. Reference subtitles come from OpenSubtitles by TMDb episode number
 # (independent of the file), falling back to the .srt Jellyfin saved next to an episode.
 WHISPER_DIR = Path("/mnt/scratch/pipeline-app/whisper")
-VERIFY = {"running": False, "task": None}
+VERIFY = {"running": False, "task": None, "last_error": None, "subs_error": None}
 _whisper = {"model": None}
 _verify_lock = threading.Lock()
 
@@ -2547,8 +2554,13 @@ def transcribe_bits(path, duration, spots=(0.22, 0.48, 0.74), length=30):
                             "-map", "0:a:0", "-ac", "1", "-ar", "16000", str(wav)], check=True, timeout=180)
             segs, _ = model.transcribe(str(wav), language="en", beam_size=1, vad_filter=True, condition_on_previous_text=False)
             out.append(" ".join(x.text for x in segs))
+        except subprocess.CalledProcessError as e:
+            jlog("verify: ffmpeg couldn't cut the audio", path, e)
+            VERIFY["last_error"] = f"ffmpeg couldn't read the audio ({e.returncode})"
+            out.append("")
         except Exception as e:
-            jlog("verify transcribe failed", path, e)
+            jlog("verify transcribe failed", path, repr(e))
+            VERIFY["last_error"] = f"speech-to-text failed: {e}"
             out.append("")
         finally:
             wav.unlink(missing_ok=True)
@@ -2564,7 +2576,7 @@ def score_bits(bits, refs):
 
 def judge_episode(scores, label_eps, heard_n):
     if heard_n < 12:
-        return "unsure", None, "hardly any speech in the bits it listened to"
+        return "unsure", None, ("couldn't listen: " + VERIFY["last_error"]) if VERIFY.get("last_error") else "hardly any speech in the bits it listened to"
     best = max(scores, key=scores.get) if scores else None
     bs = scores.get(best, 0)
     ls = max((scores.get(e, 0) for e in label_eps), default=0)
@@ -2601,7 +2613,8 @@ def _season_refs(name, year, tmdb_id, season, files, task):
                 time.sleep(1.2)
                 src, _ = opensubs_fetch(tmdb_id, name, season, n, dir_name=clean_name(name))
             except Exception as e:
-                jlog("verify subs", name, season, n, e)
+                jlog("verify subs", name, season, n, repr(e))
+                VERIFY["subs_error"] = f"couldn't get subtitles: {_os_error(e)[1] if isinstance(e, urllib.error.HTTPError) else e}"
         if not src and n in labelled:   # last resort: the subtitle Jellyfin saved next to that episode
             side = sorted(labelled[n].parent.glob(glob.escape(labelled[n].stem) + "*.srt"))
             src = side[0] if side else None
@@ -2630,7 +2643,7 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1):
     con = verify_db()
     done = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify")}
     con.close()
-    counts = {"ok": 0, "wrong": 0, "unsure": 0}
+    counts = {"ok": 0, "wrong": 0, "unsure": 0, "why": {}}
     todo_all = sum(len(v) for v in seasons.values()) or 1
     k = 0
     for se in sorted(seasons):
@@ -2651,12 +2664,17 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1):
             label = list(range(a, max(a, b) + 1))
             dur = probe(str(f))["duration"] or 0
             if not refs:
-                verdict, best, detail, sc, heard_n = "unsure", None, "no subtitles found for this season", {}, 0
+                verdict, best, detail, sc, heard_n = "unsure", None, VERIFY.get("subs_error") or "no subtitles found for this season", {}, 0
             else:
+                VERIFY["last_error"] = None
                 bits = transcribe_bits(f, dur)
+                jlog("verify", f.name, "heard:", " | ".join(b[:60] for b in bits))
                 sc, heard_n = score_bits(bits, refs)
                 verdict, best, detail = judge_episode(sc, label, heard_n)
             counts[verdict] += 1
+            if verdict == "unsure":
+                key = re.sub(r"\(.*?\)|\d+%|E\d+", "", detail).strip()
+                counts["why"][key] = counts["why"].get(key, 0) + 1
             con = verify_db()
             con.execute("INSERT OR REPLACE INTO verify VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (str(f), show_dir.name, se, "-".join(map(str, label)), verdict, best,
@@ -2671,6 +2689,7 @@ def verify_start(show=None, only_new=False, quiet=False):
         if VERIFY["running"]:
             raise RuntimeError("an episode check is already running")
         VERIFY["running"] = True
+        VERIFY["last_error"] = VERIFY["subs_error"] = None
     dirs = [d for d in sorted(TVSHOWS.iterdir()) if d.is_dir() and not d.name.startswith((".", "_"))] if TVSHOWS.exists() else []
     if show:
         dirs = [d for d in dirs if d.name == show]
@@ -2682,12 +2701,18 @@ def verify_start(show=None, only_new=False, quiet=False):
         try:
             whisper_model()     # fail early (and loudly) if the image doesn't have it yet
             tot = {"ok": 0, "wrong": 0, "unsure": 0}
+            why = {}
             for i, d in enumerate(dirs):
                 c = verify_show(d, task, only_new, i, len(dirs))
                 for k2 in tot:
                     tot[k2] += c[k2]
+                for k2, v in c["why"].items():
+                    why[k2] = why.get(k2, 0) + v
             checked = sum(tot.values())
             task["msg"] = f"{checked} checked: {tot['ok']} right, {tot['wrong']} look mislabelled, {tot['unsure']} unsure"
+            if why:
+                top = max(why, key=why.get)
+                task["msg"] += f" (mostly: {top})"
             if checked:
                 record("verified", show or "TV library", task["msg"])
             if tot["wrong"]:
@@ -2859,6 +2884,47 @@ def redo_update(b):
 
 
 # ------------------------------------------------------------------ Tdarr controls
+TDARR_SERVER_DIR = Path(E("TDARR_SERVER_DIR", "/mnt/scratch/tdarr/server"))
+TDARR_LOG_DIRS = [Path("/mnt/scratch/tdarr/logs"), Path("/mnt/scratch/tdarr/configs")]
+
+
+def tdarr_report(file):
+    """Tdarr's job report for a file (why it failed), read from the Tdarr server folder on the SSD."""
+    name = base_name(file)
+    stem = Path(name).stem
+    cands = []
+    for root in [TDARR_SERVER_DIR, *TDARR_LOG_DIRS]:
+        if not root.exists():
+            continue
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d not in ("node_modules", "assets", "Backups", "samples")]
+            if "report" not in dp.lower() and "log" not in dp.lower():
+                continue
+            for fn in fns:
+                p = Path(dp) / fn
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if st.st_size < 5_000_000 and now() - st.st_mtime < 14 * 86400:
+                    cands.append((st.st_mtime, p))
+    cands.sort(reverse=True)
+    for _, p in cands[:400]:
+        try:
+            txt = p.read_text("utf-8", "replace")
+        except OSError:
+            continue
+        if stem in txt:
+            lines = txt.splitlines()
+            hits = [i for i, l in enumerate(lines) if stem in l]
+            if p.suffix == ".log" and len(lines) > 300:   # a shared log: just the part about this file
+                lines = lines[max(0, hits[-1] - 40): hits[-1] + 160]
+            important = [l for l in lines if re.search(r"error|fail|not found|no such|invalid|cannot|unable|exit code|code: [1-9]", l, re.I)]
+            return {"found": str(p).replace("/mnt/scratch/", "Ripper SSD/"), "important": important[-25:], "lines": lines[-250:]}
+    return {"found": None, "searched": [str(r) for r in [TDARR_SERVER_DIR, *TDARR_LOG_DIRS] if r.exists()],
+            "hint": "No job report mentioning this file was found. Open Tdarr → Status → Transcode: Error/Cancelled → Report."}
+
+
 def tdarr_requeue(files):
     ok, errs = 0, []
     for f in files:
@@ -4281,6 +4347,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(browse(q.get("root", "ssd"), q.get("path", "")))
             if p == "/api/files/info":
                 return self.send_json(file_info(q["path"]))
+            if p == "/api/tdarr/report":
+                return self.send_json(tdarr_report(q["file"]))
             if p == "/api/library/shows":
                 return self.send_json(show_checklist(q.get("force") == "1"))
             if p == "/api/redo":
@@ -4317,6 +4385,8 @@ class H(BaseHTTPRequestHandler):
                     f = next((x for x in logs if x.name == name), logs[0] if logs else None)
                     return self.send_json({"file": f.name if f else None, "files": [x.name for x in logs[:25]],
                                            "lines": tail(f, 400) if f else []})
+                elif which == "app":
+                    lines = APP_LOG[-400:]
                 else:
                     lines = []
                 return self.send_json({"lines": lines})

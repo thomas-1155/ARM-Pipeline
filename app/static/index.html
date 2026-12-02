@@ -872,7 +872,7 @@ function tdarr(v){
       <div class="main"><div class="t">${f.bumped?`<span class="pill run" style="margin-right:6px">⤒ next up</span>`:""}${esc(t.title)} ${t.year?`<span class="muted" style="font-weight:500">(${esc(t.year)})</span>`:""}</div>
         <div class="d">${esc(t.sub||base(f.file))}${f.size_gb?` · ${f.size_gb} GB`:""}</div></div>
       <div class="acts">
-        ${act==="requeue"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdRequeue([this.dataset.f])">↻ Retry</button>`:""}
+        ${act==="requeue"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdWhy(this.dataset.f)">❓ Why</button><button class="btn sm" data-f="${esc(f.file)}" onclick="tdRequeue([this.dataset.f])">↻ Retry</button>`:""}
         ${act==="bump"&&!f.bumped?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdBump(this.dataset.f)">⤒ Next</button>`:""}
         ${pill?`<span class="pill ${pill}">${esc(f.status)}</span>`:""}</div></div>`; };
   const workers = (T.workers||[]).map(w=>{
@@ -921,7 +921,7 @@ async function unmatched(v){
 let logWhich = "organiser", logFile = null;
 async function logs(v){
   v.innerHTML = `<div class="card"><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      ${["organiser","matcher","arm"].map(w=>`<button class="btn sm ${w===logWhich?"primary":""}" onclick="logWhich='${w}';logFile=null;logs($('#view'))">${{organiser:"TV organiser",matcher:"Matcher output",arm:"ARM"}[w]}</button>`).join("")}
+      ${["organiser","matcher","arm","app"].map(w=>`<button class="btn sm ${w===logWhich?"primary":""}" onclick="logWhich='${w}';logFile=null;logs($('#view'))">${{organiser:"TV organiser",matcher:"Matcher output",arm:"ARM",app:"This app"}[w]}</button>`).join("")}
       <span id="logsel" style="flex:1;min-width:160px"></span>
       <button class="btn sm" onclick="logs($('#view'))">↻</button></div></div>
     <pre class="log" id="logpre"><span class="spin"></span></pre>`;
@@ -934,6 +934,17 @@ async function logs(v){
   } catch(e){ $("#logpre").textContent = e.message; }
 }
 
+async function tdWhy(file){
+  openModal(`<h3>Why did it fail?</h3><div class="small muted mono" style="margin-bottom:8px">${esc(base(file))}</div><div id="tdw"><span class="spin"></span> Looking for Tdarr's job report…</div>`);
+  try {
+    const r = await api(`/api/tdarr/report?file=${encodeURIComponent(file)}`);
+    $("#tdw").innerHTML = r.found ? `
+      ${r.important.length ? `<div class="alert error" style="cursor:default;margin-bottom:10px"><b>Errors in the report</b><pre class="log" style="background:none;border:0;padding:6px 0 0;max-height:30vh">${r.important.map(esc).join("\n")}</pre></div>` : ""}
+      <details ${r.important.length?"":"open"}><summary class="small muted">Full report (last ${r.lines.length} lines) · ${esc(r.found)}</summary><pre class="log" style="max-height:45vh;margin-top:6px">${r.lines.map(esc).join("\n")}</pre></details>`
+      : `<div class="small">${esc(r.hint)}</div><div class="small muted" style="margin-top:6px">Searched: ${r.searched.map(esc).join(", ")}</div>`;
+  } catch(e){ $("#tdw").innerHTML = `<div class="small" style="color:var(--err)">${esc(e.message)}</div>`; }
+  $("#mbox").insertAdjacentHTML("beforeend", `<div style="display:flex;gap:8px;margin-top:12px"><button class="btn" data-f="${esc(file)}" onclick="tdRequeue([this.dataset.f]);closeModal()">↻ Retry</button><button class="btn" style="margin-left:auto" onclick="closeModal()">Close</button></div>`);
+}
 async function tdRequeue(files){ try{ const r=await api("/api/tdarr/requeue",{body:{files}}); toast(r.ok?`✅ Requeued ${r.requeued}`:"⚠️ "+esc(r.errors.join("; ")), 7000); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
 async function tdBump(file){ try{ await api("/api/tdarr/bump",{body:{file}}); toast("⤒ Moved to the front of Tdarr's queue"); await poll(); render(); }catch(e){ toast("❌ "+esc(e.message)); } }
 async function tdPause(node, paused){ try{ await api("/api/tdarr/pause",{body:{node, paused}}); toast(paused?"⏸ Node paused – the current encode finishes, no new ones start":"▶ Node resumed"); setTimeout(poll,1500); }catch(e){ toast("❌ "+esc(e.message)); } }
@@ -1358,7 +1369,11 @@ async function shows(v, force){
           <div class="small muted">${x.complete ? "✔ complete" : x.gaps ? `${x.gaps} episode${x.gaps>1?"s":""} missing` : x.not_started.length ? "more seasons to rip" : x.tmdb_id ? "" : "couldn't check TMDb – counts may be incomplete"}${x.status && x.status!=="Ended" ? ` · ${esc(x.status.toLowerCase())}` : ""}</div></div>
           ${x.complete ? `<span class="pill ok">complete</span>` : x.gaps ? `<span class="pill warn">gaps</span>` : ""}</div>
         ${(()=>{ const rs = vOf(x); if (!rs.length) return ""; const w = rs.filter(r=>r.verdict==="wrong").length, u = rs.filter(r=>r.verdict==="unsure").length;
-          return `<div class="small" style="margin-top:4px;color:${w?"var(--err)":"var(--ok)"}">🔎 ${rs.length} checked · ${w?`${w} look mislabelled`:"labels look right"}${u?` <span class="muted">· ${u} unsure</span>`:""}</div>`; })()}
+          const why = {}; rs.filter(r=>r.verdict==="unsure").forEach(r=>{ const k=String(r.detail).replace(/\(.*?\)|\d+%|E\d+/g,"").trim(); why[k]=(why[k]||0)+1; });
+          const top = Object.entries(why).sort((a,b)=>b[1]-a[1])[0];
+          const okN = rs.length - w - u;
+          return `<div class="small" style="margin-top:4px;color:${w?"var(--err)":okN?"var(--ok)":"var(--warn)"}">🔎 ${rs.length} checked · ${w?`${w} look mislabelled`:okN?`${okN} confirmed right`:"none confirmed"}${u?` <span class="muted">· ${u} unsure</span>`:""}</div>
+            ${top && u ? `<div class="small muted">Unsure mostly because: ${esc(top[0])}</div>` : ""}`; })()}
         ${x.seasons.map(se=>{ const have = se.library.length + se.pipeline.length, tot = se.total || have + se.missing.length; const vm = verdictMap(x);
           const all = Math.max(tot, ...se.library, ...se.pipeline, 0);
           return `<div style="margin-top:10px"><div class="small" style="display:flex;justify-content:space-between"><b>Season ${se.season}</b><span class="muted">${have} of ${tot||"?"}</span></div>
