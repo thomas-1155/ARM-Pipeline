@@ -2541,6 +2541,15 @@ def _trigrams(words):
     return {" ".join(words[i:i + 3]) for i in range(len(words) - 2)}
 
 
+def _wav_samples(wav):
+    """16 kHz mono 16-bit wav -> float32 numpy array, the format Whisper wants."""
+    import wave
+    import numpy as np
+    with wave.open(str(wav), "rb") as w:
+        data = w.readframes(w.getnframes())
+    return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def transcribe_bits(path, duration, spots=(0.22, 0.48, 0.74), length=30):
     """Text heard in a few 30 s bits of the file."""
     model = whisper_model()
@@ -2551,8 +2560,9 @@ def transcribe_bits(path, duration, spots=(0.22, 0.48, 0.74), length=30):
         HLS_ROOT.mkdir(parents=True, exist_ok=True)
         try:
             subprocess.run(["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(length), "-i", str(path),
-                            "-map", "0:a:0", "-ac", "1", "-ar", "16000", str(wav)], check=True, timeout=180)
-            segs, _ = model.transcribe(str(wav), language="en", beam_size=1, vad_filter=True, condition_on_previous_text=False)
+                            "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], check=True, timeout=180)
+            # hand Whisper the samples ourselves: its own decoder (PyAV) changed its API and breaks on newer versions
+            segs, _ = model.transcribe(_wav_samples(wav), language="en", beam_size=1, vad_filter=True, condition_on_previous_text=False)
             out.append(" ".join(x.text for x in segs))
         except subprocess.CalledProcessError as e:
             jlog("verify: ffmpeg couldn't cut the audio", path, e)
