@@ -892,7 +892,7 @@ def status():
         td["eta"] = None
     h = health()
     alerts = health_alerts(h) + alerts
-    return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr),
+    return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr), "redo_open": _redo_open(),
             "organiser": {"runs": organiser_runs(6), "inbox": tv_inbox()}, "alerts": alerts,
             "tray": tray_status(), "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
 
@@ -1071,7 +1071,8 @@ def stop_play(sid=None):
 
 
 def start_play(path, t=0.0, audio=None):
-    path = str(safe_under(path, UNMATCHED, DONE_TV, UNIDENT, READY, DONE_MOV, WORK, RAW, MOVIES, TVSHOWS, RIPS))
+    path = str(safe_under(path, UNMATCHED, DONE_TV, UNIDENT, READY, DONE_MOV, WORK, RAW, MOVIES, TVSHOWS, RIPS,
+                          SCRATCH_MEDIA / TRASH_NAME))
     info = probe(path)
     auds = [s for s in info["streams"] if s.get("codec_type") == "audio"]
     if audio is None:
@@ -2083,7 +2084,7 @@ def move_to_trash(paths):
     for p in paths:
         name = Path(p).name
         try:
-            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV, DONE_TV, UNIDENT, READY, UNMATCHED)
+            src = safe_under(p, MOVIES, TVSHOWS, RIPS, DONE_MOV, DONE_TV, UNIDENT, READY, UNMATCHED, RAW)
             root, area = trash_root_for(src)
             dst = root / stamp / src.relative_to(area)
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -2136,6 +2137,8 @@ FILE_ROOTS = {  # key: (label, path, note) - Ripper SSD only; the NAS holds fini
     "ssd": ("Finished rips", SCRATCH_MEDIA / "completed", "Ripper SSD · movies, TV, unidentified"),
     "tvready": ("TV for Tdarr", READY, "Ripper SSD · matched episodes"),
     "unmatched": ("Unmatched", UNMATCHED, "Ripper SSD · episodes that need you"),
+    "raw": ("Raw rips", RAW, "Ripper SSD · ARM's folder while a disc rips"),
+    "trash": ("Trash", SCRATCH_MEDIA / TRASH_NAME, "Ripper SSD · deleted items, kept a few days"),
 }
 _dirsize = {}
 
@@ -2222,7 +2225,7 @@ def rename_by_hand(path, new_name):
     if not new_name or new_name in (".", "..") or "/" in new_name or new_name.startswith("."):
         raise ValueError("that isn't a usable name")
     new_name = re.sub(r'[\\:*?"<>|]', "", new_name)
-    protected = {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT, UNMATCHED)}
+    protected = _protected_dirs()
     if src in protected:
         raise PermissionError("that's one of the pipeline's own folders")
     busy = {_tdarr_to_local(b) for b in busy_paths()}
@@ -2250,7 +2253,7 @@ def trash_by_hand(paths, note=""):
         except PermissionError:
             refused.append(f"{Path(p).name}: only the Ripper SSD can be cleaned from here")
             continue
-        protected = {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT, UNMATCHED)}
+        protected = _protected_dirs()
         if rp in protected:
             refused.append(f"{rp.name}: that's one of the pipeline's own folders")
             continue
@@ -2258,7 +2261,20 @@ def trash_by_hand(paths, note=""):
             refused.append(f"{rp.name}: in use right now (ripping or in Tdarr)")
             continue
         ok_paths.append((str(rp), dir_size(rp) if rp.is_dir() else rp.stat().st_size))
+    trash_root = (SCRATCH_MEDIA / TRASH_NAME).resolve()
+    purge = [(p, sz) for p, sz in ok_paths if Path(p).is_relative_to(trash_root)]
+    ok_paths = [x for x in ok_paths if x not in purge]
+    purged = 0
+    for p, sz in purge:       # already in the trash: this is "delete for good"
+        try:
+            shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+            purged += 1
+            record("purged", "Ripper SSD/_trash/" + str(Path(p).relative_to(trash_root)), json.dumps({"files": [Path(p).name]}),
+                   round(sz / 1e9, 2), None)
+        except OSError as e:
+            refused.append(f"{Path(p).name}: {e.strerror or e}")
     moved, errors = move_to_trash([p for p, _ in ok_paths])
+    moved += purged
     for p, size in ok_paths:
         if not os.path.exists(p):
             record("trashed", p.replace(str(SCRATCH_MEDIA) + "/", "Ripper SSD/").replace("/mnt/scratch/", "Ripper SSD/"),
@@ -2266,6 +2282,282 @@ def trash_by_hand(paths, note=""):
                    round(size / 1e9, 2), None)
     _dirsize.clear()
     return {"moved": moved, "errors": errors + refused}
+
+
+def _protected_dirs():
+    roots = [v[1] for v in FILE_ROOTS.values()]
+    return {r.resolve() for r in roots} | {x.resolve() for x in (DONE_MOV, DONE_TV, UNIDENT, UNMATCHED, READY)}
+
+
+def _ssd_label(p):
+    return str(p).replace(str(SCRATCH_MEDIA) + "/", "Ripper SSD/").replace("/mnt/scratch/", "Ripper SSD/")
+
+
+def _safe_name(name):
+    name = re.sub(r'[\\/:*?"<>|]', "", str(name)).strip()
+    if not name or name in (".", "..") or name.startswith("."):
+        raise ValueError("that isn't a usable name")
+    return name
+
+
+def _dest_dir(root_key, rel):
+    if root_key not in FILE_ROOTS:
+        raise ValueError("unknown place")
+    root = FILE_ROOTS[root_key][1]
+    d = safe_under(root / rel, root) if rel else root.resolve()
+    if not d.is_dir():
+        raise FileNotFoundError("that folder doesn't exist any more")
+    return d
+
+
+def move_by_hand(paths, root_key, rel):
+    """Move files/folders between places on the Ripper SSD. Never replaces anything already there."""
+    dest = _dest_dir(root_key, rel)
+    roots = [v[1] for v in FILE_ROOTS.values()]
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    prot = _protected_dirs()
+    moved, errors = 0, []
+    for p in paths:
+        try:
+            src = safe_under(p, *roots)
+            if src in prot:
+                raise PermissionError("that's one of the pipeline's own folders")
+            if any(b == str(src) or b.startswith(str(src) + "/") for b in busy):
+                raise PermissionError("in use right now (ripping or in Tdarr)")
+            if src.parent == dest:
+                continue
+            if src.is_dir() and (dest == src or dest.is_relative_to(src)):
+                raise ValueError("can't move a folder into itself")
+            dst = dest / src.name
+            if dst.exists():
+                raise FileExistsError(f"'{src.name}' already exists there – rename one first")
+            try:
+                os.rename(src, dst)
+            except OSError:
+                shutil.move(str(src), str(dst))
+            chown_tree(dst) if dst.is_dir() else None
+            record("moved", _ssd_label(dst), f"from {_ssd_label(src.parent)}")
+            moved += 1
+        except (OSError, PermissionError, ValueError) as e:
+            errors.append(f"{Path(p).name}: {getattr(e, 'strerror', None) or e}")
+    _dirsize.clear()
+    return {"moved": moved, "errors": errors, "dest": _ssd_label(dest)}
+
+
+def mkdir_by_hand(root_key, rel, name):
+    d = _dest_dir(root_key, rel) / _safe_name(name)
+    if d.exists():
+        raise FileExistsError(f"'{d.name}' already exists here")
+    d.mkdir()
+    try:
+        os.chown(d, OWNER_UID, OWNER_GID)
+    except OSError:
+        pass
+    _dirsize.clear()
+    return {"ok": True, "path": str(d)}
+
+
+def _library_folder(base, title, year):
+    """Existing library folder for a title (any spelling), else the standard 'Title (Year)'."""
+    want = letters(f"{title}{year}")
+    if base.exists():
+        for d in base.iterdir():
+            if d.is_dir() and letters(d.name) == want:
+                return d
+    return base / f"{clean_name(title)} ({year})" if year else base / clean_name(title)
+
+
+def extra_by_hand(path, kind, title, year, season, cat, name):
+    """Encode one ripped title as a Jellyfin extra and put it next to the movie / show on the NAS."""
+    roots = [v[1] for v in FILE_ROOTS.values()]
+    src = safe_under(path, *roots)
+    if not src.is_file():
+        raise ValueError("pick a video file")
+    if cat not in EXTRA_CATS:
+        raise ValueError("unknown extras type")
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    if str(src) in busy:
+        raise PermissionError("in use right now (ripping or in Tdarr)")
+    title, year = str(title).strip(), str(year).strip()
+    if not title:
+        raise ValueError("title needed")
+    label = _safe_name(name or src.stem)
+    if kind == "tv":
+        folder = _library_folder(TVSHOWS, title, year)
+        # Jellyfin reads extras folders inside a season folder too, so they show under that season
+        dest_dir = (folder / f"Season {int(season):02d}" if season not in (None, "") else folder) / EXTRA_CATS[cat]
+    else:
+        folder = _library_folder(MOVIES, title, year)
+        dest_dir = folder / EXTRA_CATS[cat]
+    dst, n = dest_dir / f"{label}.mkv", 1
+    while dst.exists():
+        dst = dest_dir / f"{label} ({n}).mkv"
+        n += 1
+
+    def job(task):
+        task["msg"] = f"encoding {src.name}"
+        enc = EXTRAS_WORK / (uuid.uuid4().hex[:10] + ".mkv")
+        encode_extra(str(src), enc, task, 0, 85)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name("." + dst.name + ".part")
+        move_file(str(enc), str(tmp), task, 85, 15)
+        os.rename(tmp, dst)
+        chown_tree(folder)
+        t = EXTRAS_TRASH / time.strftime("%Y%m%d-%H%M%S") / src.name   # original rip kept a few days on the Ripper
+        t.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, t)
+        remove_if_empty(src.parent)
+        _dirsize.clear()
+        rel = dst.relative_to(folder.parent)
+        record("extras", f"{folder.name}", f"{rel} (from {src.name})")
+        notify("ready", f"🎁 Extra added: {rel}")
+        _jf["pending"] = True
+        task["msg"] = f"added as {rel}"
+    return start_task("extras", f"{src.name} → {folder.name}/{EXTRA_CATS[cat]}", job)
+
+
+# ------------------------------------------------------------------ library: episode checklist per show
+_tvmeta = {}
+_shows = {"t": 0, "data": None, "busy": False}
+EP_RE = re.compile(r"S(\d{1,2})E(\d{1,3})(?:-?E(\d{1,3}))?", re.I)
+
+
+def _tv_meta(name, year):
+    key = (letters(name), str(year))
+    hit = _tvmeta.get(key)
+    if hit and now() - hit["t"] < 86400:
+        return hit["data"]
+    data = None
+    try:
+        res = tmdb("/search/tv", query=name, **({"first_air_date_year": year} if year else {})).get("results", [])
+        if not res and year:
+            res = tmdb("/search/tv", query=name).get("results", [])
+        if res:
+            r = res[0]
+            d = tmdb(f"/tv/{r['id']}")
+            data = {"id": r["id"], "name": d.get("name"), "poster": f"https://image.tmdb.org/t/p/w342{d['poster_path']}" if d.get("poster_path") else None,
+                    "status": d.get("status"),
+                    "seasons": {x["season_number"]: x.get("episode_count") or 0 for x in d.get("seasons", [])}}
+    except Exception as e:
+        jlog("show checklist lookup failed", name, e)
+    _tvmeta[key] = {"t": now(), "data": data}
+    return data
+
+
+def _scan_eps(root, where, shows):
+    if not root.exists():
+        return
+    for sd in root.iterdir():
+        if not sd.is_dir() or sd.name.startswith((".", "_")):
+            continue
+        m = FOLDER_RE.match(sd.name)
+        name, year = (m.group("name"), m.group("year")) if m else (sd.name, "")
+        sh = shows.setdefault(letters(name) + year, {"name": name, "year": year, "seasons": {}})
+        for f in sd.rglob("*"):
+            if f.suffix.lower() not in VIDEO_EXT or "/_trash/" in str(f):
+                continue
+            if any(part in EXTRA_CATS.values() or part.lower() in ("extras", "specials") for part in f.relative_to(sd).parts[:-1]):
+                continue
+            e = EP_RE.search(f.name)
+            if not e:
+                continue
+            se, a = int(e.group(1)), int(e.group(2))
+            b = int(e.group(3)) if e.group(3) else a
+            box = sh["seasons"].setdefault(se, {"library": set(), "pipeline": set()})
+            for n in range(a, max(a, b) + 1):
+                box[where].add(n)
+
+
+def show_checklist(force=False):
+    if _shows["data"] is not None and not force and now() - _shows["t"] < 300:
+        return _shows["data"]
+    shows = {}
+    _scan_eps(TVSHOWS, "library", shows)
+    _scan_eps(READY, "pipeline", shows)
+    out = []
+    for sh in shows.values():
+        meta = _tv_meta(sh["name"], sh["year"]) or {}
+        seasons = []
+        for n in sorted(sh["seasons"]):
+            box = sh["seasons"][n]
+            total = (meta.get("seasons") or {}).get(n) or 0
+            have = box["library"] | box["pipeline"]
+            top = max([total] + list(have))
+            missing = [e for e in range(1, top + 1) if e not in have]
+            seasons.append({"season": n, "total": total, "library": sorted(box["library"]),
+                            "pipeline": sorted(box["pipeline"] - box["library"]), "missing": missing})
+        others = sorted(k for k, v in (meta.get("seasons") or {}).items() if k > 0 and v and k not in sh["seasons"])
+        complete = all(not x["missing"] and x["total"] for x in seasons) and not others
+        out.append({"name": sh["name"], "year": sh["year"], "poster": meta.get("poster"), "tmdb_id": meta.get("id"),
+                    "status": meta.get("status"), "seasons": seasons, "not_started": others, "complete": complete,
+                    "gaps": sum(len(x["missing"]) for x in seasons)})
+    out.sort(key=lambda x: (x["complete"], x["name"].lower()))
+    _shows.update(t=now(), data=out)
+    return out
+
+
+# ------------------------------------------------------------------ redo list (discs to rip again)
+REDO_FILE = Path("/mnt/scratch/pipeline-app/redo.json")
+REDO_SEED = [
+    ("Friends season 1 – disc 2", "MakeMKV couldn't open it the first time (0 titles) – episodes 7 onwards"),
+    ("Friends season 1 – disc 3", "first 7 titles were overwritten – re-rip for the remaining episodes"),
+    ("Insomnia", "encode came out 12 min short – re-rip and re-encode"),
+    ("Seinfeld season 2", "redo"),
+    ("Seinfeld S03E10", "redo this episode"),
+    ("Spider-Man", "disc needs exchanging"),
+    ("Interstellar 4K", "drive won't load this disc – try it in another player / exchange it"),
+]
+_redo_lock = threading.Lock()
+
+
+def _redo_open():
+    try:
+        return sum(1 for x in redo_load() if not x.get("done"))
+    except Exception:
+        return 0
+
+
+def redo_load():
+    if not REDO_FILE.exists():
+        items = [{"id": uuid.uuid4().hex[:8], "title": t, "note": n, "added": now(), "done": None} for t, n in REDO_SEED]
+        redo_save(items)
+        return items
+    try:
+        return json.loads(REDO_FILE.read_text())
+    except Exception:
+        return []
+
+
+def redo_save(items):
+    REDO_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = REDO_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, indent=1))
+    os.replace(tmp, REDO_FILE)
+
+
+def redo_update(b):
+    with _redo_lock:
+        items = redo_load()
+        act = b.get("action")
+        if act == "add":
+            title = str(b.get("title", "")).strip()
+            if not title:
+                raise ValueError("what needs redoing?")
+            items.insert(0, {"id": uuid.uuid4().hex[:8], "title": title, "note": str(b.get("note", "")).strip(),
+                             "added": now(), "done": None})
+        else:
+            it = next((x for x in items if x["id"] == b.get("id")), None)
+            if not it:
+                raise ValueError("not found")
+            if act == "done":
+                it["done"] = None if it.get("done") else now()
+            elif act == "delete":
+                items.remove(it)
+            elif act == "edit":
+                it["title"] = str(b.get("title", it["title"])).strip() or it["title"]
+                it["note"] = str(b.get("note", it["note"])).strip()
+        redo_save(items)
+        return items
 
 
 # ------------------------------------------------------------------ Tdarr controls
@@ -2984,7 +3276,7 @@ def suggest_episode(path, tmdb_id, season, show_name=""):
 # ------------------------------------------------------------------ EXTRAS mode
 EXTRA_CATS = {  # Jellyfin folder names
     "featurettes": "Featurettes", "behind the scenes": "Behind the scenes", "deleted scenes": "Deleted scenes",
-    "interviews": "Interviews", "scenes": "Scenes", "shorts": "Shorts", "trailers": "Trailers", "extras": "Other extras",
+    "interviews": "Interviews", "scenes": "Scenes", "shorts": "Shorts", "trailers": "Trailers", "extras": "Extras",   # Jellyfin only knows these folder names
 }
 DISCDB_TYPES = {"deletedscene": "deleted scenes", "trailer": "trailers", "featurette": "featurettes",
                 "behindthescenes": "behind the scenes", "interview": "interviews", "short": "shorts",
@@ -3461,6 +3753,19 @@ def migrate_off_nas():
     if now() - _mig["t"] < 120 or any(t["kind"] == "migrate" and t["state"] == "running" for t in TASKS.values()):
         return
     _mig["t"] = now()
+    for old in [*MOVIES.glob("*/Other extras"), *TVSHOWS.glob("*/Other extras"), *TVSHOWS.glob("*/Season */Other extras")]:
+        new = old.with_name("Extras")   # 'Other extras' isn't a folder name Jellyfin recognises
+        try:
+            if not new.exists():
+                os.rename(old, new)
+            else:
+                for f in old.iterdir():
+                    if not (new / f.name).exists():
+                        os.rename(f, new / f.name)
+                old.rmdir()
+            _jf["pending"] = True
+        except OSError as e:
+            jlog("extras folder rename failed", old, e)
     if OLD_BACKUP_DIR.exists():
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         for f in OLD_BACKUP_DIR.glob("ripper-config-*.tar.gz"):
@@ -3677,6 +3982,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(browse(q.get("root", "ssd"), q.get("path", "")))
             if p == "/api/files/info":
                 return self.send_json(file_info(q["path"]))
+            if p == "/api/library/shows":
+                return self.send_json(show_checklist(q.get("force") == "1"))
+            if p == "/api/redo":
+                return self.send_json(redo_load())
             if p == "/api/poster":
                 return self.send_json(poster_for(q.get("title", ""), q.get("year", ""), q.get("kind", "")))
             if p == "/api/update/status":
@@ -3837,6 +4146,15 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(unidentified_to_movie(b["path"], b["title"], b["year"]))
             if p == "/api/files/rename":
                 return self.send_json(rename_by_hand(b["path"], b["name"]))
+            if p == "/api/files/move":
+                return self.send_json(move_by_hand(b.get("paths", []), b["root"], b.get("dest", "")))
+            if p == "/api/files/mkdir":
+                return self.send_json(mkdir_by_hand(b["root"], b.get("path", ""), b["name"]))
+            if p == "/api/files/extra":
+                return self.send_json({"task": extra_by_hand(b["path"], b.get("kind", "movie"), b.get("title", ""), b.get("year", ""),
+                                                             b.get("season"), b.get("cat", "extras"), b.get("name", ""))})
+            if p == "/api/redo":
+                return self.send_json(redo_update(b))
             if p == "/api/files/trash":
                 return self.send_json(trash_by_hand(b.get("paths", []), b.get("note", "")))
             if p == "/api/update/check":

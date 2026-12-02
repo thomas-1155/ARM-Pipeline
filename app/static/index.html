@@ -27,12 +27,69 @@ header{position:sticky;top:0;z-index:20;background:rgba(15,18,22,.92);backdrop-f
 .pulse.stale{background:var(--err);animation:none}
 @keyframes p{70%{box-shadow:0 0 0 8px rgba(67,196,124,0)}100%{box-shadow:0 0 0 0 rgba(67,196,124,0)}}
 .updated{margin-left:auto;color:var(--dim);font-size:12px}
-nav{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none;margin-top:8px}
-nav::-webkit-scrollbar{display:none}
-nav button{background:none;border:0;padding:9px 12px;color:var(--dim);border-bottom:2px solid transparent;white-space:nowrap;cursor:pointer}
+nav{display:flex;gap:2px;margin-top:8px}
+nav button{background:none;border:0;padding:9px 14px;color:var(--dim);border-bottom:2px solid transparent;white-space:nowrap;cursor:pointer;display:flex;align-items:center;gap:7px;font-weight:550}
+nav button .ni{font-size:16px;filter:grayscale(.6);opacity:.8}
 nav button.on{color:var(--text);border-color:var(--accent)}
-nav .badge{display:inline-block;min-width:18px;padding:0 5px;margin-left:5px;border-radius:9px;background:var(--warn);color:#111;font-size:11px;font-weight:700;text-align:center}
-main{padding:14px;max-width:1100px;margin:0 auto;padding-bottom:calc(env(safe-area-inset-bottom) + 40px)}
+nav button.on .ni{filter:none;opacity:1}
+.badge{display:inline-block;min-width:18px;padding:0 5px;border-radius:9px;background:var(--warn);color:#111;font-size:11px;font-weight:700;text-align:center;line-height:18px}
+.badge.err{background:var(--err)}
+#main{padding:14px;max-width:1100px;margin:0 auto;padding-bottom:calc(env(safe-area-inset-bottom) + 40px)}
+@media(max-width:760px){
+  nav{position:fixed;left:0;right:0;bottom:0;z-index:35;margin:0;justify-content:space-around;background:rgba(15,18,22,.96);backdrop-filter:blur(10px);
+      border-top:1px solid var(--line);padding:4px 4px calc(env(safe-area-inset-bottom) + 4px)}
+  nav button{flex-direction:column;gap:1px;padding:6px 4px;font-size:11px;border:0;flex:1;position:relative}
+  nav button .ni{font-size:21px}
+  nav button .badge{position:absolute;top:2px;left:calc(50% + 6px);min-width:16px;line-height:16px;font-size:10px}
+  #main{padding-bottom:calc(env(safe-area-inset-bottom) + 90px)}
+  .fb-roots{display:flex;overflow-x:auto;scrollbar-width:none;gap:6px}
+  .fb-roots .seg{flex:none;padding:8px 12px}.fb-roots .seg small{display:none}
+  header{padding-bottom:10px;backdrop-filter:none;-webkit-backdrop-filter:none;background:rgba(15,18,22,.98)}
+}
+/* page head + section switcher */
+.ph{display:flex;align-items:flex-end;gap:12px;margin:4px 2px 12px}
+.ph .pt{font-size:24px;font-weight:750;letter-spacing:-.3px;line-height:1.15}
+.ph .pd{font-size:13px;color:var(--dim);margin-top:2px}
+.ph .pa{margin-left:auto;display:flex;gap:8px}
+.subnav{display:flex;gap:4px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:14px;overflow-x:auto;scrollbar-width:none}
+.subnav::-webkit-scrollbar{display:none}
+.subnav button{flex:1;background:none;border:0;border-radius:9px;padding:8px 12px;color:var(--dim);cursor:pointer;white-space:nowrap;font-weight:600;font-size:14px;display:flex;align-items:center;justify-content:center;gap:6px}
+.subnav button.on{background:var(--panel2);color:var(--text);box-shadow:0 1px 0 rgba(255,255,255,.04) inset,0 2px 8px rgba(0,0,0,.25)}
+/* tiles: poster rows used across pages */
+.tile{display:flex;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
+.tile:first-of-type{border-top:0}
+.tile .th{width:44px;aspect-ratio:2/3;border-radius:7px;object-fit:cover;background:var(--panel2);flex:none;display:flex;align-items:center;justify-content:center;font-size:20px}
+.tile .main{flex:1;min-width:0}
+.tile .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile .d{font-size:12px;color:var(--dim);margin-top:1px}
+.tile .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.sec-title{font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--dim);font-weight:650;margin:18px 2px 8px;display:flex;align-items:center;gap:8px}
+/* shows checklist */
+.shows{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(330px,1fr))}
+.show{display:flex;gap:12px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px;align-items:flex-start}
+.show img,.show .phd{width:74px;aspect-ratio:2/3;border-radius:9px;object-fit:cover;flex:none;background:var(--panel2);display:flex;align-items:center;justify-content:center;font-size:28px}
+.epgrid{display:flex;flex-wrap:wrap;gap:3px;margin-top:6px}
+.epc{width:22px;height:20px;border-radius:5px;font-size:10px;display:flex;align-items:center;justify-content:center;font-weight:650;background:var(--panel2);color:var(--dim);border:1px solid var(--line)}
+.epc.lib{background:rgba(67,196,124,.2);border-color:rgba(67,196,124,.5);color:#bff0d3}
+.epc.pipe{background:rgba(106,168,255,.18);border-color:rgba(106,168,255,.5);color:#cfe1ff}
+.epc.miss{border-style:dashed;border-color:rgba(240,180,60,.55);color:var(--warn);background:transparent}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin:0 2px 10px}
+.legend span{display:inline-flex;align-items:center;gap:5px}
+/* modal */
+.modal{position:fixed;inset:0;z-index:70;background:rgba(0,0,0,.6);display:none;align-items:flex-end;justify-content:center}
+.modal.on{display:flex}
+.modal .box{background:var(--panel);border:1px solid var(--line);border-radius:18px 18px 0 0;width:min(560px,100%);max-height:88vh;overflow:auto;padding:16px 16px calc(env(safe-area-inset-bottom) + 16px)}
+@media(min-width:761px){.modal{align-items:center}.modal .box{border-radius:18px}}
+.modal h3{margin:0 0 12px;font-size:17px}
+.mrow{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+.mrow>*{flex:1;min-width:120px}
+.seg2{display:flex;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:3px;gap:3px}
+.seg2 button{flex:1;background:none;border:0;border-radius:8px;padding:7px;cursor:pointer;color:var(--dim);font-weight:600}
+.seg2 button.on{background:var(--panel);color:var(--text)}
+.redo{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--line)}
+.redo:first-of-type{border-top:0}
+.redo input[type=checkbox]{width:20px;height:20px;margin-top:2px;accent-color:var(--ok);flex:none}
+.redo.done .t{text-decoration:line-through;color:var(--dim)}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
 .card h2{font-size:13px;text-transform:uppercase;letter-spacing:.8px;color:var(--dim);margin:0 0 10px;font-weight:600}
 .grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
@@ -45,6 +102,7 @@ main{padding:14px;max-width:1100px;margin:0 auto;padding-bottom:calc(env(safe-ar
 .step.busy{border-color:var(--accent)}
 .step.alert{border-color:var(--warn)}
 .alerts{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
+#view>.alert{margin-bottom:12px}
 .alert{border-radius:10px;padding:10px 12px;font-size:14px;cursor:pointer;border:1px solid}
 .alert.warn{background:rgba(240,180,60,.08);border-color:rgba(240,180,60,.4)}
 .alert.error{background:rgba(240,100,106,.08);border-color:rgba(240,100,106,.45)}
@@ -158,8 +216,9 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
 .fb-row{cursor:pointer;align-items:flex-start}.fb-row:hover{background:rgba(255,255,255,.02)}
 .fb-row input[type=checkbox]{margin-top:4px;width:18px;height:18px;accent-color:var(--accent)}
 .fb-ic{font-size:18px;width:24px;text-align:center}
+@media(max-width:760px){.fb-bar{bottom:calc(env(safe-area-inset-bottom) + 76px)}}
 .fb-info{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px;cursor:default}
-.fb-bar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 14px);z-index:30;display:flex;gap:10px;align-items:center;
+.fb-bar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 14px);flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 20px);z-index:30;display:flex;gap:10px;align-items:center;
   background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 12px;box-shadow:0 10px 30px rgba(0,0,0,.5);font-size:14px}
 </style>
 </head>
@@ -178,7 +237,8 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
   </div>
   <nav id="tabs"></nav>
 </header>
-<main id="view"></main>
+<main id="main"><div id="sub"></div><div id="view"></div></main>
+<div class="modal" id="modal" onclick="if(event.target===this)closeModal()"><div class="box" id="mbox"></div></div>
 
 <!-- Unmatched fixer -->
 <div id="fixer">
@@ -245,6 +305,7 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
         <div style="display:flex;gap:8px;margin-top:8px">
           <button class="btn" style="flex:1" onclick="retryMatcher()">Re-run matcher on this folder</button>
         </div>
+        <button class="btn" style="width:100%;margin-top:8px" onclick="extraDialog(FX.file, {kind:'tv', title:FX.showName||$('#fx-show').value, year:$('#fx-year').value, season:+$('#fx-season').value, cat:'extras'}, closeFixer)">🎁 Not an episode (commentary, bonus…) – save as an extra</button>
         <div class="small muted" style="margin-top:8px">Assigning renames the file and hands it to Tdarr's TV queue. Re-running moves the whole folder back to the organiser inbox.</div>
       </div>
     </div>
@@ -272,20 +333,60 @@ async function api(path, opts={}) {
 }
 function toast(msg, ms=4500){ const t=document.createElement("div"); t.className="toast"; t.innerHTML=msg; $("#toasts").appendChild(t); setTimeout(()=>t.remove(), ms); }
 
-/* ---------------- tabs ---------------- */
-const TABS = [["overview","Overview"],["arm","ARM"],["organiser","TV organiser"],["tdarr","Tdarr"],["unmatched","Unmatched"],["extras","Extras"],["history","History"],["cleanup","Cleanup"],["files","Files"],["logs","Logs"],["settings","Settings"]];
+/* ---------------- sections + pages ---------------- */
+const SECTIONS = [
+  {k:"home", icon:"🏠", label:"Home", subs:[["overview","Today"],["history","History"]]},
+  {k:"discs", icon:"💿", label:"Discs", subs:[["arm","Drive"],["redo","Redo list"]]},
+  {k:"processing", icon:"⚙️", label:"Processing", subs:[["organiser","TV matching"],["tdarr","Encoding"],["extras","Extras"]]},
+  {k:"library", icon:"📚", label:"Library", subs:[["shows","Shows"],["unmatched","Unmatched"],["cleanup","Cleanup"],["files","Files"]]},
+  {k:"system", icon:"🛠", label:"System", subs:[["settings","Settings"],["logs","Logs"]]},
+];
+const PAGES = {
+  history:["History","Everything the pipeline has done this week"],
+  arm:["Disc drive","What's in the drive and what ARM is doing with it"],
+  redo:["Redo list","Discs that need ripping again"],
+  organiser:["TV matching","Ripped episodes being identified before encoding"],
+  tdarr:["Encoding","What Tdarr is working on and what's next"],
+  extras:["Extras","Bonus features waiting for your OK"],
+  shows:["Shows","Which episodes you have – spot gaps at a glance"],
+  unmatched:["Unmatched","Titles the matcher couldn't name"],
+  cleanup:["Cleanup","Old copies and leftovers that are safe to remove"],
+  files:["Files","Everything on the Ripper's SSD"],
+  settings:["Settings","Notifications, automation, connections and updates"],
+  logs:["Logs","What each part of the pipeline has been saying"],
+  search:["Search",""],
+};
+const LEGACY = {overview:"overview"};
+const secOf = k => SECTIONS.find(x=>x.k===k || x.subs.some(s=>s[0]===k)) || SECTIONS[0];
+const lastSec = {};
 let tab = location.hash.slice(1) || "overview", S = null, openStage = null;
-function renderTabs(){
-  const un = S ? (S.stages.find(x=>x.key==="unmatched")||{}).count : 0;
-  const errs = S ? (S.tdarr.errors||[]).length : 0;
-  $("#tabs").innerHTML = TABS.map(([k,l])=>{
-    const xr = S ? S.extras_review : 0;
-    const b = k==="unmatched"&&un ? `<span class="badge">${un}</span>` : k==="extras"&&xr ? `<span class="badge">${xr}</span>` : k==="tdarr"&&errs ? `<span class="badge" style="background:var(--err)">${errs}</span>` : "";
-    return `<button class="${k===tab?"on":""}" onclick="go('${k}')">${l}${b}</button>`;
-  }).join("");
+if (SECTIONS.some(x=>x.k===tab)) tab = SECTIONS.find(x=>x.k===tab).subs[0][0];
+function subBadge(k){
+  if (!S) return "";
+  const n = {unmatched:(S.stages.find(x=>x.key==="unmatched")||{}).count||0, extras:S.extras_review||0,
+             tdarr:(S.tdarr.errors||[]).length, redo:S.redo_open||0}[k] || 0;
+  return n ? `<span class="badge ${k==="tdarr"?"err":""}">${n}</span>` : "";
 }
-function go(k){ tab=k; location.hash=k; renderTabs(); render(); }
+function renderTabs(){
+  const cur = secOf(tab);
+  $("#tabs").innerHTML = SECTIONS.map(x=>{
+    const errs = x.subs.some(s=>s[0]==="tdarr") && S && (S.tdarr.errors||[]).length;
+    const n = x.subs.filter(([k])=>k!=="redo").reduce((t,[k])=> t + (+((subBadge(k).match(/>(\d+)</)||[])[1]||0)), 0);
+    return `<button class="${x===cur?"on":""}" onclick="go('${x.k}')"><span class="ni">${x.icon}</span><span>${x.label}</span>${n?`<span class="badge ${errs?"err":""}">${n}</span>`:""}</button>`;
+  }).join("");
+  const sub = cur.subs.find(s=>s[0]===tab) ? cur.subs : null;
+  const pg = PAGES[tab];
+  $("#sub").innerHTML = (sub && sub.length>1 ? `<div class="subnav">${sub.map(([k,l])=>`<button class="${k===tab?"on":""}" onclick="go('${k}')">${l}${subBadge(k)}</button>`).join("")}</div>` : "")
+    + (pg ? `<div class="ph"><div><div class="pt">${pg[0]}</div>${pg[1]?`<div class="pd">${pg[1]}</div>`:""}</div><div class="pa" id="pa"></div></div>` : "");
+}
+function go(k){
+  const sec = SECTIONS.find(x=>x.k===k);
+  if (sec) k = (sec === secOf(tab) ? sec.subs[0][0] : lastSec[sec.k] || sec.subs[0][0]);
+  tab = k; lastSec[secOf(k).k] = k; location.hash = k;
+  renderTabs(); render(); window.scrollTo(0,0);
+}
 window.onhashchange = () => { const k=location.hash.slice(1); if(k && k!==tab){ tab=k; renderTabs(); render(); } };
+const STATIC_TABS = ["logs","unmatched","cleanup","settings","search","extras","history","files","shows","redo"];
 
 /* ---------------- polling ---------------- */
 async function poll(){
@@ -294,7 +395,7 @@ async function poll(){
     $("#pulse").classList.remove("stale");
     $("#updated").textContent = "updated " + new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
     renderTabs();
-    if (!["logs","unmatched","cleanup","settings","search","extras","history","files"].includes(tab) && !(tab==="arm" && editingJob)) render();
+    if (!STATIC_TABS.includes(tab) && !(tab==="arm" && editingJob)) render();
     trackTasks();
   } catch(e) { if (e.message!=="login") { $("#pulse").classList.add("stale"); $("#updated").textContent="offline – retrying"; } }
 }
@@ -312,8 +413,9 @@ function trackTasks(){
 /* ---------------- views ---------------- */
 function render(){
   const v = $("#view");
-  if (!S && !["logs","settings","cleanup","search","extras","history","files"].includes(tab)) { v.innerHTML = `<div class="card"><span class="spin"></span> Loading…</div>`; return; }
-  ({overview, arm, organiser, tdarr, unmatched, logs, cleanup, settingsView, search, extras, history, files})[tab==="settings"?"settingsView":tab]?.(v);
+  if (!S && !STATIC_TABS.includes(tab)) { v.innerHTML = `<div class="card"><span class="spin"></span> Loading…</div>`; return; }
+  const fn = ({overview, arm, organiser, tdarr, unmatched, logs, cleanup, settingsView, search, extras, history, files, shows, redo})[tab==="settings"?"settingsView":tab];
+  if (fn) fn(v); else { tab = "overview"; overview(v); }
 }
 
 function stage(k){ return S.stages.find(x=>x.key===k) || {count:0,size:0,files:[]}; }
@@ -342,7 +444,10 @@ function posterOf(t){
   if (!(k in PST)) {
     PST[k] = null;
     api(`/api/poster?title=${encodeURIComponent(t.title)}&year=${encodeURIComponent(t.year||"")}&kind=${t.kind||""}`)
-      .then(r=>{ PST[k]=r||{}; if (tab==="overview") render(); }).catch(()=>{ PST[k]={}; });
+      .then(r=>{ PST[k]=r||{};
+        if (!STATIC_TABS.includes(tab)) { if (!(tab==="arm" && editingJob)) render(); }
+        else if (PST[k].poster) document.querySelectorAll(`[data-pk="${CSS.escape(k)}"]`).forEach(el=>{ el.outerHTML = `<img class="th" src="${esc(PST[k].poster)}" alt="">`; });
+      }).catch(()=>{ PST[k]={}; });
   }
   return PST[k] || {};
 }
@@ -604,7 +709,9 @@ function arm(v){
   };
   v.innerHTML = `
     ${S.arm.error ? `<div class="alert info">${esc(S.arm.error)}</div>` : ""}
-    ${active.length ? active.map(j=>jobCard(j,true)).join("") : `<div class="card"><div class="empty">No disc being ripped. Insert one and it'll show up here.</div></div>`}
+    ${active.length ? active.map(j=>jobCard(j,true)).join("") : `<div class="heroes" style="grid-template-columns:1fr">${hero({label:"Drive", idle:"💿", color:"var(--dim)",
+        title:{1:"Empty – pop a disc in",2:"Tray is open",3:"Reading the disc…",4:"Disc loaded"}[S.tray] || "Idle",
+        sub:"Discs show up here while ARM counts down, so you can fix the title, switch to extras or start straight away."})}</div>`}
     <div class="card"><h2>Drive & ARM</h2>
       <div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div></div>
         <button class="btn sm" onclick="armRestart()">Restart ARM safely</button></div>
@@ -715,72 +822,96 @@ function runsList(runs, full){
   }).join("");
 }
 
+function showGuess(name){
+  const n = String(name||"").replace(/[_.]+/g," ");
+  const y = (n.match(/\((\d{4})\)/)||[])[1] || "";
+  const se = n.match(/\bS(?:eason)?\s*0*(\d{1,2})\b/i), d = n.match(/\bdisc\s*(\d+)/i);
+  const title = n.slice(0, se ? se.index : (n.indexOf("(")>0 ? n.indexOf("(") : n.length)).replace(/\(\d{4}\).*/,"").replace(/[-\s]+$/,"").trim();
+  return {title, year:y, season: se ? +se[1] : null, disc: d ? +d[1] : null};
+}
+function thumb(t, ph="📺"){
+  const p = t && t.title ? posterOf(t).poster : null;
+  const k = t && t.title ? `${t.kind}|${t.title}|${t.year}` : "";
+  return p ? `<img class="th" src="${esc(p)}" alt="">` : `<div class="th" data-pk="${esc(k)}">${ph}</div>`;
+}
 function organiser(v){
-  const inbox = S.organiser.inbox || [];
+  const inbox = S.organiser.inbox || [], run = S.running.matcher;
+  const tileOf = i => {
+    const g = showGuess(i.name), sub = i.subs;
+    const state = run && base(run.folder)===i.name ? `<span class="pill run"><span class="spin" style="width:10px;height:10px"></span> matching now</span>`
+      : sub?.state==="fetching" ? `<span class="pill run">getting subtitles</span>`
+      : sub?.state==="error" || i.nosubs ? `<span class="pill err">needs attention</span>`
+      : `<span class="pill">waiting</span>`;
+    const why = sub ? `<div class="d" style="color:${sub.state==="error"?"var(--err)":sub.state==="done"?"var(--ok)":"var(--accent)"}">💬 ${sub.state==="fetching"?`<span class="spin" style="width:10px;height:10px"></span> `:""}${esc(sub.msg)}${sub.state==="fetching"&&sub.total?` (${sub.got}/${sub.total})`:""}${sub.state==="error"?" – retrying every 30 min":""}</div>`
+      : i.needsubs ? `<div class="d" style="color:var(--accent)">💬 waiting for subtitles to download…</div>`
+      : i.nosubs ? `<div class="d" style="color:var(--warn)">subtitle download failed – retrying ${i.retry_at? "after "+new Date(i.retry_at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):"soon"}</div>`
+      : g.season==null ? `<div class="d" style="color:var(--warn)">no season in the folder name – rename it in Files (e.g. "${esc(g.title||"Show")} season 1")</div>` : "";
+    return `<div class="tile">${thumb({title:g.title, year:g.year, kind:"tv"})}
+      <div class="main"><div class="t">${esc(g.title||i.name)}${g.season!=null?` <span class="muted" style="font-weight:500">· season ${g.season}${g.disc?` · disc ${g.disc}`:""}</span>`:""}</div>
+        <div class="d">${i.files} file(s) · ${gb(i.size)} · <span class="mono">${esc(i.name)}</span></div>${why}</div>
+      <div class="acts">${state}${i.nosubs?`<button class="btn sm" onclick="retryInbox('${encodeURIComponent(i.path)}')">Retry now</button>`:""}</div></div>`;
+  };
   v.innerHTML = `
-    <div class="card"><h2>Inbox (ripped TV waiting to be matched)</h2>
-      ${inbox.length ? inbox.map(i=>`
-        <div class="row"><div class="main"><div class="t">${esc(i.name)}</div>
-          <div class="d">${i.files} file(s) · ${gb(i.size)} ${i.nosubs?`· subtitle download failed, auto-retry ${i.retry_at? "after "+new Date(i.retry_at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):""}`:""}</div>
-          ${i.subs ? `<div class="d" style="color:${i.subs.state==="error"?"var(--err)":i.subs.state==="done"?"var(--ok)":"var(--accent)"}">💬 ${i.subs.state==="fetching"?`<span class="spin"></span> `:""}${esc(i.subs.msg)}${i.subs.state==="fetching"&&i.subs.total?` (${i.subs.got}/${i.subs.total})`:""}${i.subs.state==="error"?" – retrying every 30 min":""}</div>`
-            : i.needsubs ? `<div class="d" style="color:var(--accent)">💬 waiting for subtitles to be fetched…</div>` : ""}</div>
-          ${i.nosubs?`<button class="btn sm" onclick="retryInbox('${encodeURIComponent(i.path)}')">Retry now</button>`:`<span class="pill">waiting</span>`}
-        </div>`).join("") : `<div class="empty">Inbox is empty.</div>`}
+    ${run ? hero({label:"Matching episodes", color:"var(--accent)", title:esc(showGuess(base(run.folder)).title || base(run.folder)),
+        poster: posterOf({title:showGuess(base(run.folder)).title, kind:"tv"}).poster, backdrop: posterOf({title:showGuess(base(run.folder)).title, kind:"tv"}).backdrop,
+        sub:"Listening to each episode and comparing it with the subtitles"}) : ""}
+    <div class="card"><h2>Waiting to be matched (${inbox.length})</h2>
+      ${inbox.length ? inbox.map(tileOf).join("") : `<div class="empty">Nothing waiting. Ripped TV discs show up here before their episodes get named.</div>`}
     </div>
-    <div class="card"><h2>Runs</h2>${runsList(S.organiser.runs, true)}</div>`;
+    <div class="card"><h2>Recent runs</h2>${runsList(S.organiser.runs, true)}</div>`;
 }
 async function retryInbox(p){ try{ const r=await api("/api/retry/inbox",{body:{folder:decodeURIComponent(p)}}); toast(esc(r.msg)); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
 
 function tdarr(v){
   const T = S.tdarr;
-  const list = (items, empty, pill, act) => items.length ? items.map(f=>`
-    <div class="row"><div class="main"><div class="t">${f.bumped?`<span class="pill run" style="margin-right:6px">⤒ next up</span>`:""}${esc(base(f.file))}</div><div class="d">${esc(f.file)}${f.size_gb?` · ${f.size_gb} GB`:""}</div></div>
-    ${act==="requeue"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdRequeue([this.dataset.f])">↻ Requeue</button>`:""}
-    ${act==="bump"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdBump(this.dataset.f)" title="Experimental">⤒ Front</button>`:""}
-    <span class="pill ${pill}">${esc(f.status)}</span></div>`).join("") : `<div class="empty">${empty}</div>`;
+  const tile = (f, pill, act) => { const t = titleOf(f.file);
+    return `<div class="tile">${thumb({title:t.title, year:t.year, kind:t.kind}, t.kind==="tv"?"📺":"🎬")}
+      <div class="main"><div class="t">${f.bumped?`<span class="pill run" style="margin-right:6px">⤒ next up</span>`:""}${esc(t.title)} ${t.year?`<span class="muted" style="font-weight:500">(${esc(t.year)})</span>`:""}</div>
+        <div class="d">${esc(t.sub||base(f.file))}${f.size_gb?` · ${f.size_gb} GB`:""}</div></div>
+      <div class="acts">
+        ${act==="requeue"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdRequeue([this.dataset.f])">↻ Retry</button>`:""}
+        ${act==="bump"&&!f.bumped?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdBump(this.dataset.f)">⤒ Next</button>`:""}
+        ${pill?`<span class="pill ${pill}">${esc(f.status)}</span>`:""}</div></div>`; };
+  const workers = (T.workers||[]).map(w=>{
+    const t = titleOf(w.output ? "/"+w.output : w.file), p = posterOf(t);
+    return hero({label:`Encoding${w.preset?" · "+esc(w.preset):""}`, color:"var(--ok)", poster:p.poster, backdrop:p.backdrop,
+      title:`${esc(p.title && t.kind!=="tv" ? p.title : t.title)} ${t.year?`<span class="yr">${esc(t.year)}</span>`:""}`,
+      sub: esc(t.sub || base(w.file)),
+      meta: [w.fps?chip(`${w.fps} fps`):"", w.eta?chip(`⏱ ${esc(w.eta)} left`):"", w.src_gb?chip(`${w.src_gb} → ~${w.est_gb ?? "?"} GB`):"", chip("🖥 "+esc(w.node))].join(""),
+      pct: w.percentage||0});
+  }).join("");
+  const eta = T.eta && T.eta.seconds ? `<div class="small muted" style="margin:-4px 0 8px">All done in about <b style="color:var(--text)">${hms(T.eta.seconds).replace(/:\d\d$/,"")} h</b> – ${new Date(T.eta.finish*1000).toLocaleString([], {weekday:"short",hour:"2-digit",minute:"2-digit"})}${T.eta.unknown?` · ${T.eta.unknown} guessed`:""}</div>` : "";
   v.innerHTML = `
     ${T.error ? `<div class="alert info">${esc(T.error)}</div>` : ""}
-    <div class="card"><h2>Workers</h2>
-      ${(T.workers||[]).length ? T.workers.map(w=>`
-        <div class="row"><div class="main"><div class="t">${esc(base(w.file))}</div>
-        <div class="d">${esc(w.node)} · ${esc(w.type||"")} ${w.percentage!=null?"· "+Math.round(w.percentage)+"%":""} ${w.fps?"· "+w.fps+" fps":""} ${w.eta?"· ETA "+esc(w.eta):""} ${w.status?"· "+esc(w.status):""}</div>
-        ${w.src_gb?`<div class="d">${w.src_gb} GB → ~${w.est_gb ?? "?"} GB${w.start?" · started "+new Date(w.start).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):""}</div>`:""}
-        ${w.output?`<div class="d">→ ${esc(w.output)}</div>`:""}
-        <div class="bar"><i style="width:${w.percentage||0}%"></i></div></div></div>`).join("")
-        : S.running.encode ? `
-        <div class="row"><div class="main"><div class="t">🎞 ${esc(base(S.running.encode.file))}</div>
-        <div class="d">HandBrake running · ${esc(S.running.encode.preset||"")} ${S.running.encode.elapsed!=null?"· running for "+hms(S.running.encode.elapsed):""}</div>
-        <div class="small muted">Tdarr didn't report live progress, so this is read from the HandBrake process directly.</div></div>
-        <span class="pill run">encoding</span></div>`
-        : `<div class="empty">No active workers.</div>`}
-      ${(T.health_workers||[]).length?`<div class="small muted" style="margin-top:8px">🩺 ${T.health_workers.length} health check(s) running – ${esc(base(T.health_workers[0].file))}</div>`:""}
+    ${workers ? `<div class="heroes">${workers}</div>` : S.running.encode ? `<div class="heroes">${hero({label:"Encoding (HandBrake)", color:"var(--ok)", title:esc(base(S.running.encode.file)), sub:`${esc(S.running.encode.preset||"")}${S.running.encode.elapsed!=null?" · running for "+hms(S.running.encode.elapsed):""}`})}</div>`
+      : `<div class="heroes">${hero({label:"Tdarr", idle:"🎞", color:"var(--dim)", title:(T.queue||[]).length?"Starting soon":"Encoder idle", sub:(T.queue||[]).length?`${T.queue.length} waiting`:"Everything's encoded"})}</div>`}
+    ${(T.errors||[]).length ? `<div class="card" style="border-color:rgba(240,100,106,.45)"><h2 style="display:flex;align-items:center;color:var(--err)">Failed (${T.errors.length})
+        ${T.errors.length>1?`<button class="btn sm" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="tdRequeue(S.tdarr.errors.map(e=>e.file))">↻ Retry all</button>`:""}</h2>
+        ${T.errors.map(f=>tile(f,"err","requeue")).join("")}</div>` : ""}
+    <div class="card"><h2>Up next (${(T.queue||[]).length})</h2>${eta}
+      ${(T.queue||[]).length ? T.queue.map(f=>tile(f,"","bump")).join("") : `<div class="empty">Queue is empty.</div>`}</div>
+    <div class="card"><h2>Recently encoded</h2>${(T.recent||[]).length ? T.recent.slice().reverse().map(f=>tile(f,"ok")).join("") : `<div class="empty">Nothing yet.</div>`}</div>
+    <div class="card"><h2>Encoder</h2>
       ${(T.nodes||[]).map(n=>`<div class="row"><div class="main"><div class="t">🖥 ${esc(n.name)}</div><div class="d">${n.paused?"paused – not starting new encodes":"running"}</div></div>
-        <button class="btn sm ${n.paused?"primary":""}" onclick="tdPause('${esc(n.id)}', ${!n.paused})">${n.paused?"▶ Resume":"⏸ Pause"}</button></div>`).join("")}
-      <div style="margin-top:8px"><a class="small" href="http://${location.hostname}:8265" target="_blank">Open Tdarr ↗</a></div>
-    </div>
-    <div class="grid">
-      <div class="card"><h2 style="display:flex;align-items:center">Errors (${(T.errors||[]).length})
-        ${(T.errors||[]).length>1?`<button class="btn sm" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="tdRequeue(S.tdarr.errors.map(e=>e.file))">↻ Requeue all</button>`:""}</h2>
-        ${list(T.errors||[], "No errors 🎉", "err", "requeue")}
-        ${(T.errors||[]).length?`<div class="small muted" style="margin-top:6px">Open Tdarr → Transcode: Error/Cancelled for the job report, and requeue from there.</div>`:""}</div>
-      <div class="card"><h2>Queue (${(T.queue||[]).length})</h2>
-        ${T.eta && T.eta.seconds ? `<div class="small" style="margin-bottom:6px">⏱ Everything done in about <b>${hms(T.eta.seconds).replace(/:\d\d$/,"")} h</b> – ${new Date(T.eta.finish*1000).toLocaleString([], {weekday:"short",hour:"2-digit",minute:"2-digit"})} <span class="muted">(at ${T.eta.fps.hd} fps 1080p / ${T.eta.fps["4k"]} fps 4K, learned from your encodes${T.eta.unknown?`; ${T.eta.unknown} item(s) guessed`:""})</span></div>` : ""}
-        ${list(T.queue||[], "Queue is empty.", "", "bump")}
-        ${(T.queue||[]).length?`<div class="small muted" style="margin-top:6px">⤒ Front is experimental – if Tdarr ignores it, reorder in Tdarr itself.</div>`:""}</div>
-    </div>
-    <div class="card"><h2>Recently encoded</h2>${list((T.recent||[]).slice().reverse(), "Nothing yet.", "ok")}</div>`;
+        <button class="btn sm ${n.paused?"primary":""}" onclick="tdPause('${esc(n.id)}', ${!n.paused})">${n.paused?"▶ Resume":"⏸ Pause"}</button></div>`).join("") || `<div class="empty">No nodes reported.</div>`}
+      ${(T.health_workers||[]).length?`<div class="small muted" style="margin-top:8px">🩺 ${T.health_workers.length} health check(s) running – ${esc(base(T.health_workers[0].file))}</div>`:""}
+      <div style="margin-top:8px"><a class="small" href="http://${location.hostname}:8265" target="_blank">Open Tdarr ↗</a></div></div>`;
 }
 
 let UN = null;
 async function unmatched(v){
-  v.innerHTML = `<div class="card"><span class="spin"></span> Loading unmatched files…</div>`;
+  if (!UN) v.innerHTML = `<div class="card"><span class="spin"></span> Loading…</div>`;
   try { UN = await api("/api/unmatched"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
   if (tab!=="unmatched") return;
   v.innerHTML = UN.folders.length ? UN.folders.map((f,fi)=>`
-    <div class="card"><h2 style="text-transform:none;letter-spacing:0;font-size:14px;color:var(--text)">${esc(f.name)}</h2>
-      <div class="small muted" style="margin-bottom:6px">Guess: ${esc(f.guess.show)} ${f.guess.year?`(${esc(f.guess.year)})`:""} · season ${f.guess.season}</div>
-      ${f.files.map((x,xi)=>`<div class="row"><div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${gb(x.size)} · ${ago(x.mtime)}</div></div>
-        ${(S?.tasks||[]).some(k=>k.state==="running" && k.label.startsWith(base(x.path))) ? `<span class="pill run">moving…</span>` : `<button class="btn sm primary" onclick="openFixer(${fi},${xi})">Fix</button>`}</div>`).join("")}
+    <div class="card"><div class="tile" style="padding-top:0">${thumb({title:f.guess.show, year:f.guess.year, kind:"tv"})}
+      <div class="main"><div class="t" style="font-size:16px">${esc(f.guess.show)} ${f.guess.year?`<span class="muted" style="font-weight:500">(${esc(f.guess.year)})</span>`:""}</div>
+        <div class="d">season ${f.guess.season} · ${f.files.length} title(s) · <span class="mono">${esc(f.name)}</span></div></div></div>
+      ${f.files.map((x,xi)=>`<div class="row"><span class="fb-ic">🎞</span><div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${gb(x.size)} · ${ago(x.mtime)}</div></div>
+        ${(S?.tasks||[]).some(k=>k.state==="running" && k.label.startsWith(base(x.path))) ? `<span class="pill run">moving…</span>` : `
+          <button class="btn sm" onclick="extraDialog(UN.folders[${fi}].files[${xi}].path, {kind:'tv', title:UN.folders[${fi}].guess.show, year:UN.folders[${fi}].guess.year, season:UN.folders[${fi}].guess.season})">🎁 Extra</button>
+          <button class="btn sm danger" onclick="fbTrashPaths([UN.folders[${fi}].files[${xi}].path], ()=>unmatched($('#view')))">🗑</button>
+          <button class="btn sm primary" onclick="openFixer(${fi},${xi})">Name it</button>`}</div>`).join("")}
     </div>`).join("") : `<div class="card"><div class="empty">🎉 Nothing unmatched. Everything the organiser saw was identified.</div></div>`;
 }
 
@@ -963,10 +1094,14 @@ async function files(v, keep){
         <div class="chips" style="margin-top:0">${chip("⏱ "+hms(i.duration))}${i.video?chip(esc(i.video)):""}${chip(gb(i.size))}</div>
         <div class="small" style="margin-top:6px">🔊 ${i.audio.map(a=>esc(`${a.lang} ${a.codec}${a.ch?" "+a.ch+"ch":""}`)).join(" · ") || "no audio"}</div>
         <div class="small muted">💬 ${i.subs.map(a=>esc(`${a.lang} ${a.codec}`)).join(" · ") || "no subtitles"}</div>`}
-      <div style="display:flex;gap:8px;margin-top:10px">
-        <button class="btn sm primary" onclick="fbPlay(FB.open)">▶ Play</button>
-        ${e.busy ? "" : `<button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>`}
-        ${e.busy ? `<span class="pill run">in use</span>` : `<button class="btn sm danger" onclick="fbTrash([FB.open])">🗑 Delete</button>`}</div></div>`;
+      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+        ${e.video ? `<button class="btn sm primary" onclick="fbPlay(FB.open)">▶ Play</button>` : ""}
+        ${e.busy ? `<span class="pill run">in use</span>` : `
+          <button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>
+          <button class="btn sm" onclick="moveDialog([FB.open])">📦 Move</button>
+          ${e.video && FB.root!=="trash" ? `<button class="btn sm" onclick="fbEpisode(FB.open)">📺 Name as episode</button>
+            <button class="btn sm" onclick="extraDialog(FB.open, fbGuess(FB.open))">🎁 Make it an extra</button>` : ""}
+          <button class="btn sm danger" onclick="fbTrash([FB.open])">🗑 ${FB.root==="trash"?"Delete for good":"Delete"}</button>`}</div></div>`;
   };
   v.innerHTML = `
     <div class="fb-roots">${d.roots.map(r=>`<button class="seg ${r.key===FB.root?"on":""}" onclick="fbGo('${r.key}','')">${esc(r.label)}<small>${esc(r.note)}</small></button>`).join("")}</div>
@@ -976,7 +1111,9 @@ async function files(v, keep){
       <div class="crumbs">${crumbs.map((c,i)=>i<crumbs.length-1?`<a onclick="fbGo(FB.root, FB.crumbs[${i}].p)">${esc(c.n)}</a><span>›</span>`:`<b>${esc(c.n)}</b>`).join("")}</div>
       <div style="display:flex;gap:8px;margin:10px 0;flex-wrap:wrap">
         <input type="text" placeholder="Filter this folder…" value="${esc(FB.filter)}" oninput="FB.filter=this.value; files($('#view'), true)" style="flex:1;min-width:160px">
-        <select onchange="FB.sort=this.value; files($('#view'), true)" style="width:auto">${[["name","Name"],["size","Biggest first"],["date","Newest first"]].map(([k,l])=>`<option value="${k}" ${FB.sort===k?"selected":""}>${l}</option>`).join("")}</select></div>
+        <select onchange="FB.sort=this.value; files($('#view'), true)" style="width:auto">${[["name","Name"],["size","Biggest first"],["date","Newest first"]].map(([k,l])=>`<option value="${k}" ${FB.sort===k?"selected":""}>${l}</option>`).join("")}</select>
+        <button class="btn sm" onclick="fbMkdir()">📁 New folder</button>
+        <button class="btn sm" onclick="fbSelAll()">${ents.length && ents.filter(e=>!e.busy).every(e=>FB.sel.has(e.path)) ? "☐ Select none" : "☑ Select all"}</button></div>
       ${d.unident_folder ? `<div class="alert info" style="cursor:default;margin-bottom:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <span style="flex:1;min-width:200px">ARM couldn't identify this disc, so Tdarr won't touch it. Give it a name and the biggest title goes off to be encoded like any movie.</span>
         <button class="btn sm primary" onclick="fbToMovie(-1)">🎬 Name it → Tdarr</button></div>` : ""}
@@ -995,8 +1132,9 @@ async function files(v, keep){
     </div>
     ${FB.sel.size ? `<div class="fb-bar"><span>${FB.sel.size} selected · ${gb(selSize)}</span>
       <button class="btn sm" onclick="FB.sel.clear(); files($('#view'), true)">Clear</button>
-      <button class="btn sm danger" onclick="fbTrash([...FB.sel])">🗑 Delete selected</button></div>` : ""}
-    <div class="small muted" style="margin:4px 2px 70px">Only the Ripper's own SSD is shown here – the NAS just holds finished encodes. Deleted items go to a trash folder for ${esc(window.SET?.trash_days ?? 7)} days (restore by moving them back) and are listed in Cleanup → Deletion record. Anything being ripped or encoded can't be deleted.</div>`;
+      <button class="btn sm" onclick="moveDialog([...FB.sel])">📦 Move</button>
+      <button class="btn sm danger" onclick="fbTrash([...FB.sel])">🗑 ${FB.root==="trash"?"Delete for good":"Delete"}</button></div>` : ""}
+    <div class="small muted" style="margin:4px 2px 70px">Only the Ripper's own SSD is shown here – the NAS just holds finished encodes. Deleted items go to <b>Trash</b> for ${esc(window.SET?.trash_days ?? 7)} days (open Trash and move them back to restore) and are listed in Cleanup → Deletion record. Anything being ripped or encoded can't be touched. Moving into <b>TV for Tdarr</b> hands a file straight to Tdarr.</div>`;
 }
 function fbGo(root, path){ FB.root=root; FB.path=path; FB.sel.clear(); FB.open=null; FB.filter=""; files($("#view")); window.scrollTo(0,0); }
 function fbRow(i){ const e = FB.view[i]; if (e.dir) fbGo(FB.root, (FB.data.path ? FB.data.path+"/" : "") + e.name); else fbOpen(e.path); }
@@ -1028,7 +1166,8 @@ async function fbRename(path){
 }
 async function fbTrash(list){
   const ents = FB.data.entries.filter(e=>list.includes(e.path)), size = ents.reduce((t,e)=>t+e.size,0);
-  if (!confirm(`Delete ${list.length===1 ? `"${base(list[0])}"` : list.length+" items"} (${gb(size)})?\n\nIt goes to trash for ${window.SET?.trash_days ?? 7} days first.`)) return;
+  const forGood = FB.root === "trash";
+  if (!confirm(`${forGood?"Permanently delete":"Delete"} ${list.length===1 ? `"${base(list[0])}"` : list.length+" items"} (${gb(size)})?\n\n${forGood?"This can't be undone.":`It goes to Trash for ${window.SET?.trash_days ?? 7} days first.`}`)) return;
   try {
     const r = await api("/api/files/trash",{body:{paths:list}});
     toast(`🗑 Moved ${r.moved} item(s) to trash` + (r.errors.length?`<br><span class="muted">${r.errors.map(esc).join("<br>")}</span>`:""), r.errors.length?9000:4000);
@@ -1045,6 +1184,106 @@ async function fbPlay(path){
     fv.play().catch(()=>{}); $("#fpm").textContent = `${hms(p.duration)} long`;
   } catch(e){ $("#fpm").textContent = "Playback failed: "+e.message; }
 }
+function fbSelAll(){
+  const ok = FB.view.filter(e=>!e.busy);
+  if (ok.length && ok.every(e=>FB.sel.has(e.path))) FB.sel.clear(); else ok.forEach(e=>FB.sel.add(e.path));
+  files($("#view"), true);
+}
+async function fbMkdir(){
+  const name = prompt("New folder name:"); if (!name) return;
+  try { await api("/api/files/mkdir",{body:{root:FB.root, path:FB.data.path, name}}); toast(`📁 Created <b>${esc(name)}</b>`); files($("#view")); }
+  catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
+async function fbTrashPaths(paths, after){
+  if (!confirm(`Delete ${paths.length===1?`"${base(paths[0])}"`:paths.length+" items"}?\n\nIt goes to Trash for ${window.SET?.trash_days ?? 7} days first.`)) return;
+  try { const r = await api("/api/files/trash",{body:{paths}}); toast(`🗑 Moved ${r.moved} item(s) to trash` + (r.errors.length?`<br><span class="muted">${r.errors.map(esc).join("<br>")}</span>`:"")); after && after(); }
+  catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
+function fbGuess(path){
+  const parts = String(path).split("/"), parent = parts[parts.length-2] || "";
+  const g = showGuess(parent), gf = showGuess(base(path).replace(/\.\w+$/,""));
+  const tv = g.season!=null || /\/tv\/|tvmatch/.test(path);
+  return {kind: tv ? "tv" : "movie", title: g.title || gf.title, year: g.year || gf.year, season: g.season ?? gf.season ?? 1};
+}
+function fbEpisode(path){
+  const g = fbGuess(path), parts = String(path).split("/");
+  openFixerFor(path, parts.slice(0,-1).join("/"), {show:g.title, year:g.year, season:g.season||1});
+}
+
+/* ---------------- modal: move + make extra ---------------- */
+function openModal(html){ $("#mbox").innerHTML = html; $("#modal").classList.add("on"); }
+function closeModal(){ $("#modal").classList.remove("on"); $("#mbox").innerHTML = ""; }
+const MV = {paths:[], root:"ssd", path:"", data:null};
+async function moveDialog(paths){
+  MV.paths = paths; MV.root = FB.root || "ssd"; MV.path = FB.root ? (FB.data?.path || "") : "";
+  moveLoad();
+}
+async function moveLoad(){
+  openModal(`<h3>Move ${MV.paths.length===1?`“${esc(base(MV.paths[0]))}”`:MV.paths.length+" items"}</h3><div class="card"><span class="spin"></span></div>`);
+  try { MV.data = await api(`/api/files?root=${MV.root}&path=${encodeURIComponent(MV.path)}`); }
+  catch(e){ MV.path=""; MV.data = await api(`/api/files?root=${MV.root}`).catch(()=>null); }
+  const d = MV.data; if (!d) return;
+  const crumbs = [{n:d.label, p:""}, ...(d.path ? d.path.split("/").map((n,i,a)=>({n, p:a.slice(0,i+1).join("/")})) : [])];
+  MV.crumbs = crumbs; MV.dirs = d.entries.filter(e=>e.dir && !MV.paths.includes(e.path));
+  openModal(`<h3>Move ${MV.paths.length===1?`“${esc(base(MV.paths[0]))}”`:MV.paths.length+" items"} to…</h3>
+    <div class="fb-roots" style="margin-bottom:10px">${d.roots.map(r=>`<button class="seg ${r.key===MV.root?"on":""}" onclick="MV.root='${r.key}';MV.path='';moveLoad()">${esc(r.label)}</button>`).join("")}</div>
+    <div class="crumbs" style="margin-bottom:8px">${crumbs.map((c,i)=>i<crumbs.length-1?`<a onclick="MV.path=MV.crumbs[${i}].p;moveLoad()">${esc(c.n)}</a><span>›</span>`:`<b>${esc(c.n)}</b>`).join("")}</div>
+    <div class="card" style="max-height:40vh;overflow:auto;padding:6px 12px">
+      ${MV.dirs.length ? MV.dirs.map((e,i)=>`<div class="row fb-row" onclick="MV.path=(MV.data.path?MV.data.path+'/':'')+MV.dirs[${i}].name;moveLoad()"><span class="fb-ic">📁</span><div class="main"><div class="t">${esc(e.name)}</div></div><span class="muted">›</span></div>`).join("")
+        : `<div class="empty">No folders inside – you can move here, or make one.</div>`}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn primary" onclick="moveDo()">Move here</button>
+      <button class="btn" onclick="moveMkdir()">📁 New folder here</button>
+      <button class="btn" style="margin-left:auto" onclick="closeModal()">Cancel</button></div>`);
+}
+async function moveMkdir(){
+  const name = prompt("New folder name:"); if (!name) return;
+  try { await api("/api/files/mkdir",{body:{root:MV.root, path:MV.path, name}}); MV.path = (MV.path?MV.path+"/":"") + name; moveLoad(); }
+  catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
+async function moveDo(){
+  try {
+    const r = await api("/api/files/move",{body:{paths:MV.paths, root:MV.root, dest:MV.path}});
+    toast(`📦 Moved ${r.moved} item(s) to <b>${esc(r.dest)}</b>` + (r.errors.length?`<br><span style="color:var(--err)">${r.errors.map(esc).join("<br>")}</span>`:""), r.errors.length?10000:5000);
+    closeModal(); FB.sel.clear(); FB.open=null;
+    if (tab==="files") files($("#view")); else render();
+  } catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
+const XCATS = {featurettes:"Featurettes","behind the scenes":"Behind the scenes","deleted scenes":"Deleted scenes",interviews:"Interviews",scenes:"Scenes",shorts:"Shorts",trailers:"Trailers",extras:"Other extras"};
+const XD = {};
+function extraDialog(path, g={}, after){
+  Object.assign(XD, {path, kind:g.kind||"movie", after});
+  const nm = base(path).replace(/\.\w+$/,"");
+  openModal(`<h3>🎁 Make it an extra</h3>
+    <div class="small muted" style="margin-bottom:10px"><span class="mono">${esc(base(path))}</span> gets encoded on the Ripper and saved next to the movie or show on the NAS, where Jellyfin lists it under Extras. The original stays in the trash for a few days.</div>
+    <div class="seg2" style="margin-bottom:10px"><button id="xk_movie" class="${XD.kind==="movie"?"on":""}" onclick="xdKind('movie')">🎬 Movie</button><button id="xk_tv" class="${XD.kind==="tv"?"on":""}" onclick="xdKind('tv')">📺 TV show</button></div>
+    <div class="mrow"><div style="flex:3"><label class="f">Title</label><input type="text" id="xd_t" value="${esc(g.title||"")}"></div>
+      <div><label class="f">Year</label><input type="text" id="xd_y" value="${esc(g.year||"")}"></div>
+      <div id="xd_sw" style="${XD.kind==="tv"?"":"display:none"}"><label class="f">Season</label><input type="number" id="xd_s" min="0" value="${esc(g.season ?? 1)}"></div></div>
+    <div style="display:flex;gap:8px;margin-bottom:8px"><button class="btn sm" onclick="xdSearch()">🔎 Look it up on TMDb</button></div>
+    <div id="xd_r" style="max-height:24vh;overflow:auto;margin-bottom:8px"></div>
+    <div class="mrow"><div><label class="f">Type</label><select id="xd_c">${Object.entries(XCATS).map(([k,l])=>`<option value="${k}" ${k===(g.cat||"featurettes")?"selected":""}>${l}</option>`).join("")}</select></div>
+      <div style="flex:2"><label class="f">Name in Jellyfin</label><input type="text" id="xd_n" value="${esc(g.name || (/commentary/i.test(nm)?nm:""))}" placeholder="e.g. Episode 1 commentary"></div></div>
+    <div style="display:flex;gap:8px;margin-top:6px"><button class="btn primary" onclick="xdSave()">Encode & add</button><button class="btn" style="margin-left:auto" onclick="closeModal()">Cancel</button></div>`);
+}
+function xdKind(k){ XD.kind=k; $("#xk_movie").classList.toggle("on",k==="movie"); $("#xk_tv").classList.toggle("on",k==="tv"); $("#xd_sw").style.display = k==="tv"?"":"none"; }
+async function xdSearch(){
+  const box = $("#xd_r"); box.innerHTML = `<span class="spin"></span>`;
+  try { const r = await api(`/api/tmdb/multi?q=${encodeURIComponent($("#xd_t").value)}`);
+    XD.hits = r;
+    box.innerHTML = r.length ? r.map((x,i)=>`<div class="hit" style="padding:6px 0;border-top:1px solid var(--line);cursor:pointer" onclick="xdPick(${i})">${esc(x.name)} <span class="muted">(${esc(x.year||"?")}) · ${x.type==="movie"?"movie":"TV"}</span></div>`).join("") : `<div class="small muted">No results.</div>`;
+  } catch(e){ box.innerHTML = `<div class="small" style="color:var(--err)">${esc(e.message)}</div>`; }
+}
+function xdPick(i){ const x = XD.hits[i]; $("#xd_t").value = x.name; $("#xd_y").value = x.year||""; xdKind(x.type==="movie"?"movie":"tv"); $("#xd_r").innerHTML = ""; }
+async function xdSave(){
+  const name = $("#xd_n").value.trim();
+  if (!name) { toast("Give it a name – that's what Jellyfin shows"); return; }
+  try {
+    const r = await api("/api/files/extra",{body:{path:XD.path, kind:XD.kind, title:$("#xd_t").value, year:$("#xd_y").value, season:XD.kind==="tv"?$("#xd_s").value:null, cat:$("#xd_c").value, name}});
+    MINE.add(r.task); closeModal(); toast("🎁 Encoding the extra – you'll get a message when it's in Jellyfin", 7000);
+    if (XD.after) XD.after(); else if (tab==="files") setTimeout(()=>files($("#view")), 1500); else if (tab==="unmatched") setTimeout(()=>unmatched($("#view")), 1500);
+  } catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
 function fbStop(){ const fv=$("#fvid"); if(FB.hls){FB.hls.destroy();FB.hls=null;} fv.pause(); fv.removeAttribute("src"); fv.load(); $("#fplayer").style.display="none"; api("/api/play/stop",{body:{}}).catch(()=>{}); }
 
 /* ---------------- history ---------------- */
@@ -1057,30 +1296,95 @@ function days7(rows){  // last 7 days, oldest first, zero-filled: [isoDate, coun
   }
   return out;
 }
+const H_ICON = {renamed:"✏️",moved:"📦",ripped:"💿",rip_failed:"❌",organised:"📺",organiser_error:"⚠️",encoded:"🎞",encode_failed:"❌",extras:"🎁",backup:"💾",backup_failed:"❌",trashed:"🗑",purged:"🔥",app_update:"⬆️",subtitles:"💬"};
+const H_VERB = {renamed:"Renamed",moved:"Moved",ripped:"Ripped",rip_failed:"Rip failed",organised:"Organised",organiser_error:"Organiser problem",encoded:"Encoded",encode_failed:"Encode failed",extras:"Extras added",backup:"Backed up",backup_failed:"Backup failed",trashed:"Cleaned up",purged:"Deleted for good",app_update:"App updated",subtitles:"Subtitles"};
+let HF = "all";
 async function history(v){
-  v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
-  let r; try { r = await api("/api/history?limit=120&days=7"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
+  if (!v.innerHTML.includes("hist-root")) v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
+  let r; try { r = await api("/api/history?limit=150&days=7"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
   if (tab!=="history") return;
   const b = r.stats.by_kind, c = k => b[k]?.count || 0;
-  const icon = {renamed:"✏️",ripped:"💿",rip_failed:"❌",organised:"📺",organiser_error:"⚠️",encoded:"🎞",encode_failed:"❌",extras:"🎁",backup:"💾",backup_failed:"❌",trashed:"🗑",purged:"🔥",app_update:"⬆️"};
   const maxDay = Math.max(1, ...r.stats.encodes_per_day.map(d=>d[1]));
-  v.innerHTML = `
-    <div class="card"><h2>Last 7 days</h2>
-      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;text-align:center">
-        ${[["Discs ripped",c("ripped")],["Encodes",c("encoded")],["Space saved",(b.encoded?.saved_gb||0)+" GB"],["Failures",c("rip_failed")+c("encode_failed")],["All-time saved",r.stats.total_saved_gb+" GB"]].map(([k,val])=>`
-          <div class="step" style="cursor:default"><div class="k">${k}</div><div class="v" style="font-size:20px">${val}</div></div>`).join("")}</div>
-      <div class="small muted" style="margin:14px 0 6px">Encodes per day</div>
+  const groups = {all:"Everything", ripped:"Rips", encoded:"Encodes", organised:"TV", trashed:"Cleanup", problems:"Problems"};
+  const pick = e => HF==="all" || (HF==="problems" ? /fail|error/.test(e.kind) : HF==="trashed" ? /trashed|purged|moved|renamed/.test(e.kind) : HF==="organised" ? /organised|subtitles/.test(e.kind) : e.kind===HF);
+  const days = {};
+  r.events.filter(pick).forEach(e=>{ const d = new Date(e.ts*1000).toLocaleDateString([], {weekday:"long", month:"short", day:"numeric"}); (days[d] ||= []).push(e); });
+  v.innerHTML = `<div class="hist-root"></div>
+    <div class="stats">
+      <div class="stat"><div class="sv">${c("ripped")}</div><div class="sk">discs ripped</div></div>
+      <div class="stat"><div class="sv">${c("encoded")}</div><div class="sk">encodes</div></div>
+      <div class="stat"><div class="sv">${Math.round(b.encoded?.saved_gb||0)}<small> GB</small></div><div class="sk">space saved</div></div>
+      <div class="stat"><div class="sv" style="${c("rip_failed")+c("encode_failed")?"color:var(--err)":""}">${c("rip_failed")+c("encode_failed")}</div><div class="sk">failures</div></div>
+    </div>
+    <div class="card"><h2>Encodes per day</h2>
       <div style="display:flex;align-items:flex-end;gap:8px;height:96px">${days7(r.stats.encodes_per_day).map(([d,n,label])=>`
         <div style="flex:1;text-align:center;display:flex;flex-direction:column;justify-content:flex-end;height:100%" title="${esc(d)}: ${n} encode(s)">
           <div class="small" style="margin-bottom:2px;${n?"":"visibility:hidden"}">${n}</div>
           <div style="background:${n?"var(--accent)":"var(--line)"};border-radius:4px 4px 0 0;height:${n ? Math.max(6, 60*n/maxDay) : 3}px;max-width:44px;width:100%;margin:0 auto"></div>
           <div class="small muted" style="margin-top:4px">${esc(label)}</div></div>`).join("")}</div>
-    </div>
-    <div class="card"><h2>Activity</h2>${r.events.length ? r.events.map(e=>`
-      <div class="row"><div class="main"><div class="t" style="white-space:normal">${icon[e.kind]||"•"} ${esc(e.title)}</div>
-        <div class="d">${new Date(e.ts*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})} · ${esc(e.kind.replace("_"," "))}${e.before&&e.after?` · ${e.before} → ${e.after} GB`:""}${e.detail&&!e.detail.startsWith("{")&&!e.detail.startsWith("/")?" · "+esc(e.detail.slice(0,140)):""}</div></div></div>`).join("")
-      : `<div class="empty">History starts recording from this version on.</div>`}</div>`;
+      <div class="small muted" style="margin-top:8px">${Math.round(r.stats.total_saved_gb||0)} GB saved by encoding, all-time.</div></div>
+    <div class="subnav" style="margin-top:4px">${Object.entries(groups).map(([k,l])=>`<button class="${HF===k?"on":""}" onclick="HF='${k}';history($('#view'))">${l}</button>`).join("")}</div>
+    ${Object.keys(days).length ? Object.entries(days).map(([d,evs])=>`<div class="sec-title">${esc(d)}</div><div class="card">${evs.map(e=>`
+      <div class="act"><span class="ai">${H_ICON[e.kind]||"•"}</span><div class="main">
+        <div class="t" style="white-space:normal">${esc(H_VERB[e.kind]||e.kind)} <span class="muted">·</span> ${esc(String(e.title).replace(/ - (1080p|2160p)\.mkv$/,""))}</div>
+        <div class="d">${new Date(e.ts*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}${e.before&&e.after?` · ${e.before} → ${e.after} GB`:""}${e.detail&&!e.detail.startsWith("{")&&!e.detail.startsWith("/")?" · "+esc(e.detail.slice(0,140)):""}</div></div></div>`).join("")}</div>`).join("")
+      : `<div class="card"><div class="empty">Nothing in the last 7 days.</div></div>`}`;
 }
+
+/* ---------------- shows (episode checklist) ---------------- */
+let SH = null, SHF = "";
+async function shows(v, force){
+  if (!SH || force) {
+    v.innerHTML = `<div class="card"><span class="spin"></span> Checking your TV library against TMDb…</div>`;
+    try { SH = await api("/api/library/shows" + (force?"?force=1":"")); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
+    if (tab!=="shows") return;
+  }
+  const pa = $("#pa"); if (pa) pa.innerHTML = `<button class="btn sm" onclick="shows($('#view'), true)">↻ Re-check</button>`;
+  const list = SH.filter(x => !SHF || x.name.toLowerCase().includes(SHF.toLowerCase()));
+  const card = x => `<div class="show">
+      ${x.poster ? `<img src="${esc(x.poster)}" alt="">` : `<div class="phd">📺</div>`}
+      <div style="flex:1;min-width:0">
+        <div style="display:flex;align-items:flex-start;gap:8px"><div style="flex:1;min-width:0"><div style="font-weight:700;font-size:16px">${esc(x.name)} ${x.year?`<span class="muted" style="font-weight:500">(${esc(x.year)})</span>`:""}</div>
+          <div class="small muted">${x.complete ? "✔ complete" : x.gaps ? `${x.gaps} episode${x.gaps>1?"s":""} missing` : x.not_started.length ? "more seasons to rip" : x.tmdb_id ? "" : "couldn't check TMDb – counts may be incomplete"}${x.status && x.status!=="Ended" ? ` · ${esc(x.status.toLowerCase())}` : ""}</div></div>
+          ${x.complete ? `<span class="pill ok">complete</span>` : x.gaps ? `<span class="pill warn">gaps</span>` : ""}</div>
+        ${x.seasons.map(se=>{ const have = se.library.length + se.pipeline.length, tot = se.total || have + se.missing.length;
+          const all = Math.max(tot, ...se.library, ...se.pipeline, 0);
+          return `<div style="margin-top:10px"><div class="small" style="display:flex;justify-content:space-between"><b>Season ${se.season}</b><span class="muted">${have} of ${tot||"?"}</span></div>
+            <div class="bar"><i style="width:${tot?100*se.library.length/tot:0}%;background:var(--ok)"></i></div>
+            <div class="epgrid">${Array.from({length:all},(_,i)=>i+1).map(n=>{ const c = se.library.includes(n)?"lib":se.pipeline.includes(n)?"pipe":"miss";
+              return `<span class="epc ${c}" title="E${n}: ${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
+        ${x.not_started.length ? `<div class="small muted" style="margin-top:8px">Not ripped yet: season${x.not_started.length>1?"s":""} ${x.not_started.join(", ")}</div>` : ""}
+      </div></div>`;
+  v.innerHTML = `
+    <div class="legend"><span><i class="epc lib">1</i> in Jellyfin</span><span><i class="epc pipe">2</i> on its way (encoding)</span><span><i class="epc miss">3</i> missing</span></div>
+    <input type="text" placeholder="Filter shows…" value="${esc(SHF)}" oninput="SHF=this.value;shows($('#view'))" style="margin-bottom:12px">
+    ${list.length ? `<div class="shows">${list.map(card).join("")}</div>` : `<div class="card"><div class="empty">${SH.length?"No show matches.":"No TV shows in the library yet."}</div></div>`}
+    <div class="small muted" style="margin:10px 2px">Episode counts come from TMDb. A show's other seasons are listed once you have at least one episode of the show. Multi-part episodes (S01E16-E17) count as both.</div>`;
+}
+
+/* ---------------- redo list ---------------- */
+let RD = null;
+async function redo(v){
+  if (!RD) v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
+  try { RD = await api("/api/redo"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
+  if (tab!=="redo") return;
+  const open = RD.filter(x=>!x.done), done = RD.filter(x=>x.done);
+  const item = x => `<div class="redo ${x.done?"done":""}"><input type="checkbox" ${x.done?"checked":""} onchange="redoAct('done','${x.id}')">
+      <div class="main" style="flex:1;min-width:0"><div class="t" style="font-weight:600">${esc(x.title)}</div>${x.note?`<div class="small muted">${esc(x.note)}</div>`:""}
+        <div class="small muted" style="opacity:.7">${x.done?"done "+ago(x.done):"added "+ago(x.added)}</div></div>
+      <button class="btn sm" onclick="redoEdit('${x.id}')">✏️</button><button class="btn sm danger" onclick="redoAct('delete','${x.id}')">✕</button></div>`;
+  v.innerHTML = `
+    <div class="card"><h2>Add a disc</h2>
+      <div class="mrow"><input type="text" id="rdt" placeholder="Title, e.g. Friends season 2 disc 1" onkeydown="if(event.key==='Enter')redoAdd()">
+        <input type="text" id="rdn" placeholder="Why (optional)" onkeydown="if(event.key==='Enter')redoAdd()"></div>
+      <button class="btn primary sm" onclick="redoAdd()">Add to list</button></div>
+    <div class="card"><h2>To redo (${open.length})</h2>${open.length ? open.map(item).join("") : `<div class="empty">🎉 Nothing to redo.</div>`}</div>
+    ${done.length ? `<details class="card"><summary class="small muted">Done (${done.length})</summary>${done.map(item).join("")}</details>` : ""}`;
+}
+async function redoAdd(){ const t=$("#rdt").value.trim(); if(!t) return; try{ await api("/api/redo",{body:{action:"add", title:t, note:$("#rdn").value}}); redo($("#view")); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function redoAct(action, id){ if(action==="delete" && !confirm("Remove this from the list?")) return; try{ await api("/api/redo",{body:{action, id}}); redo($("#view")); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function redoEdit(id){ const x = RD.find(r=>r.id===id); const t = prompt("Title:", x.title); if (t==null) return; const n = prompt("Note:", x.note||""); if (n==null) return;
+  try{ await api("/api/redo",{body:{action:"edit", id, title:t, note:n}}); redo($("#view")); }catch(e){ toast("❌ "+esc(e.message)); } }
 
 /* ---------------- search ---------------- */
 let lastQ = "";
@@ -1247,11 +1551,11 @@ let FX = {file:null, folder:null, tmdb:null, showName:"", showDir:"", episodes:[
 const vid = $("#vid");
 function curPos(){ return FX.play ? FX.play.start + (vid.currentTime||0) : 0; }
 
-function openFixer(fi, xi){
-  const f = UN.folders[fi], x = f.files[xi];
-  FX = {file:x.path, folder:f.folder, tmdb:null, showName:"", showDir:"", episodes:[], ep:null, subs:[], play:null, hls:null};
-  $("#fx-title").textContent = base(x.path);
-  $("#fx-show").value = f.guess.show; $("#fx-year").value = f.guess.year; $("#fx-season").value = f.guess.season;
+function openFixer(fi, xi){ const f = UN.folders[fi]; openFixerFor(f.files[xi].path, f.folder, f.guess); }
+function openFixerFor(path, folder, guess){
+  FX = {file:path, folder, tmdb:null, showName:"", showDir:"", episodes:[], ep:null, subs:[], play:null, hls:null};
+  $("#fx-title").textContent = base(path);
+  $("#fx-show").value = guess.show||""; $("#fx-year").value = guess.year||""; $("#fx-season").value = guess.season ?? 1;
   $("#fx-tmdb").innerHTML = ""; $("#eps").innerHTML = `<div class="empty">Looking up…</div>`;
   $("#subs").innerHTML = `<div class="empty" style="padding:10px">Pick an episode to see its subtitles.</div>`; $("#subsrc").textContent="";
   $("#hits").innerHTML = ""; $("#phrase").value=""; $("#offset").value=0; $("#offsetLbl").textContent="0.0s";
@@ -1265,7 +1569,7 @@ function closeFixer(){
   if (FX.hls) { FX.hls.destroy(); FX.hls=null; }
   vid.pause(); vid.removeAttribute("src"); vid.load();
   api("/api/play/stop", {body:{}}).catch(()=>{});
-  if (tab==="unmatched") unmatched($("#view"));
+  if (tab==="unmatched") unmatched($("#view")); else if (tab==="files") files($("#view"));
 }
 
 let hlsLoader = null;
