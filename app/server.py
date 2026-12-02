@@ -2652,13 +2652,17 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1):
             seasons.setdefault(int(e.group(1)), []).append(f)
     con = verify_db()
     done = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify")}
+    confirmed = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify WHERE verdict='ok'")}
     con.close()
-    counts = {"ok": 0, "wrong": 0, "unsure": 0, "why": {}}
+    counts = {"ok": 0, "wrong": 0, "unsure": 0, "why": {}, "kept": 0}
     todo_all = sum(len(v) for v in seasons.values()) or 1
     k = 0
     for se in sorted(seasons):
         files = sorted(seasons[se])
-        todo = [f for f in files if not (only_new and done.get(str(f)) == f.stat().st_mtime)]
+        # a confirmed episode stays confirmed (until the file itself changes) – never re-checked or downgraded
+        keep = [f for f in files if confirmed.get(str(f)) == f.stat().st_mtime]
+        counts["kept"] += len(keep)
+        todo = [f for f in files if f not in keep and not (only_new and done.get(str(f)) == f.stat().st_mtime)]
         if not todo:
             k += len(files)
             continue
@@ -2711,11 +2715,12 @@ def verify_start(show=None, only_new=False, quiet=False):
         try:
             whisper_model()     # fail early (and loudly) if the image doesn't have it yet
             tot = {"ok": 0, "wrong": 0, "unsure": 0}
-            why = {}
+            why, kept_n = {}, [0]
             for i, d in enumerate(dirs):
                 c = verify_show(d, task, only_new, i, len(dirs))
                 for k2 in tot:
                     tot[k2] += c[k2]
+                kept_n[0] += c["kept"]
                 for k2, v in c["why"].items():
                     why[k2] = why.get(k2, 0) + v
             checked = sum(tot.values())
@@ -2723,6 +2728,8 @@ def verify_start(show=None, only_new=False, quiet=False):
             if why:
                 top = max(why, key=why.get)
                 task["msg"] += f" (mostly: {top})"
+            if kept_n[0]:
+                task["msg"] += f"; {kept_n[0]} already confirmed, skipped"
             if checked:
                 record("verified", show or "TV library", task["msg"])
             if tot["wrong"]:
