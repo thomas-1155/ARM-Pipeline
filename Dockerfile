@@ -9,6 +9,9 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends ffmpeg intel-media-va-driver-non-free vainfo procps; \
     rm -rf /var/lib/apt/lists/*
 
+# speech-to-text for the episode check (CPU, int8); the model itself downloads on first use to /mnt/scratch
+RUN pip install --no-cache-dir "faster-whisper>=1.1,<2"
+
 WORKDIR /app
 COPY app/ /app/
 COPY Dockerfile /image.Dockerfile

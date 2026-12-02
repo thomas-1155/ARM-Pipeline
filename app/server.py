@@ -1503,7 +1503,7 @@ DEFAULTS = {
     "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
-    "auto_tv_ident": True, "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
+    "auto_tv_ident": True, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
     "disk_scratch_warn_gb": 100, "disk_nas_warn_pct": 90, "notify_disk": True,
     "cpu_temp_warn_c": 90, "notify_temp": True,
     "trash_days": 7,
@@ -2494,6 +2494,304 @@ def show_checklist(force=False):
     out.sort(key=lambda x: (x["complete"], x["name"].lower()))
     _shows.update(t=now(), data=out)
     return out
+
+
+# ------------------------------------------------------------------ episode check (are library episodes labelled right?)
+# Listens to three 30-second bits of each episode (Whisper, on the Ripper's CPU) and compares what's said with the
+# subtitles of every episode in that season. Reference subtitles come from OpenSubtitles by TMDb episode number
+# (independent of the file), falling back to the .srt Jellyfin saved next to an episode.
+WHISPER_DIR = Path("/mnt/scratch/pipeline-app/whisper")
+VERIFY = {"running": False, "task": None}
+_whisper = {"model": None}
+_verify_lock = threading.Lock()
+
+
+def verify_db():
+    con = hist_db()
+    con.execute("""CREATE TABLE IF NOT EXISTS verify(path TEXT PRIMARY KEY, show TEXT, season INTEGER, episode TEXT,
+                   verdict TEXT, best INTEGER, score REAL, best_score REAL, detail TEXT, ts REAL, mtime REAL)""")
+    return con
+
+
+def whisper_model():
+    if _whisper["model"] is None:
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError:
+            raise RuntimeError("the episode checker needs the updated app image – it builds automatically with this "
+                               "update; if it still says this, run: cd ~/arm && docker compose up -d --build pipeline")
+        WHISPER_DIR.mkdir(parents=True, exist_ok=True)
+        _whisper["model"] = WhisperModel(setting("verify_model") or "base.en", device="cpu", compute_type="int8",
+                                         cpu_threads=max(1, (os.cpu_count() or 4) // 2), download_root=str(WHISPER_DIR))
+    return _whisper["model"]
+
+
+def _words(text):
+    return re.sub(r"[^a-z0-9' ]", " ", text.lower().replace("’", "'")).split()
+
+
+def _trigrams(words):
+    return {" ".join(words[i:i + 3]) for i in range(len(words) - 2)}
+
+
+def transcribe_bits(path, duration, spots=(0.22, 0.48, 0.74), length=30):
+    """Text heard in a few 30 s bits of the file."""
+    model = whisper_model()
+    out = []
+    for frac in spots:
+        start = max(0, duration * frac)
+        wav = HLS_ROOT / f"verify-{uuid.uuid4().hex[:8]}.wav"
+        HLS_ROOT.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(length), "-i", str(path),
+                            "-map", "0:a:0", "-ac", "1", "-ar", "16000", str(wav)], check=True, timeout=180)
+            segs, _ = model.transcribe(str(wav), language="en", beam_size=1, vad_filter=True, condition_on_previous_text=False)
+            out.append(" ".join(x.text for x in segs))
+        except Exception as e:
+            jlog("verify transcribe failed", path, e)
+            out.append("")
+        finally:
+            wav.unlink(missing_ok=True)
+    return out
+
+
+def score_bits(bits, refs):
+    """refs: {episode: set(trigrams)} -> {episode: share of heard trigrams found in that episode's subtitles}"""
+    heard = [_trigrams(_words(b)) for b in bits]
+    total = sum(len(h) for h in heard) or 1
+    return {ep: sum(len(h & tri) for h in heard) / total for ep, tri in refs.items()}, total
+
+
+def judge_episode(scores, label_eps, heard_n):
+    if heard_n < 12:
+        return "unsure", None, "hardly any speech in the bits it listened to"
+    best = max(scores, key=scores.get) if scores else None
+    bs = scores.get(best, 0)
+    ls = max((scores.get(e, 0) for e in label_eps), default=0)
+    if best is None:
+        return "unsure", None, "no subtitles to compare with"
+    if best in label_eps or (ls >= 0.18 and ls >= bs - 0.04):
+        return ("ok" if ls >= 0.1 else "unsure"), best, f"{round(ls * 100)}% of the words heard match its subtitles"
+    if bs >= 0.15 and bs >= ls + 0.08:
+        return "wrong", best, f"sounds like E{best:02d} ({round(bs * 100)}% match) – its own label only {round(ls * 100)}%"
+    return "unsure", best, f"no clear match (label {round(ls * 100)}%, best E{best:02d} {round(bs * 100)}%)"
+
+
+def _season_refs(name, year, tmdb_id, season, files, task):
+    """{episode: trigrams} for every episode of the season."""
+    refs = {}
+    try:
+        eps = [e["episode_number"] for e in tmdb(f"/tv/{tmdb_id}/season/{season}").get("episodes", [])] if tmdb_id else []
+    except Exception:
+        eps = []
+    labelled = {}
+    for f in files:
+        m = EP_RE.search(f.name)
+        if m:
+            labelled.setdefault(int(m.group(2)), f)
+    cached = set()
+    for f in (SUB_CACHE / clean_name(name)).glob(f"*S{season:02d}E*.srt"):
+        m = EP_RE.search(f.name)
+        if m:
+            cached.add(int(m.group(2)))
+    for n in sorted(set(eps) | set(labelled) | cached):
+        src = find_cached_sub(name, season, n)
+        if not src and tmdb_id:
+            try:
+                time.sleep(1.2)
+                src, _ = opensubs_fetch(tmdb_id, name, season, n, dir_name=clean_name(name))
+            except Exception as e:
+                jlog("verify subs", name, season, n, e)
+        if not src and n in labelled:   # last resort: the subtitle Jellyfin saved next to that episode
+            side = sorted(labelled[n].parent.glob(glob.escape(labelled[n].stem) + "*.srt"))
+            src = side[0] if side else None
+        if src:
+            try:
+                refs[n] = _trigrams(_words(" ".join(x["t"] for x in srt_parse(Path(src).read_text("utf-8", "replace")))))
+            except OSError:
+                pass
+        task["msg"] = f"{name} season {season}: subtitles for {len(refs)} episode(s)"
+    return refs
+
+
+def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1):
+    m = FOLDER_RE.match(show_dir.name)
+    name, year = (m.group("name"), m.group("year")) if m else (show_dir.name, "")
+    meta = _tv_meta(name, year) or {}
+    seasons = {}
+    for f in show_dir.rglob("*"):
+        if f.suffix.lower() not in VIDEO_EXT or "/_trash/" in str(f):
+            continue
+        if any(p in EXTRA_CATS.values() or p.lower() in ("extras", "specials", "other") for p in f.relative_to(show_dir).parts[:-1]):
+            continue
+        e = EP_RE.search(f.name)
+        if e:
+            seasons.setdefault(int(e.group(1)), []).append(f)
+    con = verify_db()
+    done = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify")}
+    con.close()
+    counts = {"ok": 0, "wrong": 0, "unsure": 0}
+    todo_all = sum(len(v) for v in seasons.values()) or 1
+    k = 0
+    for se in sorted(seasons):
+        files = sorted(seasons[se])
+        todo = [f for f in files if not (only_new and done.get(str(f)) == f.stat().st_mtime)]
+        if not todo:
+            k += len(files)
+            continue
+        refs = _season_refs(name, year, meta.get("id"), se, files, task)
+        for f in files:
+            k += 1
+            if f not in todo:
+                continue
+            task["progress"] = int(100 * (idx + k / todo_all) / n_shows)
+            task["msg"] = f"listening to {f.name}"
+            e = EP_RE.search(f.name)
+            a = int(e.group(2)); b = int(e.group(3)) if e.group(3) else a
+            label = list(range(a, max(a, b) + 1))
+            dur = probe(str(f))["duration"] or 0
+            if not refs:
+                verdict, best, detail, sc, heard_n = "unsure", None, "no subtitles found for this season", {}, 0
+            else:
+                bits = transcribe_bits(f, dur)
+                sc, heard_n = score_bits(bits, refs)
+                verdict, best, detail = judge_episode(sc, label, heard_n)
+            counts[verdict] += 1
+            con = verify_db()
+            con.execute("INSERT OR REPLACE INTO verify VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (str(f), show_dir.name, se, "-".join(map(str, label)), verdict, best,
+                         max((sc.get(x, 0) for x in label), default=0), sc.get(best, 0) if best else 0, detail, now(), f.stat().st_mtime))
+            con.commit()
+            con.close()
+    return counts
+
+
+def verify_start(show=None, only_new=False, quiet=False):
+    with _verify_lock:
+        if VERIFY["running"]:
+            raise RuntimeError("an episode check is already running")
+        VERIFY["running"] = True
+    dirs = [d for d in sorted(TVSHOWS.iterdir()) if d.is_dir() and not d.name.startswith((".", "_"))] if TVSHOWS.exists() else []
+    if show:
+        dirs = [d for d in dirs if d.name == show]
+        if not dirs:
+            VERIFY["running"] = False
+            raise FileNotFoundError("show not found in TV Shows")
+
+    def job(task):
+        try:
+            whisper_model()     # fail early (and loudly) if the image doesn't have it yet
+            tot = {"ok": 0, "wrong": 0, "unsure": 0}
+            for i, d in enumerate(dirs):
+                c = verify_show(d, task, only_new, i, len(dirs))
+                for k2 in tot:
+                    tot[k2] += c[k2]
+            checked = sum(tot.values())
+            task["msg"] = f"{checked} checked: {tot['ok']} right, {tot['wrong']} look mislabelled, {tot['unsure']} unsure"
+            if checked:
+                record("verified", show or "TV library", task["msg"])
+            if tot["wrong"]:
+                notify("error", f"🔎 Episode check: {tot['wrong']} episode(s) look mislabelled. Open Library → Shows to fix them.")
+            elif checked and not quiet:
+                notify("info", f"🔎 Episode check done – {task['msg']}.")
+            _shows["t"] = 0
+        finally:
+            VERIFY["running"] = False
+    VERIFY["task"] = start_task("verify", f"episode check – {show or 'all shows'}", job)
+    return VERIFY["task"]
+
+
+def verify_results():
+    con = verify_db()
+    rows = con.execute("SELECT path, show, season, episode, verdict, best, score, best_score, detail, ts FROM verify").fetchall()
+    con.close()
+    out = {}
+    for p, show, se, ep, verdict, best, sc, bsc, detail, ts in rows:
+        if not os.path.exists(p):
+            continue
+        out.setdefault(show, []).append({"path": p, "season": se, "episode": ep, "verdict": verdict, "best": best,
+                                         "score": sc, "best_score": bsc, "detail": detail, "ts": ts})
+    return {"running": VERIFY["running"], "task": VERIFY["task"], "shows": out}
+
+
+def _ep_rename(path, season, new_ep):
+    """Rename an episode file and its side files (subtitles, nfo, thumbs) to a new episode number."""
+    p = Path(path)
+    tag = EP_RE.search(p.name).group(0)
+    new_tag = f"S{int(season):02d}E{int(new_ep):02d}"
+    stem = p.stem
+    moves = []
+    for f in p.parent.iterdir():
+        if f.name.startswith(stem):
+            moves.append((f, f.with_name(f.name.replace(tag, new_tag, 1))))
+    return moves
+
+
+def verify_fix(path, new_ep):
+    """Give a mislabelled library episode its right number. If that number is taken, the two swap."""
+    p = safe_under(path, TVSHOWS)
+    if not p.is_file() or not EP_RE.search(p.name):
+        raise ValueError("not an episode file")
+    season = int(EP_RE.search(p.name).group(1))
+    new_ep = int(new_ep)
+    tag_new = f"S{season:02d}E{new_ep:02d}"
+    other = next((f for f in p.parent.iterdir() if f.suffix.lower() in VIDEO_EXT and f != p
+                  and (EP_RE.search(f.name) or [None])[0] and EP_RE.search(f.name).group(0).upper() == tag_new), None)
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    if str(p) in busy or (other and str(other) in busy):
+        raise PermissionError("in use by Tdarr right now – try again after the encode")
+    first = _ep_rename(p, season, new_ep)
+    if other:   # swap: park ours under a temp name first
+        tmp = [(a, a.with_name(".swap-" + b.name)) for a, b in first]
+        for a, b in tmp:
+            os.rename(a, b)
+        old_ep = int(EP_RE.search(p.name).group(2))
+        for a, b in _ep_rename(other, season, old_ep):
+            os.rename(a, b)
+        for (_, t), (_, final) in zip(tmp, first):
+            os.rename(t, final)
+    else:
+        for a, b in first:
+            if b.exists():
+                raise FileExistsError(f"{b.name} already exists")
+        for a, b in first:
+            os.rename(a, b)
+    con = verify_db()
+    con.execute("DELETE FROM verify WHERE path IN (?, ?)", (str(p), str(other) if other else ""))
+    con.commit()
+    con.close()
+    new_path = next(b for a, b in first if a == p)
+    record("renamed", f"{p.parent.parent.name}/{p.parent.name}/{new_path.name}",
+           f"was {p.name}" + (f" (swapped with {other.name})" if other else ""))
+    _jf["pending"] = True
+    _shows["t"] = 0
+    return {"ok": True, "path": str(new_path), "swapped": other.name if other else None}
+
+
+def verify_mark_ok(path):
+    """You listened and it's right: stop flagging it (until the file changes)."""
+    con = verify_db()
+    con.execute("UPDATE verify SET verdict='ok', detail='checked by you' WHERE path=?", (str(safe_under(path, TVSHOWS)),))
+    con.commit()
+    con.close()
+    return {"ok": True}
+
+
+_verify_day = {"d": None}
+
+
+def maybe_verify_nightly():
+    """Each night, check episodes that arrived since the last check (only the new ones)."""
+    if not setting("verify_nightly") or VERIFY["running"]:
+        return
+    lt = time.localtime()
+    if lt.tm_hour != int(setting("verify_hour") or 3) or _verify_day["d"] == lt.tm_yday:
+        return
+    _verify_day["d"] = lt.tm_yday
+    try:
+        verify_start(only_new=True, quiet=True)
+    except Exception as e:
+        jlog("nightly verify", e)
 
 
 # ------------------------------------------------------------------ redo list (discs to rip again)
@@ -3860,6 +4158,7 @@ def watch_loop():
             check_makemkv()
             migrate_off_nas()
             maybe_backup()
+            maybe_verify_nightly()
             jellyfin_watch()
         except Exception as e:
             jlog("watch loop error", repr(e))
@@ -3986,6 +4285,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(show_checklist(q.get("force") == "1"))
             if p == "/api/redo":
                 return self.send_json(redo_load())
+            if p == "/api/verify":
+                return self.send_json(verify_results())
             if p == "/api/poster":
                 return self.send_json(poster_for(q.get("title", ""), q.get("year", ""), q.get("kind", "")))
             if p == "/api/update/status":
@@ -4155,6 +4456,12 @@ class H(BaseHTTPRequestHandler):
                                                              b.get("season"), b.get("cat", "extras"), b.get("name", ""))})
             if p == "/api/redo":
                 return self.send_json(redo_update(b))
+            if p == "/api/verify/start":
+                return self.send_json({"task": verify_start(b.get("show") or None, bool(b.get("only_new")))})
+            if p == "/api/verify/fix":
+                return self.send_json(verify_fix(b["path"], b["episode"]))
+            if p == "/api/verify/ok":
+                return self.send_json(verify_mark_ok(b["path"]))
             if p == "/api/files/trash":
                 return self.send_json(trash_by_hand(b.get("paths", []), b.get("note", "")))
             if p == "/api/update/check":
