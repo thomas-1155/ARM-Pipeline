@@ -602,9 +602,15 @@ def precheck_disc(j):
         arm_pick = sorted(cand, key=lambda t: (-t.get("chapters", 0), -t.get("size", 0), t["id"]))[0] if cand else None
         tm = tmdb_movie_info(j.get("title") or "", j.get("year") or "")
         res = judge_titles(sorted(titles, key=lambda t: -t["dur"])[:12], arm_pick, tm.get("runtime"), key)
+        shape = tv_shape(titles)
+        res["tv_shape"] = shape
         PRECHECK[jid] = res
         rt, best, wrong = res["runtime"], res["best"], res["wrong"]
-        if wrong:
+        if shape and not res["pick_ok"]:
+            notify("error", f"📺 {j.get('title')}: this disc holds {shape[0]} titles of about {shape[1]} min – it looks like a TV disc, "
+                            f"not the movie ARM picked (label '{j.get('label')}').\n"
+                            f"Open the app before the countdown ends and set the show + 'season N' as the title, type TV.")
+        elif wrong:
             notify("error", f"⚠️ {j.get('title')}: ARM is about to rip title {arm_pick['id']} ({hms(arm_pick['dur'])}) as the movie, "
                             f"but TMDb says it runs {rt} min – title {best['id']} ({hms(best['dur'])}) fits.\n"
                             f"Open the app and press 🎞 Extras mode before the countdown ends, then pick the right one.")
@@ -1496,7 +1502,7 @@ DEFAULTS = {
     "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
-    "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
+    "auto_tv_ident": True, "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
     "disk_scratch_warn_gb": 100, "disk_nas_warn_pct": 90, "notify_disk": True,
     "cpu_temp_warn_c": 90, "notify_temp": True,
     "trash_days": 7,
@@ -1684,6 +1690,94 @@ def auto_mainfeature():
                     notify("info", f"📀 TV disc: {j.get('title')} – Main Feature switched OFF so every episode rips.")
             except Exception as e:
                 jlog("auto mainfeature failed", e)
+
+
+# ------------------------------------------------------------------ TV disc auto-identify
+# Box-set discs usually carry the show, season and disc in their volume label ("FRIENDS_S1_D2",
+# "Friends S1D2", "THE_OFFICE_SEASON_3_DISC_1"), while ARM's own lookup often lands on a movie
+# ("Friends with Benefits"). During the countdown we read the label, find the show on TMDb and
+# switch the job to a TV rip named "<Show> season N disc D" - no typing needed.
+_tv_seen = set()
+_SEP = r"[\s_.\-]*"
+TV_LABEL_RES = [
+    re.compile(rf"^(?P<name>.*?){_SEP}(?:S|SEASON|SER|SERIES){_SEP}(?P<s>\d{{1,2}}){_SEP}(?:D|DISC|DISK|DVD|BD|V|VOL){_SEP}(?P<d>\d{{1,2}})\b", re.I),
+    re.compile(rf"^(?P<name>.*?){_SEP}(?:SEASON|SERIES){_SEP}(?P<s>\d{{1,2}})(?:\b|_)", re.I),
+    re.compile(rf"^(?P<name>.*?){_SEP}S(?P<s>\d{{1,2}})(?:\b|_|$)", re.I),
+]
+
+
+def parse_tv_label(label):
+    """'FRIENDS_S1_D2' -> ('Friends', 1, 2); disc may be None; None when it doesn't look like a TV disc."""
+    label = str(label or "").strip()
+    for rx in TV_LABEL_RES:
+        m = rx.match(label)
+        if m:
+            name = re.sub(r"[\s_.\-]+", " ", m.group("name")).strip()
+            if len(letters(name)) < 2:
+                return None
+            d = m.groupdict().get("d")
+            return name, int(m.group("s")), int(d) if d else None
+    return None
+
+
+def find_tv_show(name):
+    """Best TMDb TV match for a disc-label name: an exact name match wins, else the most popular result."""
+    try:
+        res = tmdb("/search/tv", query=name).get("results", [])
+    except Exception as e:
+        jlog("TV ident lookup failed", name, e)
+        return None
+    if not res:
+        return None
+    exact = [r for r in res[:10] if letters(r.get("name") or "") == letters(name)]
+    r = max(exact, key=lambda r: r.get("popularity", 0)) if exact else res[0]
+    if not exact and letters(name) not in letters(r.get("name") or ""):
+        return None        # label like 'BBT' - too unsure to rename on our own
+    return {"name": clean_name(r.get("name") or name), "year": (r.get("first_air_date") or "")[:4], "id": r.get("id")}
+
+
+def tv_disc_title(show, season, disc):
+    return f"{show} season {season}" + (f" disc {disc}" if disc else "")
+
+
+def auto_tv_ident(j):
+    """Called for each job in ARM's countdown. Returns True when it switched the job to a TV rip."""
+    jid = j.get("job_id")
+    if not setting("auto_tv_ident") or jid in _tv_seen:
+        return False
+    _tv_seen.add(jid)
+    parsed = parse_tv_label(j.get("label")) or parse_tv_label(j.get("title"))
+    if not parsed:
+        return False
+    name, season, disc = parsed
+    show = find_tv_show(name)
+    if not show:
+        notify("info", f"📀 Disc '{j.get('label')}' looks like {name} season {season}"
+                       f"{f' disc {disc}' if disc else ''}, but TMDb has no show by that name – set the title in the app.")
+        return False
+    title = tv_disc_title(show["name"], season, disc)
+    if j.get("video_type") == "series" and letters(j.get("title") or "") == letters(title):
+        return False
+    try:
+        arm_set_title(jid, title, show["year"], "series")
+    except Exception as e:
+        jlog("TV ident update failed", e)
+        return False
+    tidy_note(f"ARM job #{jid}: disc label '{j.get('label')}' → TV '{title}' ({show['year']})")
+    notify("info", f"📀 TV disc recognised from its label: {title} ({show['year']}). Every episode will rip – "
+                   f"no need to change anything.")
+    return True
+
+
+def tv_shape(titles):
+    """(count, typical minutes) when a disc's titles look like a run of episodes, else None."""
+    eps = [t["dur"] for t in titles if 18 * 60 <= t["dur"] <= 65 * 60]
+    if len(eps) < 3:
+        return None
+    eps.sort()
+    med = eps[len(eps) // 2]
+    alike = [d for d in eps if abs(d - med) <= med * 0.25]
+    return (len(alike), round(med / 60)) if len(alike) >= 3 else None
 
 
 # ------------------------------------------------------------------ cleanup finder + trash
@@ -2396,7 +2490,8 @@ def watch_events():
         if "wait" in st and j.get("active"):
             try:
                 enrich_jobs([j])
-                precheck_disc(j)
+                if not auto_tv_ident(j):
+                    precheck_disc(j)
             except Exception as e:
                 jlog("precheck failed", e)
         if first or prev == st:
