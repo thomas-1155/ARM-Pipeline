@@ -959,7 +959,7 @@ async function cleanup(v){
   clSel = new Set(CL.candidates.filter(c=>c.check?.ok).map(c=>c.id));
   const chk = c => { const k=c.check||{}; if (k.ok) return `<div class="d" style="color:var(--ok)">✔ checked: keeping ${esc(base(k.keep)||k.keep||"")}${k.keep_dur?` · ${Math.round(k.keep_dur/60)} min`:""}${k.old_dur?` (old ${Math.round(k.old_dur/60)} min)`:""}${k.keep_size?` · ${gb(k.keep_size)}`:""} – plays fine</div>`;
     return `<div class="d" style="color:var(--err)">✖ not safe yet: ${esc((k.problems||["couldn't check"]).join("; "))}</div>`; };
-  const groups = {"old copy":"Old copies next to a new encode","duplicate folder":"Duplicate folders","encoded source":"Backlog sources already encoded"};
+  const groups = {"duplicate episode":"Duplicate TV episodes – keeping the version with a resolution in its name (your re-encode)","old copy":"Old copies next to a new encode","duplicate folder":"Duplicate folders","encoded source":"Backlog sources already encoded"};
   const extras = CL.candidates.filter(c=>c.kind==="extra");
   const tot = ids => CL.candidates.filter(c=>ids.has(c.id)).reduce((a,c)=>a+c.size,0);
   v.innerHTML = `

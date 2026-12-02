@@ -1878,9 +1878,49 @@ def cleanup_candidates():
                               "paths": [str(d)], "label": f"_rips/tv/{d.name}", "size": _size(d),
                               "keep": [str(have[n]) for n in names], "old_video": None,
                               "pairs": [[v["path"], str(have[Path(v["path"]).name.lower()])] for v in vids]})
+    cands += tv_duplicates()
     for c in cands:
         c["id"] = hashlib.sha1("|".join(c["paths"]).encode()).hexdigest()[:12]
     return cands
+
+
+RES_TAG = re.compile(r" - (\d{3,4})p\b", re.I)
+
+
+def tv_duplicates():
+    """Episodes with more than one video in a season folder (e.g. a re-encode next to the old file).
+    Keeps the version with a resolution in its name (' - 480p', ' - 1080p'); if several have one, the newest."""
+    out = []
+    if not TVSHOWS.exists():
+        return out
+    for sd in TVSHOWS.glob("*/Season *"):
+        if not sd.is_dir():
+            continue
+        try:
+            entries = list(sd.iterdir())
+        except OSError:
+            continue
+        groups = {}
+        for f in entries:
+            if f.is_file() and f.suffix.lower() in VIDEO_EXT and not f.name.startswith("."):
+                m = EP_RE.search(f.name)
+                if m:
+                    groups.setdefault(m.group(0).upper(), []).append(f)
+        for tag, vids in groups.items():
+            if len(vids) < 2:
+                continue
+            tagged = [v for v in vids if RES_TAG.search(v.name)]
+            keep = max(tagged or vids, key=lambda v: v.stat().st_mtime)
+            for old in vids:
+                if old == keep:
+                    continue
+                group = [old] + [e for e in entries if e != old and e.is_file() and e.name.startswith(old.stem + ".")
+                                 and e.suffix.lower() not in VIDEO_EXT and not e.name.startswith(keep.stem + ".")]
+                res = RES_TAG.search(keep.name)
+                out.append({"kind": "duplicate episode", "why": f"keeping {keep.name}" + ("" if res else " (newest)"),
+                            "paths": [str(g) for g in group], "label": f"TV Shows/{sd.parent.name}/{sd.name}/{old.name}",
+                            "size": sum(_size(g) for g in group), "keep": [str(keep)], "old_video": str(old)})
+    return out
 
 
 def newest_encode(folder):
