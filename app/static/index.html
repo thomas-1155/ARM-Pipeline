@@ -305,11 +305,12 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
       </div>
       <div class="card">
         <button class="btn primary" style="width:100%" id="assignBtn" disabled onclick="assign()">Pick an episode</button>
-        <div style="display:flex;gap:8px;margin-top:8px">
+        <button class="btn" style="width:100%;margin-top:8px;display:none" id="fxOkBtn" onclick="fxItsRight()">✔ The label is right</button>
+        <div style="display:flex;gap:8px;margin-top:8px" id="fxRetryRow">
           <button class="btn" style="flex:1" onclick="retryMatcher()">Re-run matcher on this folder</button>
         </div>
-        <button class="btn" style="width:100%;margin-top:8px" onclick="extraDialog(FX.file, {kind:'tv', title:FX.showName||$('#fx-show').value, year:$('#fx-year').value, season:+$('#fx-season').value, cat:'extras'}, closeFixer)">🎁 Not an episode (commentary, bonus…) – save as an extra</button>
-        <div class="small muted" style="margin-top:8px">Assigning renames the file and hands it to Tdarr's TV queue. Re-running moves the whole folder back to the organiser inbox.</div>
+        <button class="btn" id="fxExtraBtn" style="width:100%;margin-top:8px" onclick="extraDialog(FX.file, {kind:'tv', title:FX.showName||$('#fx-show').value, year:$('#fx-year').value, season:+$('#fx-season').value, cat:'extras'}, closeFixer)">🎁 Not an episode (commentary, bonus…) – save as an extra</button>
+        <div class="small muted" style="margin-top:8px" id="fxNote">Assigning renames the file and hands it to Tdarr's TV queue. Re-running moves the whole folder back to the organiser inbox.</div>
       </div>
     </div>
   </div>
@@ -1380,7 +1381,8 @@ async function shows(v, force){
             <div class="bar"><i style="width:${tot?100*se.library.length/tot:0}%;background:var(--ok)"></i></div>
             <div class="epgrid">${Array.from({length:all},(_,i)=>i+1).map(n=>{ const c = se.library.includes(n)?"lib":se.pipeline.includes(n)?"pipe":"miss";
               const r = vm[`${se.season}|${n}`], vc = r ? (r.verdict==="wrong"?" bad":r.verdict==="ok"?" chk":"") : "";
-              return `<span class="epc ${c}${vc}" title="E${n}: ${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
+              const click = c==="lib" && se.paths?.[n] ? ` style="cursor:pointer" onclick="reviewEp(this.dataset.p)" data-p="${esc(se.paths[n])}"` : "";
+              return `<span class="epc ${c}${vc}"${click} title="E${n}: ${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
         <div style="margin-top:10px"><button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button></div>
         ${x.not_started.length ? `<div class="small muted" style="margin-top:8px">Not ripped yet: season${x.not_started.length>1?"s":""} ${x.not_started.join(", ")}</div>` : ""}
       </div></div>`;
@@ -1391,14 +1393,26 @@ async function shows(v, force){
       ${wrong.map((r,i)=>`<div class="tile">${thumb({title:r.show.name, year:r.show.year, kind:"tv"})}
         <div class="main"><div class="t" style="white-space:normal">${esc(base(r.path))}</div><div class="d">${esc(r.detail)}</div></div>
         <div class="acts"><button class="btn sm" onclick="verifyOk(${i})">It's right</button>
+          <button class="btn sm" onclick="reviewWrong(${i})">🔍 Review</button>
           <button class="btn sm primary" onclick="verifyFix(${i})">Make it E${String(r.best).padStart(2,"0")}</button></div></div>`).join("")}
       <div class="small muted" style="margin-top:6px">“Make it” renames the file (and its subtitles) on the NAS. If that episode number is already taken, the two files swap names – usually they were simply swapped. Not sure? Play it from Files first.</div></div>` : ""}
+    ${(()=>{ const un = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="unsure"));
+      return un.length ? `<details class="card"><summary class="small" style="color:var(--warn)">⚠ ${un.length} episode(s) the check couldn't decide – review them yourself</summary>
+        ${un.slice(0,150).map(r=>`<div class="row"><div class="main"><div class="t">${esc(base(r.path))}</div><div class="d">${esc(r.detail)}</div></div>
+          <button class="btn sm" data-p="${esc(r.path)}" onclick="reviewEp(this.dataset.p)">🔍 Review</button></div>`).join("")}</details>` : ""; })()}
     <div class="legend"><span><i class="epc lib">1</i> in Jellyfin</span><span><i class="epc lib chk">2</i> confirmed right</span><span><i class="epc bad">3</i> sounds like another episode</span><span><i class="epc pipe">4</i> on its way</span><span><i class="epc miss">5</i> missing</span></div>
     <input type="text" placeholder="Filter shows…" value="${esc(SHF)}" oninput="SHF=this.value;shows($('#view'))" style="margin-bottom:12px">
     ${list.length ? `<div class="shows">${list.map(card).join("")}</div>` : `<div class="card"><div class="empty">${SH.length?"No show matches.":"No TV shows in the library yet."}</div></div>`}
     <div class="small muted" style="margin:10px 2px">Episode counts come from TMDb. A show's other seasons are listed once you have at least one episode of the show. Multi-part episodes (S01E16-E17) count as both.</div>`;
 }
 
+function reviewEp(path){
+  const r = Object.values(VR.shows).flat().find(x=>x.path===path);
+  const m = base(path).match(/S(\d+)E(\d+)/i), show = path.split("/").slice(-3)[0], g = showGuess(show);
+  openFixerFor(path, path.split("/").slice(0,-1).join("/"), {show:g.title, year:g.year, season:+m[1]},
+    {lib:true, cur:+m[2], hint: r ? {ep: r.verdict==="wrong" ? r.best : null, detail: r.detail} : null});
+}
+function reviewWrong(i){ reviewEp(_wrongList()[i].path); }
 window.VWRONG = [];
 async function verifyStart(show){
   if (!confirm(show ? `Check every episode of ${show}?` : "Check every episode in your TV library?\n\nIt runs in the background on the Ripper – roughly 15–30 s per episode – and messages you if anything looks mislabelled.")) return;
@@ -1612,8 +1626,14 @@ const vid = $("#vid");
 function curPos(){ return FX.play ? FX.play.start + (vid.currentTime||0) : 0; }
 
 function openFixer(fi, xi){ const f = UN.folders[fi]; openFixerFor(f.files[xi].path, f.folder, f.guess); }
-function openFixerFor(path, folder, guess){
-  FX = {file:path, folder, tmdb:null, showName:"", showDir:"", episodes:[], ep:null, subs:[], play:null, hls:null};
+function openFixerFor(path, folder, guess, opts={}){
+  FX = {file:path, folder, tmdb:null, showName:"", showDir:"", episodes:[], ep:null, subs:[], play:null, hls:null,
+        lib: !!opts.lib, hint: opts.hint || null, cur: opts.cur || null};
+  $("#fxRetryRow").style.display = FX.lib ? "none" : "";
+  $("#fxExtraBtn").style.display = FX.lib ? "none" : "";
+  $("#fxOkBtn").style.display = FX.lib ? "" : "none";
+  $("#fxNote").textContent = FX.lib ? "This episode is already in Jellyfin. Picking a different number renames it on the NAS (with its subtitles) – if that number is taken, the two files swap. Nothing gets re-encoded."
+    : "Assigning renames the file and hands it to Tdarr's TV queue. Re-running moves the whole folder back to the organiser inbox.";
   $("#fx-title").textContent = base(path);
   $("#fx-show").value = guess.show||""; $("#fx-year").value = guess.year||""; $("#fx-season").value = guess.season ?? 1;
   $("#fx-tmdb").innerHTML = ""; $("#eps").innerHTML = `<div class="empty">Looking up…</div>`;
@@ -1629,7 +1649,7 @@ function closeFixer(){
   if (FX.hls) { FX.hls.destroy(); FX.hls=null; }
   vid.pause(); vid.removeAttribute("src"); vid.load();
   api("/api/play/stop", {body:{}}).catch(()=>{});
-  if (tab==="unmatched") unmatched($("#view")); else if (tab==="files") files($("#view"));
+  if (tab==="unmatched") unmatched($("#view")); else if (tab==="files") files($("#view")); else if (tab==="shows") shows($("#view"), true);
 }
 
 let hlsLoader = null;
@@ -1697,6 +1717,17 @@ async function loadSeason(){
   } catch(e){ $("#eps").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
 async function bestGuess(season){
+  if (FX.lib) {
+    if (FX.cur) { const b=$("#ep"+FX.cur); if (b) { b.style.outline="2px dashed var(--warn)"; b.title="what it's labelled as now"; } }
+    const box = document.createElement("div");
+    box.className = "alert " + (FX.hint && FX.hint.ep && FX.hint.ep!==FX.cur ? "error" : "info"); box.style.margin = "0 0 8px";
+    box.innerHTML = `Labelled now as <b>E${String(FX.cur||0).padStart(2,"0")}</b> (dashed).` + (FX.hint?.ep && FX.hint.ep!==FX.cur
+      ? `<br>💡 The check thinks it's <b>E${String(FX.hint.ep).padStart(2,"0")}</b> – ${esc(FX.hint.detail||"")}. <a href="#" onclick="pickEp(${FX.hint.ep});return false">Load its subtitles</a>`
+      : FX.hint?.detail ? `<br><span class="small">${esc(FX.hint.detail)}</span>` : "") + `<br><span class="small">Tip: type a line you hear into “Heard a line?” to find the episode.</span>`;
+    $("#eps").prepend(box);
+    pickEp(FX.hint?.ep && FX.hint.ep!==FX.cur ? FX.hint.ep : FX.cur);
+    return;
+  }
   try {
     const g = await api(`/api/suggest?path=${encodeURIComponent(FX.file)}&tmdb=${FX.tmdb}&season=${season}&show=${encodeURIComponent(FX.showName)}`);
     (g.have||[]).forEach(n=>{ const b=$("#ep"+n); if(b){ b.style.opacity=.45; b.title="already in your library"; } });
@@ -1746,10 +1777,26 @@ function updateAssign(){
   const b = $("#assignBtn");
   if (!FX.ep || !FX.tmdb) { b.disabled = true; b.textContent = "Pick an episode"; return; }
   const s = +$("#fx-season").value, e = FX.episodes.find(x=>x.episode===FX.ep);
-  b.disabled = false; b.textContent = `Assign as S${String(s).padStart(2,"0")}E${String(FX.ep).padStart(2,"0")}${e?.name?" – "+e.name:""}`;
+  b.disabled = false;
+  b.textContent = FX.lib ? (FX.ep===FX.cur ? `✔ Keep it as E${String(FX.ep).padStart(2,"0")}` : `Rename to S${String(s).padStart(2,"0")}E${String(FX.ep).padStart(2,"0")}${e?.name?" – "+e.name:""}`)
+    : `Assign as S${String(s).padStart(2,"0")}E${String(FX.ep).padStart(2,"0")}${e?.name?" – "+e.name:""}`;
+}
+async function fxItsRight(){
+  try { await api("/api/verify/ok",{body:{path:FX.file}}); toast("✔ Marked as right"); closeFixer(); } catch(e){ toast("❌ "+esc(e.message)); }
 }
 async function assign(){
   const s = +$("#fx-season").value;
+  if (FX.lib) {
+    const cs = +((base(FX.file).match(/S(\d+)E/i)||[])[1]||s);
+    if (s !== cs) { toast("That's a different season – move it there from Files instead."); return; }
+    if (FX.ep === FX.cur) return fxItsRight();
+    const to = "E"+String(FX.ep).padStart(2,"0");
+    if (!confirm(`Rename ${base(FX.file)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
+    try { const x = await api("/api/verify/fix",{body:{path:FX.file, episode:FX.ep}});
+      toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:""), 8000); closeFixer(); }
+    catch(e){ toast("❌ "+esc(e.message), 9000); }
+    return;
+  }
   const name = `${FX.showName} S${String(s).padStart(2,"0")}E${String(FX.ep).padStart(2,"0")}`;
   if (!confirm(`Rename to "${name}" and send to Tdarr?\n\nFolder: ${FX.showDir}/Season ${String(s).padStart(2,"0")}`)) return;
   try {

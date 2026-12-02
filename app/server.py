@@ -2470,9 +2470,11 @@ def _scan_eps(root, where, shows):
                 continue
             se, a = int(e.group(1)), int(e.group(2))
             b = int(e.group(3)) if e.group(3) else a
-            box = sh["seasons"].setdefault(se, {"library": set(), "pipeline": set()})
+            box = sh["seasons"].setdefault(se, {"library": set(), "pipeline": set(), "paths": {}})
             for n in range(a, max(a, b) + 1):
                 box[where].add(n)
+                if where == "library":
+                    box["paths"][n] = str(f)
 
 
 def show_checklist(force=False):
@@ -2491,7 +2493,7 @@ def show_checklist(force=False):
             have = box["library"] | box["pipeline"]
             top = max([total] + list(have))
             missing = [e for e in range(1, top + 1) if e not in have]
-            seasons.append({"season": n, "total": total, "library": sorted(box["library"]),
+            seasons.append({"season": n, "total": total, "library": sorted(box["library"]), "paths": box["paths"],
                             "pipeline": sorted(box["pipeline"] - box["library"]), "missing": missing})
         others = sorted(k for k, v in (meta.get("seasons") or {}).items() if k > 0 and v and k not in sh["seasons"])
         complete = all(not x["missing"] and x["total"] for x in seasons) and not others
@@ -2776,6 +2778,9 @@ def verify_fix(path, new_ep):
         raise ValueError("not an episode file")
     season = int(EP_RE.search(p.name).group(1))
     new_ep = int(new_ep)
+    if int(EP_RE.search(p.name).group(2)) == new_ep:
+        verify_mark_ok(str(p))
+        return {"ok": True, "path": str(p), "swapped": None, "same": True}
     tag_new = f"S{season:02d}E{new_ep:02d}"
     other = next((f for f in p.parent.iterdir() if f.suffix.lower() in VIDEO_EXT and f != p
                   and (EP_RE.search(f.name) or [None])[0] and EP_RE.search(f.name).group(0).upper() == tag_new), None)
@@ -2812,8 +2817,15 @@ def verify_fix(path, new_ep):
 
 def verify_mark_ok(path):
     """You listened and it's right: stop flagging it (until the file changes)."""
+    p = safe_under(path, TVSHOWS)
+    e = EP_RE.search(p.name)
+    if not e:
+        raise ValueError("not an episode file")
+    a = int(e.group(2)); b = int(e.group(3)) if e.group(3) else a
     con = verify_db()
-    con.execute("UPDATE verify SET verdict='ok', detail='checked by you' WHERE path=?", (str(safe_under(path, TVSHOWS)),))
+    con.execute("INSERT OR REPLACE INTO verify VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (str(p), p.parent.parent.name, int(e.group(1)), "-".join(map(str, range(a, max(a, b) + 1))), "ok", a, 1, 1,
+                 "checked by you", now(), p.stat().st_mtime))
     con.commit()
     con.close()
     return {"ok": True}
