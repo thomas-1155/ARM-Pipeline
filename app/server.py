@@ -4580,6 +4580,10 @@ class H(BaseHTTPRequestHandler):
                                         "overview": e.get("overview")} for e in r.get("episodes", [])])
             if p == "/api/subs":
                 return self.send_json(get_subs(q["tmdb"], q["show"], q["season"], q["episode"]))
+            if p == "/api/tv/seasons":
+                d = tmdb(f"/tv/{int(q['tmdb'])}")
+                return self.send_json([{"season": x["season_number"], "episodes": x.get("episode_count") or 0}
+                                       for x in d.get("seasons", []) if x.get("episode_count")])
             if p == "/api/subs/search":
                 return self.send_json(search_season_subs(q["tmdb"], q["show"], q["season"], q.get("q", "")))
             if p == "/logout":

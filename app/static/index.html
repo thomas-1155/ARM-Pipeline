@@ -1740,7 +1740,7 @@ async function bestGuess(season){
       ? `<br>💡 The check thinks it's <b>E${String(FX.hint.ep).padStart(2,"0")}</b> – ${esc(FX.hint.detail||"")}. <a href="#" onclick="pickEp(${FX.hint.ep});return false">Load its subtitles</a>`
       : FX.hint?.detail ? `<br><span class="small">${esc(FX.hint.detail)}</span>` : "") + `<br><span class="small">Tip: type a line you hear into “Heard a line?” to find the episode.</span>`;
     $("#eps").prepend(box);
-    pickEp(FX.hint?.ep && FX.hint.ep!==FX.cur ? FX.hint.ep : FX.cur);
+    if (!FX.jump) pickEp(FX.hint?.ep && FX.hint.ep!==FX.cur ? FX.hint.ep : FX.cur);
     return;
   }
   try {
@@ -1777,16 +1777,36 @@ function highlightSub(pos, force){
   FX.subs.forEach((l,i)=>{ const el=$("#sl"+i); if(!el) return; el.classList.toggle("now", i===idx && l.s<=t+1.5); el.classList.toggle("past", l.e < t); });
   const el = $("#sl"+idx); if (el) { const box=$("#subs"); box.scrollTop = el.offsetTop - box.offsetTop - box.clientHeight/3; }
 }
+let PHRASE_RUN = 0;
 async function findPhrase(){
   const q = $("#phrase").value.trim(); if (!q || !FX.tmdb) { toast("Look up the show first, then type a line you hear."); return; }
-  $("#hits").innerHTML = `<div class="small muted" style="padding:8px 0"><span class="spin"></span> searching every episode's subtitles (first time may download them)…</div>`;
-  try {
-    const r = await api(`/api/subs/search?tmdb=${FX.tmdb}&show=${encodeURIComponent(FX.showName)}&season=${+$("#fx-season").value}&q=${encodeURIComponent(q)}`);
-    const found = r.filter(h=>h.matches.length);
-    $("#hits").innerHTML = found.length ? found.map(h=>h.matches.map(m=>`<div class="hit" onclick="pickEp(${h.episode}, ${m.s})">
-      <b>E${String(h.episode).padStart(2,"0")}</b> <span class="muted">${esc(h.name||"")} · ${hms(m.s)}</span><div class="small">“${esc(m.t)}”</div></div>`).join("")).join("")
-      : `<div class="small muted" style="padding:8px 0">No episode has that line. Try fewer or different words.</div>`;
-  } catch(e){ $("#hits").innerHTML = `<div class="small" style="color:var(--err)">${esc(e.message)}</div>`; }
+  const run = ++PHRASE_RUN, cur = +$("#fx-season").value;
+  let seasons = [cur];
+  try { const all = await api(`/api/tv/seasons?tmdb=${FX.tmdb}`); seasons = [cur, ...all.map(x=>x.season).filter(n=>n!==cur && n>0), ...all.map(x=>x.season).filter(n=>n===0 && cur!==0)]; } catch(e){}
+  const found = [];
+  const paint = (i) => {
+    $("#hits").innerHTML = (found.length ? found.map(h=>h.matches.map(m=>`<div class="hit" onclick="pickHit(${h.season}, ${h.episode}, ${m.s})">
+        <b>S${String(h.season).padStart(2,"0")}E${String(h.episode).padStart(2,"0")}</b> <span class="muted">${esc(h.name||"")} · ${hms(m.s)}${h.season!==cur?" · other season":""}</span><div class="small">“${esc(m.t)}”</div></div>`).join("")).join("") : "")
+      + (i < seasons.length ? `<div class="small muted" style="padding:8px 0"><span class="spin"></span> searching season ${seasons[i]} (${i+1} of ${seasons.length}) – the first search of a season downloads its subtitles…</div>`
+        : found.length ? `<div class="small muted" style="padding:6px 0">Searched all ${seasons.length} season(s).</div>` : `<div class="small muted" style="padding:8px 0">No episode in any season has that line. Try fewer or different words.</div>`);
+  };
+  for (let i = 0; i < seasons.length; i++) {
+    if (run !== PHRASE_RUN) return;    // a newer search started
+    paint(i);
+    try {
+      const r = await api(`/api/subs/search?tmdb=${FX.tmdb}&show=${encodeURIComponent(FX.showName)}&season=${seasons[i]}&q=${encodeURIComponent(q)}`);
+      r.filter(h=>h.matches.length).forEach(h=>found.push({...h, season:seasons[i]}));
+    } catch(e){ /* skip a season that fails, keep going */ }
+  }
+  if (run === PHRASE_RUN) paint(seasons.length);
+}
+async function pickHit(season, ep, at){
+  if (season !== +$("#fx-season").value) {
+    if (FX.lib) toast("That's in another season – the rename button only works within a season; move it in Files if it really belongs there.", 7000);
+    $("#fx-season").value = season; FX.jump = true;
+    await loadSeason(); FX.jump = false;
+  }
+  pickEp(ep, at);
 }
 function updateAssign(){
   const b = $("#assignBtn");
