@@ -1224,7 +1224,7 @@ def _os_step(step, fn):
         raise
 
 
-def opensubs_fetch(tmdb_id, show, season, episode, dir_name=None):
+def opensubs_fetch(tmdb_id, show, season, episode, dir_name=None, rank=0):
     h = opensubs_headers()
     q = urllib.parse.urlencode({"episode_number": int(episode), "languages": "en",
                                 "parent_tmdb_id": tmdb_id, "season_number": int(season)})   # API wants sorted params
@@ -1237,7 +1237,9 @@ def opensubs_fetch(tmdb_id, show, season, episode, dir_name=None):
     if not cands:
         raise RuntimeError("OpenSubtitles has no English subtitles for this episode")
     cands.sort(reverse=True)
-    _, file_id, release = cands[0]
+    if rank >= len(cands):
+        raise RuntimeError("no other subtitle to try for this episode")
+    _, file_id, release = cands[rank]
     ah = _os_step("login", lambda: opensubs_headers(auth=True))
     try:
         link = _os_step("download", lambda: http_json(f"{_os_token['base']}/api/v1/download", "POST", {"file_id": file_id}, ah))
@@ -2507,6 +2509,7 @@ def _scan_eps(root, where, shows):
                 continue
             e = EP_RE.search(f.name)
             if not e:
+                sh.setdefault("unreadable", []).append(str(f.relative_to(sd)))
                 continue
             se, a = int(e.group(1)), int(e.group(2))
             b = int(e.group(3)) if e.group(3) else a
@@ -2539,7 +2542,7 @@ def show_checklist(force=False):
         complete = all(not x["missing"] and x["total"] for x in seasons) and not others
         out.append({"name": sh["name"], "year": sh["year"], "poster": meta.get("poster"), "tmdb_id": meta.get("id"),
                     "status": meta.get("status"), "seasons": seasons, "not_started": others, "complete": complete,
-                    "gaps": sum(len(x["missing"]) for x in seasons)})
+                    "gaps": sum(len(x["missing"]) for x in seasons), "unreadable": sh.get("unreadable", [])[:30]})
     out.sort(key=lambda x: (x["complete"], x["name"].lower()))
     _shows.update(t=now(), data=out)
     return out
@@ -2559,6 +2562,10 @@ def verify_db():
     con = hist_db()
     con.execute("""CREATE TABLE IF NOT EXISTS verify(path TEXT PRIMARY KEY, show TEXT, season INTEGER, episode TEXT,
                    verdict TEXT, best INTEGER, score REAL, best_score REAL, detail TEXT, ts REAL, mtime REAL)""")
+    try:     # added later: the season of the best match, when it's in a different season
+        con.execute("ALTER TABLE verify ADD COLUMN best_season INTEGER")
+    except Exception:
+        pass
     return con
 
 
@@ -2626,72 +2633,130 @@ def score_bits(bits, refs):
     return {ep: sum(len(h & tri) for h in heard) / total for ep, tri in refs.items()}, total
 
 
-def judge_episode(scores, label_eps, heard_n):
+def _tag(key, season):
+    se, n = key
+    return f"E{n:02d}" if se == season else f"S{se:02d}E{n:02d}"
+
+
+def judge_episode(scores, label_keys, heard_n, season=None):
+    """scores: {(season, episode): share}. label_keys: the (season, episode)s the file is named as."""
     if heard_n < 12:
         return "unsure", None, ("couldn't listen: " + VERIFY["last_error"]) if VERIFY.get("last_error") else "hardly any speech in the bits it listened to"
-    best = max(scores, key=scores.get) if scores else None
-    bs = scores.get(best, 0)
-    ls = max((scores.get(e, 0) for e in label_eps), default=0)
-    if best is None:
+    if not scores:
         return "unsure", None, "no subtitles to compare with"
-    if best in label_eps or (ls >= 0.18 and ls >= bs - 0.04):
+    season = season if season is not None else label_keys[0][0]
+    best = max(scores, key=scores.get)
+    bs = scores.get(best, 0)
+    ls = max((scores.get(e, 0) for e in label_keys), default=0)
+    if best in label_keys or (ls >= 0.18 and ls >= bs - 0.04):
         return ("ok" if ls >= 0.1 else "unsure"), best, f"{round(ls * 100)}% of the words heard match its subtitles"
     if bs >= 0.15 and bs >= ls + 0.08:
-        return "wrong", best, f"sounds like E{best:02d} ({round(bs * 100)}% match) – its own label only {round(ls * 100)}%"
-    return "unsure", best, f"no clear match (label {round(ls * 100)}%, best E{best:02d} {round(bs * 100)}%)"
+        return "wrong", best, f"sounds like {_tag(best, season)} ({round(bs * 100)}% match) – its own label only {round(ls * 100)}%"
+    return "unsure", best, f"no clear match (label {round(ls * 100)}%, best {_tag(best, season)} {round(bs * 100)}%)"
 
 
-def _season_refs(name, year, tmdb_id, season, files, task):
-    """{episode: trigrams} for every episode of the season."""
-    refs = {}
-    try:
-        eps = [e["episode_number"] for e in tmdb(f"/tv/{tmdb_id}/season/{season}").get("episodes", [])] if tmdb_id else []
-    except Exception:
-        eps = []
-    labelled = {}
-    for f in files:
-        m = EP_RE.search(f.name)
-        if m:
-            labelled.setdefault(int(m.group(2)), f)
-    cached = set()
-    for f in (SUB_CACHE / clean_name(name)).glob(f"*S{season:02d}E*.srt"):
-        m = EP_RE.search(f.name)
-        if m:
-            cached.add(int(m.group(2)))
-    for n in sorted(set(eps) | set(labelled) | cached):
-        src = find_cached_sub(name, season, n)
-        if not src and tmdb_id:
+class ShowRefs:
+    """Reference subtitles for one show, keyed (season, episode). Fresh mode re-downloads each one once."""
+
+    def __init__(self, name, year, meta, labelled, task, fresh=False):
+        self.name, self.year, self.tmdb_id = name, year, meta.get("id")
+        self.all_seasons = sorted(k for k, v in (meta.get("seasons") or {}).items() if v)
+        self.labelled, self.task, self.fresh = labelled, task, fresh
+        self.tri, self.eps, self.fresh_done = {}, {}, set()
+
+    def season_eps(self, se):
+        if se not in self.eps:
             try:
-                time.sleep(1.2)
-                src, _ = opensubs_fetch(tmdb_id, name, season, n, dir_name=clean_name(name))
-            except Exception as e:
-                jlog("verify subs", name, season, n, repr(e))
-                VERIFY["subs_error"] = f"couldn't get subtitles: {_os_error(e)[1] if isinstance(e, urllib.error.HTTPError) else e}"
-        if not src and n in labelled:   # last resort: the subtitle Jellyfin saved next to that episode
-            side = sorted(labelled[n].parent.glob(glob.escape(labelled[n].stem) + "*.srt"))
+                self.eps[se] = [e["episode_number"] for e in tmdb(f"/tv/{self.tmdb_id}/season/{se}").get("episodes", [])] if self.tmdb_id else []
+            except Exception:
+                self.eps[se] = []
+            self.eps[se] = sorted(set(self.eps[se]) | {n for (s2, n) in self.labelled if s2 == se})
+        return self.eps[se]
+
+    def _download(self, se, n, rank=0):
+        if not self.tmdb_id or VERIFY.get("quota_hit"):
+            return None
+        try:
+            time.sleep(1.2)
+            src, _ = opensubs_fetch(self.tmdb_id, self.name, se, n, dir_name=clean_name(self.name), rank=rank)
+            return src
+        except urllib.error.HTTPError as e:
+            fatal, msg = _os_error(e)
+            VERIFY["subs_error"] = f"couldn't get subtitles: {msg}"
+            if fatal:
+                VERIFY["quota_hit"] = True   # stop downloading for this run; carry on with what's saved
+            jlog("verify subs", self.name, se, n, msg)
+        except Exception as e:
+            jlog("verify subs", self.name, se, n, repr(e))
+        return None
+
+    @staticmethod
+    def _read(src):
+        try:
+            return _trigrams(_words(" ".join(x["t"] for x in srt_parse(Path(src).read_text("utf-8", "replace")))))
+        except OSError:
+            return None
+
+    def get(self, se, n, download=True):
+        key = (se, n)
+        if key in self.tri:
+            return self.tri[key]
+        src = None
+        if download and self.fresh and key not in self.fresh_done:
+            self.fresh_done.add(key)
+            src = self._download(se, n)
+        src = src or find_cached_sub(self.name, se, n)
+        if not src and download:
+            src = self._download(se, n)
+        if not src and key in self.labelled:   # last resort: the subtitle Jellyfin saved next to that episode
+            f = self.labelled[key]
+            side = sorted(f.parent.glob(glob.escape(f.stem) + "*.srt"))
             src = side[0] if side else None
-        if src:
-            try:
-                refs[n] = _trigrams(_words(" ".join(x["t"] for x in srt_parse(Path(src).read_text("utf-8", "replace")))))
-            except OSError:
-                pass
-        task["msg"] = f"{name} season {season}: subtitles for {len(refs)} episode(s)"
-    return refs
+        self.tri[key] = self._read(src) if src else None
+        self.task["msg"] = f"{self.name}: subtitles for {sum(1 for v in self.tri.values() if v)} episode(s)"
+        return self.tri[key]
+
+    def season(self, se):
+        return {(se, n): t for n in self.season_eps(se) if (t := self.get(se, n))}
+
+    def everything(self):
+        out = {}
+        for se in sorted(set(self.all_seasons) | {s2 for s2, _ in self.labelled}):
+            out.update(self.season(se))
+        return out
+
+    def try_other_subtitle(self, se, n):
+        """The saved subtitle for an episode can itself be wrong – fetch the next-best one and keep it if it fits."""
+        src = self._download(se, n, rank=1)
+        return (src, self._read(src)) if src else (None, None)
 
 
-def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1):
+def _save_verify(con, f, show, se, label, verdict, best, ls, bs, detail):
+    con.execute("INSERT OR REPLACE INTO verify(path, show, season, episode, verdict, best, best_season, score, best_score, detail, ts, mtime) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (str(f), show, se, "-".join(str(n) for _, n in label), verdict, best[1] if best else None,
+                 best[0] if best else None, ls, bs, detail, now(), f.stat().st_mtime))
+
+
+def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1, full=False):
     m = FOLDER_RE.match(show_dir.name)
     name, year = (m.group("name"), m.group("year")) if m else (show_dir.name, "")
     meta = _tv_meta(name, year) or {}
-    seasons = {}
+    files = []
     for f in show_dir.rglob("*"):
         if f.suffix.lower() not in VIDEO_EXT or "/_trash/" in str(f):
             continue
         if any(p in EXTRA_CATS.values() or p.lower() in ("extras", "specials", "other") for p in f.relative_to(show_dir).parts[:-1]):
             continue
+        if EP_RE.search(f.name):
+            files.append(f)
+    files.sort(key=lambda f: (_ep_of(f), f.name))
+    labelled = {}
+    for f in files:
         e = EP_RE.search(f.name)
-        if e:
-            seasons.setdefault(int(e.group(1)), []).append(f)
+        a = int(e.group(2)); b = int(e.group(3)) if e.group(3) else a
+        for n in range(a, max(a, b) + 1):
+            labelled.setdefault((int(e.group(1)), n), f)
     con = verify_db()
     # "done" = settled answers. Unsure results caused by a failure (couldn't listen / no subtitles) or older than a
     # week get another go, so the nightly run keeps working through the whole library by itself.
@@ -2700,56 +2765,90 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1):
         (now() - 7 * 86400,))}
     confirmed = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify WHERE verdict='ok'")}
     con.close()
+    refs = ShowRefs(name, year, meta, labelled, task, fresh=full)
     counts = {"ok": 0, "wrong": 0, "unsure": 0, "why": {}, "kept": 0}
-    todo_all = sum(len(v) for v in seasons.values()) or 1
-    k = 0
-    for se in sorted(seasons):
-        files = sorted(seasons[se])
-        # a confirmed episode stays confirmed (until the file itself changes) – never re-checked or downgraded
-        keep = [f for f in files if confirmed.get(str(f)) == f.stat().st_mtime]
-        counts["kept"] += len(keep)
-        todo = [f for f in files if f not in keep and not (only_new and done.get(str(f)) == f.stat().st_mtime)]
-        if not todo:
-            k += len(files)
+    results = {}
+    for k, f in enumerate(files, 1):
+        is_green = confirmed.get(str(f)) == f.stat().st_mtime
+        if is_green and not full:
+            counts["kept"] += 1      # confirmed stays confirmed until the file changes
             continue
-        refs = _season_refs(name, year, meta.get("id"), se, files, task)
-        for f in files:
-            k += 1
-            if f not in todo:
-                continue
-            task["progress"] = int(100 * (idx + k / todo_all) / n_shows)
-            task["msg"] = f"listening to {f.name}"
-            e = EP_RE.search(f.name)
-            a = int(e.group(2)); b = int(e.group(3)) if e.group(3) else a
-            label = list(range(a, max(a, b) + 1))
-            dur = probe(str(f))["duration"] or 0
-            if not refs:
-                verdict, best, detail, sc, heard_n = "unsure", None, VERIFY.get("subs_error") or "no subtitles found for this season", {}, 0
+        if not full and only_new and done.get(str(f)) == f.stat().st_mtime:
+            continue
+        task["progress"] = int(100 * (idx + k / max(1, len(files))) / n_shows)
+        task["msg"] = f"listening to {f.name}"
+        e = EP_RE.search(f.name)
+        se = int(e.group(1)); a = int(e.group(2)); b = int(e.group(3)) if e.group(3) else a
+        label = [(se, n) for n in range(a, max(a, b) + 1)]
+        VERIFY["last_error"] = None
+        bits = transcribe_bits(f, probe(str(f))["duration"] or 0)
+        jlog("verify", f.name, "heard:", " | ".join(x[:60] for x in bits))
+        if is_green:
+            # full re-scan of a confirmed episode: just make sure it still matches the subtitles already saved for it
+            own = {k2: t for k2 in label if (t := refs.get(*k2, download=False))}
+            sc, heard_n = score_bits(bits, own)
+            ls = max(sc.values(), default=0)
+            if heard_n < 12 or not own or ls >= 0.1:
+                verdict, best, detail = "ok", label[0], f"still confirmed ({round(ls * 100)}% match)" if own and heard_n >= 12 else "still confirmed"
             else:
-                VERIFY["last_error"] = None
-                bits = transcribe_bits(f, dur)
-                jlog("verify", f.name, "heard:", " | ".join(b[:60] for b in bits))
-                sc, heard_n = score_bits(bits, refs)
-                verdict, best, detail = judge_episode(sc, label, heard_n)
-            counts[verdict] += 1
-            if verdict == "unsure":
-                key = re.sub(r"\(.*?\)|\d+%|E\d+", "", detail).strip()
-                counts["why"][key] = counts["why"].get(key, 0) + 1
-            con = verify_db()
-            con.execute("INSERT OR REPLACE INTO verify VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                        (str(f), show_dir.name, se, "-".join(map(str, label)), verdict, best,
-                         max((sc.get(x, 0) for x in label), default=0), sc.get(best, 0) if best else 0, detail, now(), f.stat().st_mtime))
-            con.commit()
-            con.close()
+                verdict, best, detail = "unsure", label[0], f"was confirmed, but only {round(ls * 100)}% matches its saved subtitles now"
+            results[f] = (se, label, verdict, best, ls, ls, detail, sc)
+        else:
+            season_refs = refs.season(se)
+            if not season_refs:
+                d = VERIFY.get("subs_error") or "no subtitles found for this season"
+                results[f] = (se, label, "unsure", None, 0, 0, d, {})
+            else:
+                sc, heard_n = score_bits(bits, season_refs)
+                verdict, best, detail = judge_episode(sc, label, heard_n, se)
+                ls = max((sc.get(x, 0) for x in label), default=0)
+                if verdict != "ok" and heard_n >= 12 and ls < 0.15:
+                    # 1) maybe the subtitle saved for its own number is the wrong one
+                    src, alt = refs.try_other_subtitle(*label[0])
+                    if alt:
+                        alt_sc, _ = score_bits(bits, {label[0]: alt})
+                        if alt_sc[label[0]] >= max(0.18, sc.get(best, 0) - 0.04):
+                            shutil.copyfile(src, SUB_CACHE / clean_name(name) / f"{clean_name(name)} - S{se:02d}E{label[0][1]:02d}.srt")
+                            refs.tri[label[0]] = alt
+                            sc[label[0]] = alt_sc[label[0]]
+                            verdict, best, detail = "ok", label[0], f"{round(alt_sc[label[0]] * 100)}% match (the first subtitle for it was for another episode)"
+                if verdict != "ok" and heard_n >= 12 and (full or verdict == "wrong" or ls < 0.1):
+                    # 2) maybe it belongs to another season: compare with every episode of the show
+                    task["msg"] = f"{f.name}: comparing with every season"
+                    sc, _ = score_bits(bits, refs.everything())
+                    verdict, best, detail = judge_episode(sc, label, heard_n, se)
+                ls = max((sc.get(x, 0) for x in label), default=0)
+                results[f] = (se, label, verdict, best, ls, sc.get(best, 0) if best else 0, detail, sc)
+    # sanity pass: "sounds like E07" while the file named E07 clearly is E07 = a duplicate or a bad subtitle, not a swap
+    for f, (se, label, verdict, best, ls, bs, detail, sc) in list(results.items()):
+        if verdict != "wrong" or not best:
+            continue
+        other = labelled.get(best)
+        if other and other != f:
+            o = results.get(other)
+            o_green = confirmed.get(str(other)) == other.stat().st_mtime
+            if (o and o[2] == "ok" and o[4] >= bs * 0.8) or (not o and o_green):
+                results[f] = (se, label, "unsure", best, ls, bs,
+                              f"sounds like {_tag(best, se)}, but {_tag(best, se)} matches its own subtitles too – a duplicate, or a bad subtitle for {_tag(label[0], se)}", sc)
+    con = verify_db()
+    for f, (se, label, verdict, best, ls, bs, detail, sc) in results.items():
+        counts[verdict] += 1
+        if verdict == "unsure":
+            key = re.sub(r"\(.*?\)|\d+%|S\d+E\d+|E\d+", "", detail).strip()
+            counts["why"][key] = counts["why"].get(key, 0) + 1
+        _save_verify(con, f, show_dir.name, se, label, verdict, best, ls, bs, detail)
+    con.commit()
+    con.close()
     return counts
 
 
-def verify_start(show=None, only_new=False, quiet=False):
+def verify_start(show=None, only_new=False, quiet=False, full=False):
     with _verify_lock:
         if VERIFY["running"]:
             raise RuntimeError("an episode check is already running")
         VERIFY["running"] = True
         VERIFY["last_error"] = VERIFY["subs_error"] = None
+        VERIFY["quota_hit"] = False
     dirs = [d for d in sorted(TVSHOWS.iterdir()) if d.is_dir() and not d.name.startswith((".", "_"))] if TVSHOWS.exists() else []
     if show:
         dirs = [d for d in dirs if d.name == show]
@@ -2763,7 +2862,7 @@ def verify_start(show=None, only_new=False, quiet=False):
             tot = {"ok": 0, "wrong": 0, "unsure": 0}
             why, kept_n = {}, [0]
             for i, d in enumerate(dirs):
-                c = verify_show(d, task, only_new, i, len(dirs))
+                c = verify_show(d, task, only_new, i, len(dirs), full)
                 for k2 in tot:
                     tot[k2] += c[k2]
                 kept_n[0] += c["kept"]
@@ -2776,6 +2875,8 @@ def verify_start(show=None, only_new=False, quiet=False):
                 task["msg"] += f" (mostly: {top})"
             if kept_n[0]:
                 task["msg"] += f"; {kept_n[0]} already confirmed, skipped"
+            if VERIFY.get("quota_hit"):
+                task["msg"] += "; OpenSubtitles' daily limit ran out part-way – the rest used saved subtitles, tonight's run continues"
             if checked:
                 record("verified", show or "TV library", task["msg"])
             if tot["wrong"]:
@@ -2785,19 +2886,20 @@ def verify_start(show=None, only_new=False, quiet=False):
             _shows["t"] = 0
         finally:
             VERIFY["running"] = False
-    VERIFY["task"] = start_task("verify", f"episode check – {show or 'all shows'}", job)
+    VERIFY["task"] = start_task("verify", f"episode {'re-scan' if full else 'check'} – {show or 'all shows'}", job)
     return VERIFY["task"]
 
 
 def verify_results():
     con = verify_db()
-    rows = con.execute("SELECT path, show, season, episode, verdict, best, score, best_score, detail, ts FROM verify").fetchall()
+    rows = con.execute("SELECT path, show, season, episode, verdict, best, score, best_score, detail, ts, best_season FROM verify").fetchall()
     con.close()
     out = {}
-    for p, show, se, ep, verdict, best, sc, bsc, detail, ts in rows:
+    for p, show, se, ep, verdict, best, sc, bsc, detail, ts, bse in rows:
         if not os.path.exists(p):
             continue
         out.setdefault(show, []).append({"path": p, "season": se, "episode": ep, "verdict": verdict, "best": best,
+                                         "best_season": bse if bse is not None else se,
                                          "score": sc, "best_score": bsc, "detail": detail, "ts": ts})
     return {"running": VERIFY["running"], "task": VERIFY["task"], "shows": out,
             "last_run": max((r[9] for r in rows), default=None), "nightly": bool(setting("verify_nightly")),
@@ -2880,7 +2982,7 @@ def renumber_episodes(plan):
         else:
             verdict = None
         if verdict:
-            con.execute("INSERT OR REPLACE INTO verify VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            con.execute("INSERT OR REPLACE INTO verify(path, show, season, episode, verdict, best, score, best_score, detail, ts, mtime) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (str(new_path), folder.parent.name, season, str(final[f]), verdict, best, 1, 1, detail, now(),
                          new_path.stat().st_mtime))
         out.append({"from": f.name, "to": new_path.name, "planned": f in plan})
@@ -2893,11 +2995,41 @@ def renumber_episodes(plan):
     return out
 
 
-def verify_fix(path, new_ep):
+def move_to_season(p, season, ep):
+    """Move an episode (with its side files) to another season folder under its right number."""
+    show_dir = p.parent.parent
+    dest = show_dir / f"Season {int(season):02d}"
+    tag = EP_RE.search(p.name).group(0)
+    new_tag = f"S{int(season):02d}E{int(ep):02d}"
+    if any(EP_RE.search(f.name) and EP_RE.search(f.name).group(0).upper() == new_tag and f.suffix.lower() in VIDEO_EXT
+           for f in (dest.iterdir() if dest.exists() else [])):
+        raise FileExistsError(f"{new_tag} already exists – review that one first (it may be the duplicate)")
+    if str(p) in {_tdarr_to_local(b) for b in busy_paths()}:
+        raise PermissionError("in use by Tdarr right now")
+    dest.mkdir(exist_ok=True)
+    chown_tree(dest)
+    moves = [(f, dest / f.name.replace(tag, new_tag, 1)) for f in p.parent.iterdir() if f.name.startswith(p.stem)]
+    for a, b in moves:
+        os.rename(a, b)
+    new_path = next(b for a, b in moves if a == p)
+    con = verify_db()
+    con.execute("DELETE FROM verify WHERE path=?", (str(p),))
+    _save_verify(con, new_path, show_dir.name, int(season), [(int(season), int(ep))], "ok", (int(season), int(ep)), 1, 1, "moved here by you")
+    con.commit()
+    con.close()
+    record("renamed", f"{show_dir.name}/{dest.name}/{new_path.name}", f"was {p.parent.name}/{p.name}")
+    _jf["pending"] = True
+    _shows["t"] = 0
+    return {"ok": True, "path": str(new_path), "swapped": None}
+
+
+def verify_fix(path, new_ep, season=None):
     """Give one library episode its right number (the file on that number takes this one's old number)."""
     p = safe_under(path, TVSHOWS)
     if not p.is_file() or not EP_RE.search(p.name):
         raise ValueError("not an episode file")
+    if season not in (None, "") and int(season) != _ep_of(p)[0]:
+        return move_to_season(p, season, new_ep)
     if _ep_of(p)[1] == int(new_ep):
         verify_mark_ok(str(p))
         return {"ok": True, "path": str(p), "swapped": None, "same": True}
@@ -2941,7 +3073,8 @@ def verify_fix_season(season_dir):
     """Apply every 'sounds like E..' suggestion in one season folder together."""
     d = safe_under(season_dir, TVSHOWS)
     con = verify_db()
-    rows = con.execute("SELECT path, best FROM verify WHERE verdict='wrong' AND path LIKE ?", (str(d) + "/%",)).fetchall()
+    rows = con.execute("SELECT path, best FROM verify WHERE verdict='wrong' AND (best_season IS NULL OR best_season=season) AND path LIKE ?",
+                       (str(d) + "/%",)).fetchall()
     con.close()
     plan = {p: b for p, b in rows if os.path.exists(p) and Path(p).parent == d and b}
     if not plan:
@@ -2957,7 +3090,7 @@ def verify_mark_ok(path):
         raise ValueError("not an episode file")
     a = int(e.group(2)); b = int(e.group(3)) if e.group(3) else a
     con = verify_db()
-    con.execute("INSERT OR REPLACE INTO verify VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    con.execute("INSERT OR REPLACE INTO verify(path, show, season, episode, verdict, best, score, best_score, detail, ts, mtime) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (str(p), p.parent.parent.name, int(e.group(1)), "-".join(map(str, range(a, max(a, b) + 1))), "ok", a, 1, 1,
                  "checked by you", now(), p.stat().st_mtime))
     con.commit()
@@ -4694,9 +4827,9 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/redo":
                 return self.send_json(redo_update(b))
             if p == "/api/verify/start":
-                return self.send_json({"task": verify_start(b.get("show") or None, bool(b.get("only_new")))})
+                return self.send_json({"task": verify_start(b.get("show") or None, bool(b.get("only_new")), full=bool(b.get("full")))})
             if p == "/api/verify/fix":
-                return self.send_json(verify_fix(b["path"], b["episode"]))
+                return self.send_json(verify_fix(b["path"], b["episode"], b.get("season")))
             if p == "/api/library/delete":
                 return self.send_json(delete_episode(b["path"], b.get("redo", True), b.get("why", "")))
             if p == "/api/verify/fix-season":

@@ -1361,7 +1361,7 @@ async function shows(v, force){
   if (tab!=="shows") return;
   clearTimeout(VRT); if (VR.running) VRT = setTimeout(()=>{ if (tab==="shows") shows($("#view")); }, 8000);
   const vtask = (S?.tasks||[]).find(t=>t.id===VR.task);
-  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
+  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
   const vOf = x => VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || [];
   const verdictMap = x => { const m = {}; vOf(x).forEach(r=>String(r.episode).split("-").forEach(e=>m[`${r.season}|${+e}`]=r)); return m; };
   const wrong = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="wrong").map(r=>({...r, show:x})));
@@ -1414,6 +1414,8 @@ async function shows(v, force){
               return `<span class="epc ${c}${vc}"${click} title="E${n}: ${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
         <div style="margin-top:10px"><button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button></div>
         ${x.not_started.length ? `<div class="small muted" style="margin-top:8px">Not ripped yet: season${x.not_started.length>1?"s":""} ${x.not_started.join(", ")}</div>` : ""}
+        ${(x.unreadable||[]).length ? `<details style="margin-top:8px"><summary class="small" style="color:var(--warn)">${x.unreadable.length} video file(s) without an SxxEyy in the name – not counted, so they can show up as “missing”</summary>
+          <div class="small mono muted" style="margin-top:4px">${x.unreadable.map(esc).join("<br>")}</div></details>` : ""}
       </div></div>`;
   v.innerHTML = `
     ${VR.running ? `<div class="alert info" style="cursor:default">🔎 <b>Checking episodes…</b> ${esc(vtask?.msg||"starting – the first run downloads the speech model (~150 MB)")}
@@ -1424,8 +1426,8 @@ async function shows(v, force){
         <div class="acts"><button class="btn sm danger" data-p="${esc(r.path)}" onclick="delEpisode(this.dataset.p, ()=>shows($('#view'), true))">🗑</button>
           <button class="btn sm" onclick="verifyOk(${i})">It's right</button>
           <button class="btn sm" onclick="reviewWrong(${i})">🔍 Review</button>
-          <button class="btn sm primary" onclick="verifyFix(${i})">Make it E${String(r.best).padStart(2,"0")}</button></div></div>`).join("")}
-      ${(()=>{ const by = {}; wrong.forEach(r=>{ const d = r.path.split("/").slice(0,-1).join("/"); (by[d] ||= []).push(r); });
+          <button class="btn sm primary" onclick="verifyFix(${i})">Make it ${r.best_season!==r.season?`S${String(r.best_season).padStart(2,"0")}`:""}E${String(r.best).padStart(2,"0")}</button></div></div>`).join("")}
+      ${(()=>{ const by = {}; wrong.filter(r=>r.best_season===r.season).forEach(r=>{ const d = r.path.split("/").slice(0,-1).join("/"); (by[d] ||= []).push(r); });
         return Object.entries(by).filter(([d,rs])=>rs.length>1).map(([d,rs])=>`<button class="btn primary" style="width:100%;margin-top:10px" data-d="${esc(d)}" onclick="verifyFixSeason(this.dataset.d, ${rs.length})">✨ Fix all ${rs.length} in ${esc(d.split("/").slice(-2).join(" – "))} at once</button>`).join(""); })()}
       <div class="small muted" style="margin-top:6px">When episodes are shuffled in a loop (15→16, 16→17, 17→15), use <b>Fix all</b> – it renames them together so every one lands right.
         “Make it” renames the file (and its subtitles) on the NAS. If that episode number is already taken, the two files swap names – usually they were simply swapped. Not sure? Play it from Files first.</div></div>` : ""}
@@ -1445,7 +1447,7 @@ function reviewEp(path){
   const r = Object.values(VR.shows).flat().find(x=>x.path===path);
   const m = base(path).match(/S(\d+)E(\d+)/i), show = path.split("/").slice(-3)[0], g = showGuess(show);
   openFixerFor(path, path.split("/").slice(0,-1).join("/"), {show:g.title, year:g.year, season:+m[1]},
-    {lib:true, cur:+m[2], hint: r ? {ep: r.verdict==="wrong" ? r.best : null, detail: r.detail} : null});
+    {lib:true, cur:+m[2], hint: r ? {ep: r.verdict==="wrong" ? r.best : null, season: r.best_season, detail: r.detail} : null});
 }
 function reviewWrong(i){ reviewEp(_wrongList()[i].path); }
 window.VWRONG = [];
@@ -1455,11 +1457,17 @@ async function verifyStart(show){
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 function _wrongList(){ return SH.flatMap(x => (VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || []).filter(r=>r.verdict==="wrong")); }
+async function verifyFull(){
+  if (!confirm("Full re-scan of every TV show?\n\n• Episodes that aren't confirmed: fresh subtitles are downloaded for every episode, each is compared with the whole show (all seasons), and when an episode's own subtitle looks wrong the next-best one is tried.\n• Confirmed (green) episodes: only re-checked against the subtitles already saved – no downloads.\n\nRuns in the background and can take several hours. If OpenSubtitles' daily download limit runs out, it carries on with saved subtitles and the nightly run picks up the rest.")) return;
+  try { const r = await api("/api/verify/start",{body:{full:true}}); MINE.add(r.task); toast("🔁 Full re-scan started"); setTimeout(()=>shows($("#view")), 1500); }
+  catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
 async function verifyFix(i){
   const r = _wrongList()[i]; if (!r) return;
-  const to = "E"+String(r.best).padStart(2,"0");
-  if (!confirm(`Rename ${base(r.path)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
-  try { const x = await api("/api/verify/fix",{body:{path:r.path, episode:r.best}}); toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:"")+`<br><span class="muted">Jellyfin rescans shortly.</span>`, 8000); shows($("#view"), true); }
+  const cross = r.best_season !== r.season;
+  const to = (cross ? "S"+String(r.best_season).padStart(2,"0") : "") + "E"+String(r.best).padStart(2,"0");
+  if (!confirm(cross ? `Move ${base(r.path)} to Season ${r.best_season} as ${to}?` : `Rename ${base(r.path)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
+  try { const x = await api("/api/verify/fix",{body:{path:r.path, episode:r.best, season:r.best_season}}); toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:"")+`<br><span class="muted">Jellyfin rescans shortly.</span>`, 8000); shows($("#view"), true); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function verifyFixSeason(dir, n){
@@ -1764,11 +1772,12 @@ async function bestGuess(season){
     if (FX.cur) { const b=$("#ep"+FX.cur); if (b) { b.style.outline="2px dashed var(--warn)"; b.title="what it's labelled as now"; } }
     const box = document.createElement("div");
     box.className = "alert " + (FX.hint && FX.hint.ep && FX.hint.ep!==FX.cur ? "error" : "info"); box.style.margin = "0 0 8px";
-    box.innerHTML = `Labelled now as <b>E${String(FX.cur||0).padStart(2,"0")}</b> (dashed).` + (FX.hint?.ep && FX.hint.ep!==FX.cur
-      ? `<br>💡 The check thinks it's <b>E${String(FX.hint.ep).padStart(2,"0")}</b> – ${esc(FX.hint.detail||"")}. <a href="#" onclick="pickEp(${FX.hint.ep});return false">Load its subtitles</a>`
+    const hs = FX.hint?.season ?? season, other = hs !== season;
+    box.innerHTML = `Labelled now as <b>E${String(FX.cur||0).padStart(2,"0")}</b> (dashed).` + (FX.hint?.ep && (FX.hint.ep!==FX.cur || other)
+      ? `<br>💡 The check thinks it's <b>${other?`S${String(hs).padStart(2,"0")}`:""}E${String(FX.hint.ep).padStart(2,"0")}</b> – ${esc(FX.hint.detail||"")}. <a href="#" onclick="pickHit(${hs}, ${FX.hint.ep});return false">Load its subtitles</a>`
       : FX.hint?.detail ? `<br><span class="small">${esc(FX.hint.detail)}</span>` : "") + `<br><span class="small">Tip: type a line you hear into “Heard a line?” to find the episode.</span>`;
     $("#eps").prepend(box);
-    if (!FX.jump) pickEp(FX.hint?.ep && FX.hint.ep!==FX.cur ? FX.hint.ep : FX.cur);
+    if (!FX.jump) { if (other) pickEp(FX.cur); else pickEp(FX.hint?.ep && FX.hint.ep!==FX.cur ? FX.hint.ep : FX.cur); }
     return;
   }
   try {
