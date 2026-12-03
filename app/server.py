@@ -2805,60 +2805,118 @@ def verify_results():
 
 
 def _ep_rename(path, season, new_ep):
-    """Rename an episode file and its side files (subtitles, nfo, thumbs) to a new episode number."""
+    """(old, new) names for an episode file and its side files (subtitles, nfo, thumbs) under a new episode number."""
     p = Path(path)
     tag = EP_RE.search(p.name).group(0)
     new_tag = f"S{int(season):02d}E{int(new_ep):02d}"
-    stem = p.stem
-    moves = []
-    for f in p.parent.iterdir():
-        if f.name.startswith(stem):
-            moves.append((f, f.with_name(f.name.replace(tag, new_tag, 1))))
-    return moves
+    return [(f, f.with_name(f.name.replace(tag, new_tag, 1))) for f in p.parent.iterdir() if f.name.startswith(p.stem)]
+
+
+def _ep_of(p):
+    m = EP_RE.search(Path(p).name)
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+def renumber_episodes(plan):
+    """plan: {episode file: new episode number}, all in one season folder. Applies every rename at once
+    (via temporary names), so chains like 15→16, 16→17, 17→15 come out right. A file that isn't in the plan
+    but sits on a number the plan needs takes the one number the plan frees up."""
+    plan = {safe_under(k, TVSHOWS): int(v) for k, v in plan.items()}
+    plan = {k: v for k, v in plan.items() if _ep_of(k)[1] != v}
+    if not plan:
+        return []
+    folders = {k.parent for k in plan}
+    if len(folders) != 1:
+        raise ValueError("renumber one season at a time")
+    folder = folders.pop()
+    season = _ep_of(next(iter(plan)))[0]
+    if len(set(plan.values())) != len(plan):
+        raise ValueError("two files would get the same episode number")
+    vids = {f: _ep_of(f)[1] for f in folder.iterdir() if f.is_file() and f.suffix.lower() in VIDEO_EXT and _ep_of(f)[1]}
+    final = {f: vids[f] for f in vids}
+    final.update(plan)
+    freed = sorted(set(vids[f] for f in plan) - set(plan.values()))
+    blockers = [f for f in vids if f not in plan and vids[f] in plan.values()]
+    if len(blockers) > len(freed):
+        raise ValueError("those numbers are taken by other episodes – rename them too")
+    for f, n in zip(blockers, freed):     # the old 'swap': it takes the number that was given up
+        final[f] = n
+    nums = [n for n in final.values()]
+    if len(nums) != len(set(nums)):
+        raise ValueError("this would leave two files with the same number")
+    movers = [f for f in final if final[f] != vids[f]]
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    if any(str(f) in busy for f in movers):
+        raise PermissionError("one of these is in use by Tdarr right now – try again after the encode")
+    steps = {f: _ep_rename(f, season, final[f]) for f in movers}
+    # 1) everything out of the way under temporary names, 2) everything to its final name
+    parked = []
+    for f in movers:
+        for a, b in steps[f]:
+            t = a.with_name(".renum-" + b.name)
+            os.rename(a, t)
+            parked.append((t, b))
+    for t, b in parked:
+        if b.exists():
+            raise FileExistsError(f"{b.name} appeared while renaming – check the folder")
+        os.rename(t, b)
+    # results carry over: what was confirmed / suggested stays attached to the right file
+    con = verify_db()
+    out = []
+    old_rows = {f: con.execute("SELECT verdict, best, detail FROM verify WHERE path=?", (str(f),)).fetchone() for f in movers}
+    for f in movers:
+        con.execute("DELETE FROM verify WHERE path=?", (str(f),))
+    for f in movers:
+        new_path = next(b for a, b in steps[f] if a == f)
+        row = old_rows[f]
+        if f in plan:
+            verdict, best, detail = "ok", final[f], "renumbered by you"
+        elif row:
+            verdict, best, detail = row
+            if verdict == "ok":
+                verdict, detail = "unsure", f"moved from E{vids[f]:02d} to make room – check it"
+            elif verdict == "wrong" and best == final[f]:
+                verdict, detail = "ok", "now matches what the check heard"
+        else:
+            verdict = None
+        if verdict:
+            con.execute("INSERT OR REPLACE INTO verify VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (str(new_path), folder.parent.name, season, str(final[f]), verdict, best, 1, 1, detail, now(),
+                         new_path.stat().st_mtime))
+        out.append({"from": f.name, "to": new_path.name, "planned": f in plan})
+    con.commit()
+    con.close()
+    for r in out:
+        record("renamed", f"{folder.parent.name}/{folder.name}/{r['to']}", f"was {r['from']}")
+    _jf["pending"] = True
+    _shows["t"] = 0
+    return out
 
 
 def verify_fix(path, new_ep):
-    """Give a mislabelled library episode its right number. If that number is taken, the two swap."""
+    """Give one library episode its right number (the file on that number takes this one's old number)."""
     p = safe_under(path, TVSHOWS)
     if not p.is_file() or not EP_RE.search(p.name):
         raise ValueError("not an episode file")
-    season = int(EP_RE.search(p.name).group(1))
-    new_ep = int(new_ep)
-    if int(EP_RE.search(p.name).group(2)) == new_ep:
+    if _ep_of(p)[1] == int(new_ep):
         verify_mark_ok(str(p))
         return {"ok": True, "path": str(p), "swapped": None, "same": True}
-    tag_new = f"S{season:02d}E{new_ep:02d}"
-    other = next((f for f in p.parent.iterdir() if f.suffix.lower() in VIDEO_EXT and f != p
-                  and (EP_RE.search(f.name) or [None])[0] and EP_RE.search(f.name).group(0).upper() == tag_new), None)
-    busy = {_tdarr_to_local(b) for b in busy_paths()}
-    if str(p) in busy or (other and str(other) in busy):
-        raise PermissionError("in use by Tdarr right now – try again after the encode")
-    first = _ep_rename(p, season, new_ep)
-    if other:   # swap: park ours under a temp name first
-        tmp = [(a, a.with_name(".swap-" + b.name)) for a, b in first]
-        for a, b in tmp:
-            os.rename(a, b)
-        old_ep = int(EP_RE.search(p.name).group(2))
-        for a, b in _ep_rename(other, season, old_ep):
-            os.rename(a, b)
-        for (_, t), (_, final) in zip(tmp, first):
-            os.rename(t, final)
-    else:
-        for a, b in first:
-            if b.exists():
-                raise FileExistsError(f"{b.name} already exists")
-        for a, b in first:
-            os.rename(a, b)
+    res = renumber_episodes({str(p): new_ep})
+    me = next(r for r in res if r["planned"])
+    other = next((r for r in res if not r["planned"]), None)
+    return {"ok": True, "path": str(p.with_name(me["to"])), "swapped": other["from"] if other else None, "changes": res}
+
+
+def verify_fix_season(season_dir):
+    """Apply every 'sounds like E..' suggestion in one season folder together."""
+    d = safe_under(season_dir, TVSHOWS)
     con = verify_db()
-    con.execute("DELETE FROM verify WHERE path IN (?, ?)", (str(p), str(other) if other else ""))
-    con.commit()
+    rows = con.execute("SELECT path, best FROM verify WHERE verdict='wrong' AND path LIKE ?", (str(d) + "/%",)).fetchall()
     con.close()
-    new_path = next(b for a, b in first if a == p)
-    record("renamed", f"{p.parent.parent.name}/{p.parent.name}/{new_path.name}",
-           f"was {p.name}" + (f" (swapped with {other.name})" if other else ""))
-    _jf["pending"] = True
-    _shows["t"] = 0
-    return {"ok": True, "path": str(new_path), "swapped": other.name if other else None}
+    plan = {p: b for p, b in rows if os.path.exists(p) and Path(p).parent == d and b}
+    if not plan:
+        raise ValueError("nothing to fix in that season")
+    return {"ok": True, "changes": renumber_episodes(plan)}
 
 
 def verify_mark_ok(path):
@@ -4605,6 +4663,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"task": verify_start(b.get("show") or None, bool(b.get("only_new")))})
             if p == "/api/verify/fix":
                 return self.send_json(verify_fix(b["path"], b["episode"]))
+            if p == "/api/verify/fix-season":
+                return self.send_json(verify_fix_season(b["dir"]))
+            if p == "/api/verify/renumber":
+                return self.send_json({"ok": True, "changes": renumber_episodes(b["plan"])})
             if p == "/api/verify/ok":
                 return self.send_json(verify_mark_ok(b["path"]))
             if p == "/api/files/trash":

@@ -1395,7 +1395,10 @@ async function shows(v, force){
         <div class="acts"><button class="btn sm" onclick="verifyOk(${i})">It's right</button>
           <button class="btn sm" onclick="reviewWrong(${i})">🔍 Review</button>
           <button class="btn sm primary" onclick="verifyFix(${i})">Make it E${String(r.best).padStart(2,"0")}</button></div></div>`).join("")}
-      <div class="small muted" style="margin-top:6px">“Make it” renames the file (and its subtitles) on the NAS. If that episode number is already taken, the two files swap names – usually they were simply swapped. Not sure? Play it from Files first.</div></div>` : ""}
+      ${(()=>{ const by = {}; wrong.forEach(r=>{ const d = r.path.split("/").slice(0,-1).join("/"); (by[d] ||= []).push(r); });
+        return Object.entries(by).filter(([d,rs])=>rs.length>1).map(([d,rs])=>`<button class="btn primary" style="width:100%;margin-top:10px" data-d="${esc(d)}" onclick="verifyFixSeason(this.dataset.d, ${rs.length})">✨ Fix all ${rs.length} in ${esc(d.split("/").slice(-2).join(" – "))} at once</button>`).join(""); })()}
+      <div class="small muted" style="margin-top:6px">When episodes are shuffled in a loop (15→16, 16→17, 17→15), use <b>Fix all</b> – it renames them together so every one lands right.
+        “Make it” renames the file (and its subtitles) on the NAS. If that episode number is already taken, the two files swap names – usually they were simply swapped. Not sure? Play it from Files first.</div></div>` : ""}
     ${!VR.running ? `<div class="small muted" style="margin:-4px 2px 10px">🌙 ${VR.nightly ? `Episode check runs by itself every night at ${VR.hour}:00 – it works through everything not confirmed yet and retries ones it couldn't decide` : `Nightly episode check is off (System → Settings)`}${VR.last_run?` · last checked ${ago(VR.last_run)}`:""}</div>` : ""}
     ${(()=>{ const un = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="unsure"));
       return un.length ? `<details class="card"><summary class="small" style="color:var(--warn)">⚠ ${un.length} episode(s) the check couldn't decide – review them yourself</summary>
@@ -1427,6 +1430,13 @@ async function verifyFix(i){
   if (!confirm(`Rename ${base(r.path)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
   try { const x = await api("/api/verify/fix",{body:{path:r.path, episode:r.best}}); toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:"")+`<br><span class="muted">Jellyfin rescans shortly.</span>`, 8000); shows($("#view"), true); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
+async function verifyFixSeason(dir, n){
+  if (!confirm(`Apply all ${n} suggested renames in ${dir.split("/").slice(-2).join(" – ")} together?`)) return;
+  try { const r = await api("/api/verify/fix-season",{body:{dir}});
+    toast(`✅ Renamed ${r.changes.length} file(s):<br><span class="muted">${r.changes.map(c=>esc(c.from.match(/S\d+E\d+/i)[0])+" → "+esc(c.to.match(/S\d+E\d+/i)[0])).join("<br>")}</span>`, 10000);
+    shows($("#view"), true);
+  } catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function verifyOk(i){
   const r = _wrongList()[i]; if (!r) return;
