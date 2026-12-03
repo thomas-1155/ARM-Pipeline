@@ -2907,6 +2907,36 @@ def verify_fix(path, new_ep):
     return {"ok": True, "path": str(p.with_name(me["to"])), "swapped": other["from"] if other else None, "changes": res}
 
 
+def delete_episode(path, redo=True, why=""):
+    """Bin a bad library episode (with its subtitles etc.) – kept in the library's _trash for a while –
+    and put it on the redo list so the disc gets ripped again."""
+    p = safe_under(path, TVSHOWS)
+    if not p.is_file() or p.suffix.lower() not in VIDEO_EXT:
+        raise ValueError("not a video file")
+    if str(p) in {_tdarr_to_local(b) for b in busy_paths()}:
+        raise PermissionError("in use by Tdarr right now")
+    group = [p] + [f for f in p.parent.iterdir() if f != p and f.name.startswith(p.stem + ".")]
+    size = sum(_size(g) for g in group)
+    moved, errors = move_to_trash([str(g) for g in group])
+    if errors and not moved:
+        raise RuntimeError("; ".join(errors))
+    con = verify_db()
+    con.execute("DELETE FROM verify WHERE path=?", (str(p),))
+    con.commit()
+    con.close()
+    show, season = p.parent.parent.name, p.parent.name
+    record("trashed", f"TV Shows/{show}/{season}/{p.name}",
+           json.dumps({"kind": "bad episode", "why": why or "deleted by you", "files": [g.name for g in group]}), round(size / 1e9, 2), None)
+    if redo:
+        m = EP_RE.search(p.name)
+        redo_update({"action": "add", "title": f"{FOLDER_RE.match(show)['name'] if FOLDER_RE.match(show) else show} "
+                                                f"{m.group(0).upper() if m else p.stem}",
+                     "note": f"bad episode deleted{': ' + why if why else ''} – re-rip it"})
+    _jf["pending"] = True
+    _shows["t"] = 0
+    return {"ok": True, "moved": moved, "errors": errors}
+
+
 def verify_fix_season(season_dir):
     """Apply every 'sounds like E..' suggestion in one season folder together."""
     d = safe_under(season_dir, TVSHOWS)
@@ -4663,6 +4693,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"task": verify_start(b.get("show") or None, bool(b.get("only_new")))})
             if p == "/api/verify/fix":
                 return self.send_json(verify_fix(b["path"], b["episode"]))
+            if p == "/api/library/delete":
+                return self.send_json(delete_episode(b["path"], b.get("redo", True), b.get("why", "")))
             if p == "/api/verify/fix-season":
                 return self.send_json(verify_fix_season(b["dir"]))
             if p == "/api/verify/renumber":
