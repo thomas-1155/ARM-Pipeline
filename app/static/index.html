@@ -1349,6 +1349,8 @@ async function history(v){
 
 /* ---------------- shows (episode checklist) ---------------- */
 let SH = null, SHF = "", VR = {shows:{}}, VRT = null;
+const SHX = new Set();   // shows opened up
+function shToggle(k){ SHX.has(k) ? SHX.delete(k) : SHX.add(k); shows($("#view")); }
 async function shows(v, force){
   if (!SH || force) {
     v.innerHTML = `<div class="card"><span class="spin"></span> Checking your TV library against TMDb…</div>`;
@@ -1364,12 +1366,38 @@ async function shows(v, force){
   const verdictMap = x => { const m = {}; vOf(x).forEach(r=>String(r.episode).split("-").forEach(e=>m[`${r.season}|${+e}`]=r)); return m; };
   const wrong = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="wrong").map(r=>({...r, show:x})));
   const list = SH.filter(x => !SHF || x.name.toLowerCase().includes(SHF.toLowerCase()));
-  const card = x => `<div class="show">
+  const ranges = a => { const out=[]; let st=null, pv=null; a.forEach(n=>{ if(st===null){st=pv=n;} else if(n===pv+1){pv=n;} else {out.push(st===pv?`${st}`:`${st}–${pv}`); st=pv=n;} }); if(st!==null) out.push(st===pv?`${st}`:`${st}–${pv}`); return out.join(", "); };
+  const brief = x => {
+    const rs = vOf(x), w = rs.filter(r=>r.verdict==="wrong").length, u = rs.filter(r=>r.verdict==="unsure").length, ok = rs.filter(r=>r.verdict==="ok").length;
+    const lib = x.seasons.reduce((t,se)=>t+se.library.length,0), pipe = x.seasons.reduce((t,se)=>t+se.pipeline.length,0);
+    const tot = x.seasons.reduce((t,se)=>t+(se.total||se.library.length+se.pipeline.length+se.missing.length),0);
+    const unchecked = Math.max(0, lib - rs.length);
+    const miss = x.seasons.filter(se=>se.missing.length).map(se=>`S${String(se.season).padStart(2,"0")}: E${ranges(se.missing)}`);
+    const level = w ? "err" : (x.gaps || u) ? "warn" : (unchecked ? "" : "ok");
+    const pill = w ? `<span class="pill err">${w} mislabelled</span>` : x.gaps ? `<span class="pill warn">${x.gaps} missing</span>` : u ? `<span class="pill warn">${u} to review</span>`
+      : unchecked ? `<span class="pill">${unchecked} unchecked</span>` : `<span class="pill ok">all good</span>`;
+    const lines = [
+      `${x.seasons.length} season${x.seasons.length>1?"s":""} · ${lib}${tot?` of ${tot}`:""} episodes in Jellyfin${pipe?` · ${pipe} encoding`:""}${x.not_started.length?` · season${x.not_started.length>1?"s":""} ${ranges(x.not_started)} not ripped`:""}`,
+      miss.length ? `<span style="color:var(--warn)">Missing ${esc(miss.slice(0,3).join(" · "))}${miss.length>3?" …":""}</span>` : "",
+      rs.length ? `<span style="color:${w?"var(--err)":ok?"var(--ok)":"var(--dim)"}">🔎 ${ok} confirmed${w?` · ${w} mislabelled`:""}${u?` · ${u} unsure`:""}${unchecked?` · ${unchecked} not checked yet`:""}</span>` : `<span class="muted">🔎 not checked yet</span>`,
+    ].filter(Boolean);
+    return {pill, lines, level};
+  };
+  const card = x => { const key = `${x.name}|${x.year}`, open = SHX.has(key), b = brief(x);
+    if (!open) return `<div class="show" style="cursor:pointer;align-items:center;${b.level==="err"?"border-color:rgba(240,100,106,.45)":""}" data-k="${esc(key)}" onclick="shToggle(this.dataset.k)">
+      ${x.poster ? `<img src="${esc(x.poster)}" alt="" style="width:48px">` : `<div class="phd" style="width:48px;font-size:20px">📺</div>`}
+      <div style="flex:1;min-width:0">
+        <div style="display:flex;align-items:center;gap:8px"><div style="flex:1;min-width:0;font-weight:700;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(x.name)} ${x.year?`<span class="muted" style="font-weight:500">(${esc(x.year)})</span>`:""}</div>${b.pill}</div>
+        ${b.lines.map(l=>`<div class="small muted" style="margin-top:2px">${l}</div>`).join("")}
+      </div><span class="muted" style="font-size:18px">›</span></div>`;
+    return cardFull(x, key); };
+  const cardFull = (x, key) => `<div class="show" style="grid-column:1/-1">
       ${x.poster ? `<img src="${esc(x.poster)}" alt="">` : `<div class="phd">📺</div>`}
       <div style="flex:1;min-width:0">
         <div style="display:flex;align-items:flex-start;gap:8px"><div style="flex:1;min-width:0"><div style="font-weight:700;font-size:16px">${esc(x.name)} ${x.year?`<span class="muted" style="font-weight:500">(${esc(x.year)})</span>`:""}</div>
           <div class="small muted">${x.complete ? "✔ complete" : x.gaps ? `${x.gaps} episode${x.gaps>1?"s":""} missing` : x.not_started.length ? "more seasons to rip" : x.tmdb_id ? "" : "couldn't check TMDb – counts may be incomplete"}${x.status && x.status!=="Ended" ? ` · ${esc(x.status.toLowerCase())}` : ""}</div></div>
-          ${x.complete ? `<span class="pill ok">complete</span>` : x.gaps ? `<span class="pill warn">gaps</span>` : ""}</div>
+          ${x.complete ? `<span class="pill ok">complete</span>` : x.gaps ? `<span class="pill warn">gaps</span>` : ""}
+          <button class="btn sm" data-k="${esc(key)}" onclick="shToggle(this.dataset.k)">Collapse ˄</button></div>
         ${(()=>{ const rs = vOf(x); if (!rs.length) return ""; const w = rs.filter(r=>r.verdict==="wrong").length, u = rs.filter(r=>r.verdict==="unsure").length;
           const why = {}; rs.filter(r=>r.verdict==="unsure").forEach(r=>{ const k=String(r.detail).replace(/\(.*?\)|\d+%|E\d+/g,"").trim(); why[k]=(why[k]||0)+1; });
           const top = Object.entries(why).sort((a,b)=>b[1]-a[1])[0];
