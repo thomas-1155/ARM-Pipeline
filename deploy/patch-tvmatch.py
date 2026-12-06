@@ -65,6 +65,37 @@ NEW_OUT = '''    leftovers = []
 '''
 
 
+SPLIT = '''    # PLAYALL-SPLIT: an episode that's only inside a play-all (its own title wasn't on the disc) gets cut out
+    # by chapter and sent back through the organiser as a new folder
+    for pa in playalls:
+        try:
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "chapter=start_time,end_time", "-of", "csv=p=0", str(pa)],
+                                 capture_output=True, text=True, timeout=120).stdout
+            chaps = [tuple(float(x) for x in l.split(",")[:2]) for l in out.strip().splitlines() if l.count(",") >= 1]
+        except Exception:
+            chaps = []
+        known = [v for v in lens.values() if v > 0]
+        missing = [(a, b) for a, b in chaps if b - a >= 600 and not any(abs((b - a) - k) <= 8 for k in known)]
+        if not chaps or not missing or len(missing) == len(chaps):
+            continue          # chapters aren't one-per-episode here: leave it for a human
+        y = re.search(r"\\((\\d{4})\\)", folder.name)
+        stem = re.sub(r"\\s*\\(\\d{4}\\).*$", "", folder.name).strip()
+        newdir = folder.parent / (f"{stem} from play all ({y.group(1)})" if y else f"{stem} from play all")
+        newdir.mkdir(exist_ok=True)
+        cut = 0
+        for i, (a, b) in enumerate(missing, 1):
+            tmp = newdir / f".part_{i:02d}.mkv"
+            r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(a), "-i", str(pa), "-map", "0", "-c", "copy",
+                                "-t", str(b - a), "-map_chapters", "-1", str(tmp)], capture_output=True, timeout=3600)
+            if r.returncode == 0 and tmp.exists():
+                tmp.rename(newdir / f"part_{i:02d}.mkv")
+                cut += 1
+            else:
+                tmp.unlink(missing_ok=True)
+        log(f"PLAYALL  {cut} episode(s) only found inside {pa.name} - cut out into '{newdir.name}' for matching")
+'''
+
+
 def main():
     p = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / "scripts/tvmatch.py")
     s = orig = p.read_text()
@@ -84,6 +115,15 @@ def main():
         assert OLD_OUT in s, "match loop not found"
         s = s.replace(OLD_OUT, NEW_OUT)
         done.append("long titles can't be named as an episode")
+    if "PLAYALL-SPLIT" not in s and "PLAYALL-GUARD" in s:
+        a1 = "    for f in mkvs:\n        if len(mkvs) >= 3"
+        a2 = "            safe_move(f, aside)\n"
+        a3 = "    log(f\"DONE     {show_dir} season {season}\")"
+        assert a1 in s and a2 in s and a3 in s, "split anchors not found"
+        s = s.replace(a1, "    playalls = []\n" + a1, 1)
+        s = s.replace(a2, "            playalls.append(safe_move(f, aside))\n", 1)
+        s = s.replace(a3, SPLIT + a3, 1)
+        done.append("episodes only inside a play-all get cut out and matched")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:
