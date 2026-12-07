@@ -2503,6 +2503,16 @@ def _tv_meta(name, year):
     return data
 
 
+# every folder name Jellyfin treats as extras (any capitalisation)
+JF_EXTRA_DIRS = {"extras", "specials", "other", "behind the scenes", "deleted scenes", "featurettes", "interviews",
+                 "scenes", "shorts", "trailers", "clips", "samples", "backdrops", "theme-music"}
+
+
+def _is_extras_dir(name):
+    n = name.lower()
+    return n in JF_EXTRA_DIRS or n in {v.lower() for v in EXTRA_CATS.values()}
+
+
 def _scan_eps(root, where, shows):
     if not root.exists():
         return
@@ -2515,7 +2525,7 @@ def _scan_eps(root, where, shows):
         for f in sd.rglob("*"):
             if f.suffix.lower() not in VIDEO_EXT or "/_trash/" in str(f):
                 continue
-            if any(part in EXTRA_CATS.values() or part.lower() in ("extras", "specials") for part in f.relative_to(sd).parts[:-1]):
+            if any(_is_extras_dir(part) for part in f.relative_to(sd).parts[:-1]):
                 continue
             e = EP_RE.search(f.name)
             if not e:
@@ -2795,7 +2805,7 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1, full=False):
     for f in show_dir.rglob("*"):
         if f.suffix.lower() not in VIDEO_EXT or "/_trash/" in str(f):
             continue
-        if any(p in EXTRA_CATS.values() or p.lower() in ("extras", "specials", "other") for p in f.relative_to(show_dir).parts[:-1]):
+        if any(_is_extras_dir(p) for p in f.relative_to(show_dir).parts[:-1]):
             continue
         if EP_RE.search(f.name):
             files.append(f)
