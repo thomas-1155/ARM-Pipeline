@@ -1626,6 +1626,7 @@ async function settingsView(v){
     <div class="card"><h2>Episode check</h2>
       ${tog("verify_nightly","Check TV episodes every night","Works through every episode that isn't confirmed yet (new ones, and retries of ones it couldn't decide) and messages you only if one looks mislabelled")}
       ${num("verify_hour","At","h")}
+      ${tog("split_two_parters","Split two-part episodes","A two-part episode ripped as one title is cut into its two episodes at the chapter where part 1 ends. Off (or no clear chapter): it's named S08E23-E24 instead")}
     </div>
     <div class="card"><h2>Library tidy-up</h2>
       ${tog("tidy_library","Rename dashed movie folders in the library")}

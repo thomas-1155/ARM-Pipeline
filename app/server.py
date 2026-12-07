@@ -1651,7 +1651,7 @@ DEFAULTS = {
     "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
-    "auto_tv_ident": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
+    "auto_tv_ident": True, "split_two_parters": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
     "disk_scratch_warn_gb": 100, "disk_nas_warn_pct": 90, "notify_disk": True,
     "cpu_temp_warn_c": 90, "notify_temp": True,
     "trash_days": 7,
@@ -2958,6 +2958,84 @@ class ShowRefs:
         return (src, self._read(src)) if src else (None, None)
 
 
+def _chapters(path):
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "chapter=start_time", "-of", "csv=p=0", str(path)],
+                             capture_output=True, text=True, timeout=60).stdout
+        return [float(x) for x in out.split() if x.strip()]
+    except Exception:
+        return []
+
+
+def split_two_parter(f, se, a, b, dur, show_name, show_dir):
+    """Cut a two-part episode into its two episodes at the chapter where part 1 ends.
+    Part 1's end is estimated from its subtitles (last line) and from part 2's length (its subtitles, counted back
+    from the end); the cut goes on the chapter mark closest to that. No suitable chapter = don't cut."""
+    s1, s2 = find_cached_sub(show_name, se, a), find_cached_sub(show_name, se, b)
+    if not s1 or not s2:
+        return None
+    try:
+        l1 = srt_parse(Path(s1).read_text("utf-8", "replace"))
+        l2 = srt_parse(Path(s2).read_text("utf-8", "replace"))
+    except OSError:
+        return None
+    if not l1 or not l2:
+        return None
+    est1 = l1[-1]["e"] + 30                 # part 1's last line, plus a little for its end credits
+    est2 = dur - (l2[-1]["e"] - l2[0]["s"]) - 60   # where part 2's dialogue would have to start, minus its opening
+    est = (est1 + est2) / 2 if abs(est1 - est2) < 240 else est1
+    chaps = [c for c in _chapters(f) if 0.3 * dur < c < 0.7 * dur]
+    near = [c for c in chaps if abs(c - est) <= 240]
+    if not near:
+        jlog("two-parter", f.name, f"no chapter near {round(est)}s (chapters {[round(c) for c in chaps]}) – keeping it whole")
+        return None
+    cut = min(near, key=lambda c: abs(c - est))
+    tag = EP_RE.search(f.name).group(0)
+    outs = []
+    for n, (start, length) in ((a, (0, cut)), (b, (cut, dur - cut))):
+        dst = f.with_name(f.name.replace(tag, f"S{se:02d}E{n:02d}", 1))
+        if dst.exists() and dst != f:
+            return None
+        tmp = dst.with_name("." + dst.name + ".part")
+        cmd = ["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", str(f), "-map", "0", "-c", "copy",
+               "-t", str(length), "-map_chapters", "-1", "-f", "matroska", str(tmp)]
+        r = subprocess.run(cmd, capture_output=True, timeout=3600)
+        if r.returncode != 0 or not tmp.exists():
+            tmp.unlink(missing_ok=True)
+            for _, t2 in outs:
+                t2.unlink(missing_ok=True)
+            jlog("two-parter cut failed", f.name, r.stderr[-300:])
+            return None
+        outs.append((dst, tmp))
+    # the original (and its subtitles, which cover both parts) go to the library trash first - part 1 may reuse its name
+    group = [f] + [g for g in f.parent.iterdir() if g != f and g.name.startswith(f.stem + ".")]
+    moved, errs = move_to_trash([str(g) for g in group])
+    if f.exists():
+        for _, tmp in outs:
+            tmp.unlink(missing_ok=True)
+        jlog("two-parter: couldn't move the original to trash", f.name, errs)
+        return None
+    for dst, tmp in outs:
+        os.rename(tmp, dst)
+    chown_tree(f.parent)
+    record("renamed", f"{show_dir.name}/{f.parent.name}/{outs[0][0].name} + {outs[1][0].name}",
+           f"split two-part episode {f.name} at {hms_s(cut)}")
+    _jf["pending"] = True
+    con = verify_db()
+    con.execute("DELETE FROM verify WHERE path=?", (str(f),))
+    for (dst, _), n in zip(outs, (a, b)):
+        _save_verify(con, dst, show_dir.name, se, [(se, n)], "ok", (se, n), 1, 1,
+                     f"split from the two-part {tag} at {hms_s(cut)}")
+    con.commit()
+    con.close()
+    return outs[0][0], (se, [(se, a)], "ok", (se, a), 1, 1, f"split from the two-part {tag} at {hms_s(cut)}", {})
+
+
+def hms_s(t):
+    t = int(t)
+    return f"{t // 3600}:{t % 3600 // 60:02d}:{t % 60:02d}"
+
+
 def check_double(f, se, label, dur, refs, labelled, show_dir):
     """Listen to each half separately. If the halves are two neighbouring episodes and the file is named as one
     of them, rename it to the multi-episode form Jellyfin understands (S08E23-E24). Returns (path, result row)."""
@@ -2983,6 +3061,10 @@ def check_double(f, se, label, dur, refs, labelled, show_dir):
                    f"holds E{lo[1]:02d} and E{hi[1]:02d}, but E{other[1]:02d} is also its own file – one of them is a duplicate", s1)
     if str(f) in {_tdarr_to_local(b) for b in busy_paths()}:
         return None
+    if setting("split_two_parters"):
+        res = split_two_parter(f, se, lo[1], hi[1], dur, refs.name, show_dir)
+        if res:
+            return res
     tag = EP_RE.search(f.name).group(0)
     new_tag = f"S{se:02d}E{lo[1]:02d}-E{hi[1]:02d}"
     moves = [(g, g.with_name(g.name.replace(tag, new_tag, 1))) for g in f.parent.iterdir() if g.name.startswith(f.stem)]
@@ -3057,7 +3139,7 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1, full=False):
         VERIFY["last_error"] = None
         dur = probe(str(f))["duration"] or 0
         med = season_len(se)
-        if not is_green and len(label) == 1 and med and dur >= 1.6 * med:
+        if (not is_green or full) and len(label) == 1 and med and dur >= 1.6 * med:
             # twice as long as its season's episodes: maybe a two-part episode ripped as one title (e.g. S08E23 + E24)
             res = check_double(f, se, label, dur, refs, labelled, show_dir)
             if res:
