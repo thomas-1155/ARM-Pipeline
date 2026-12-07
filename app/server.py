@@ -2170,7 +2170,7 @@ def make_extra(cid, cat="featurettes"):
     return start_task("extras", f"make extra: {src.name}", job)
 
 
-def unidentified_to_movie(folder, title, year):
+def unidentified_to_movie(folder, title, year, replace=False):
     """ARM couldn't name a disc: name it and hand the main title to Tdarr like any other movie."""
     src = safe_under(folder, UNIDENT)
     if not src.is_dir() or src == UNIDENT.resolve():
@@ -2182,8 +2182,10 @@ def unidentified_to_movie(folder, title, year):
     if not vids:
         raise ValueError("no video in that folder")
     name = f"{title} ({year})"
-    if (DONE_MOV / name).exists() or library_match(title, year):
-        raise ValueError(f"{name} already exists (waiting for Tdarr or in your library)")
+    if (DONE_MOV / name).exists():
+        raise ValueError(f"{name} is already waiting for Tdarr")
+    if library_match(title, year) and not (replace or redo_match(title)):
+        raise FileExistsError(f"{name} is already in your library – if this is a re-rip, confirm to send it anyway")
     stage = STAGING / uuid.uuid4().hex[:8] / name
     stage.mkdir(parents=True)
     os.rename(vids[-1], stage / f"{name}.mkv")   # biggest title = the movie (same SSD, instant)
@@ -2193,7 +2195,7 @@ def unidentified_to_movie(folder, title, year):
     rest = [v.name for v in vids[:-1]]
     if not any(f.is_file() for f in src.rglob("*")):
         shutil.rmtree(src, ignore_errors=True)
-    record("ripped", name, "named by hand from unidentified")
+    record("ripped", name, "named by hand from unidentified" + (" (re-rip – old copy still in the library until Cleanup)" if library_match(title, year) else ""))
     tidy_note(f"{name}: sent to Tdarr from unidentified" + (f" ({len(rest)} other title(s) left behind)" if rest else ""))
     return {"ok": True, "name": name, "left": rest}
 

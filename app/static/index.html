@@ -1233,7 +1233,13 @@ async function fbToMovie(i){
   const guess = e.name.replace(/[_.]+/g," ").replace(/\s*\(\d{4}\).*/,"").replace(/\b(us|uk|bd|bluray|disc\s*\d)\b/ig,"").trim();
   const title = prompt("Movie title (as on TMDb):", guess); if (!title) return;
   const ym = e.name.match(/\((\d{4})\)/), year = prompt("Year:", ym ? ym[1] : ""); if (!year) return;
-  try { const r = await api("/api/files/to-movie",{body:{path:e.path, title, year}});
+  try { let r;
+        try { r = await api("/api/files/to-movie",{body:{path:e.path, title, year}}); }
+        catch(err){
+          if (!/already in your library/.test(err.message)) throw err;
+          if (!confirm(`${title} (${year}) is already in your library.\n\nIs this a re-rip to replace it? It'll be encoded like any movie; once the new one is in, Cleanup offers to bin the old copy (after checking the new one plays and is full length).`)) return;
+          r = await api("/api/files/to-movie",{body:{path:e.path, title, year, replace:true}});
+        }
         toast(`🎬 ${esc(r.name)} is on its way to Tdarr` + (r.left.length?`<br><span class="muted">${r.left.length} other title(s) left in the folder</span>`:""), 7000);
         if (i < 0 && !r.left.length) FB.path = FB.path.split("/").slice(0,-1).join("/");
         files($("#view")); }
