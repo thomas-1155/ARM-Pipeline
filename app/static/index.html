@@ -301,7 +301,7 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
         <div class="subs" id="subs"><div class="empty" style="padding:10px">Pick an episode to see its subtitles.</div></div>
         <div style="display:flex;align-items:center;gap:8px;margin-top:8px">
           <span class="small muted">Offset</span>
-          <input type="range" id="offset" min="-300" max="300" step="0.5" value="0" oninput="offsetLbl.textContent=(+this.value).toFixed(1)+'s'">
+          <input type="range" id="offset" min="-10" max="5" step="0.1" value="0" oninput="offsetLbl.textContent=(+this.value).toFixed(1)+'s'">
           <span class="small mono" id="offsetLbl">0.0s</span>
         </div>
       </div>
@@ -1814,11 +1814,18 @@ async function pickEp(n, alignTo){
     const r = await api(`/api/subs?tmdb=${FX.tmdb}&show=${encodeURIComponent(FX.showName)}&season=${+$("#fx-season").value}&episode=${n}`);
     FX.subs = r.lines; $("#subsrc").textContent = `· ${r.source} · ${r.lines.length} lines`;
     $("#subs").innerHTML = r.lines.map((l,i)=>`<div class="sub" id="sl${i}" onclick="syncTo(${i})"><span class="ts">${hms(l.s)}</span><span>${esc(l.t)}</span></div>`).join("");
-    if (alignTo != null) { $("#offset").value = (alignTo - curPos()).toFixed(1); $("#offsetLbl").textContent = (+$("#offset").value).toFixed(1)+"s"; }
+    if (alignTo != null) { setOff(0); restartAt(Math.max(0, alignTo - 2)); }   // jump the video to the line instead of a huge offset
     highlightSub(curPos(), true);
   } catch(e){ FX.subs=[]; $("#subs").innerHTML = `<div class="empty" style="padding:10px">${esc(e.message)}</div>`; }
 }
-function syncTo(i){ const off = FX.subs[i].s - curPos(); $("#offset").value = off.toFixed(1); $("#offsetLbl").textContent = off.toFixed(1)+"s"; highlightSub(curPos(), true); }
+const OFF_MIN = -10, OFF_MAX = 5;
+function setOff(v){ v = Math.max(OFF_MIN, Math.min(OFF_MAX, v)); $("#offset").value = v.toFixed(1); $("#offsetLbl").textContent = v.toFixed(1)+"s"; }
+function syncTo(i){
+  const off = FX.subs[i].s - curPos();
+  if (off >= OFF_MIN && off <= OFF_MAX) { setOff(off); highlightSub(curPos(), true); return; }
+  // too far for a nudge: move the video to that line instead (offset stays within -10…+5 s)
+  restartAt(Math.max(0, FX.subs[i].s - (+$("#offset").value)));
+}
 let lastSub = -1;
 function highlightSub(pos, force){
   if (!FX.subs.length) return;
