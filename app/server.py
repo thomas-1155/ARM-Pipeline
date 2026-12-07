@@ -2741,6 +2741,45 @@ class ShowRefs:
         return (src, self._read(src)) if src else (None, None)
 
 
+def check_double(f, se, label, dur, refs, labelled, show_dir):
+    """Listen to each half separately. If the halves are two neighbouring episodes and the file is named as one
+    of them, rename it to the multi-episode form Jellyfin understands (S08E23-E24). Returns (path, result row)."""
+    season_refs = refs.season(se)
+    if not season_refs:
+        return None
+    bits = transcribe_bits(f, dur, spots=(0.12, 0.32, 0.62, 0.84))
+    jlog("verify (long)", f.name, "heard:", " | ".join(x[:50] for x in bits))
+    s1, n1 = score_bits(bits[:2], season_refs)
+    s2, n2 = score_bits(bits[2:], season_refs)
+    if n1 < 12 or n2 < 12 or not s1 or not s2:
+        return None
+    b1, b2 = max(s1, key=s1.get), max(s2, key=s2.get)
+    if b1 == b2 or abs(b1[1] - b2[1]) != 1 or s1[b1] < 0.15 or s2[b2] < 0.15:
+        return None              # not two neighbouring episodes – judge it the normal way
+    lo, hi = sorted([b1, b2])
+    pair = [lo, hi]
+    if label[0] not in pair:
+        return f, (se, label, "wrong", lo, 0, s1[b1], f"holds two episodes, E{lo[1]:02d} and E{hi[1]:02d} – not E{label[0][1]:02d}", s1)
+    other = next((k for k in pair if k != label[0]), None)
+    if other in labelled and labelled[other] != f:
+        return f, (se, label, "unsure", other, s1[b1], s2[b2],
+                   f"holds E{lo[1]:02d} and E{hi[1]:02d}, but E{other[1]:02d} is also its own file – one of them is a duplicate", s1)
+    if str(f) in {_tdarr_to_local(b) for b in busy_paths()}:
+        return None
+    tag = EP_RE.search(f.name).group(0)
+    new_tag = f"S{se:02d}E{lo[1]:02d}-E{hi[1]:02d}"
+    moves = [(g, g.with_name(g.name.replace(tag, new_tag, 1))) for g in f.parent.iterdir() if g.name.startswith(f.stem)]
+    if any(b.exists() for _, b in moves):
+        return None
+    for a2, b2_ in moves:
+        os.rename(a2, b2_)
+    new_f = next(b2_ for a2, b2_ in moves if a2 == f)
+    record("renamed", f"{show_dir.name}/{f.parent.name}/{new_f.name}", f"was {f.name} – two-part episode")
+    _jf["pending"] = True
+    return new_f, (se, pair, "ok", label[0], min(s1[b1], s2[b2]), max(s1[b1], s2[b2]),
+                   f"two-part episode – first half is E{lo[1]:02d}, second half E{hi[1]:02d}; renamed to {new_tag}", {})
+
+
 def _save_verify(con, f, show, se, label, verdict, best, ls, bs, detail):
     con.execute("INSERT OR REPLACE INTO verify(path, show, season, episode, verdict, best, best_season, score, best_score, detail, ts, mtime) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -2776,6 +2815,14 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1, full=False):
     confirmed = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify WHERE verdict='ok'")}
     con.close()
     refs = ShowRefs(name, year, meta, labelled, task, fresh=full)
+    lens_cache = {}
+
+    def season_len(se):
+        """Typical episode length in this season (median of the files, in seconds)."""
+        if se not in lens_cache:
+            ds = sorted(d for g in files if _ep_of(g)[0] == se and (d := probe(str(g))["duration"] or 0) > 0)
+            lens_cache[se] = ds[len(ds) // 2] if len(ds) >= 3 else 0
+        return lens_cache[se]
     counts = {"ok": 0, "wrong": 0, "unsure": 0, "why": {}, "kept": 0}
     results = {}
     for k, f in enumerate(files, 1):
@@ -2791,7 +2838,18 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1, full=False):
         se = int(e.group(1)); a = int(e.group(2)); b = int(e.group(3)) if e.group(3) else a
         label = [(se, n) for n in range(a, max(a, b) + 1)]
         VERIFY["last_error"] = None
-        bits = transcribe_bits(f, probe(str(f))["duration"] or 0)
+        dur = probe(str(f))["duration"] or 0
+        med = season_len(se)
+        if not is_green and len(label) == 1 and med and dur >= 1.6 * med:
+            # twice as long as its season's episodes: maybe a two-part episode ripped as one title (e.g. S08E23 + E24)
+            res = check_double(f, se, label, dur, refs, labelled, show_dir)
+            if res:
+                new_f, row = res
+                results[new_f] = row
+                if new_f != f:
+                    labelled.update({k2: new_f for k2 in row[1]})
+                continue
+        bits = transcribe_bits(f, dur)
         jlog("verify", f.name, "heard:", " | ".join(x[:60] for x in bits))
         if is_green:
             # full re-scan of a confirmed episode: just make sure it still matches the subtitles already saved for it

@@ -103,11 +103,20 @@ SKIPPED = Path("/mnt/scratch/tvmatch/skipped")
 HISTORY_DB = Path("/mnt/scratch/pipeline-app/history.db")
 
 
+def _covers(name, season, episode):
+    """True if a file name is that episode, including two-part files like S08E23-E24."""
+    m = re.search(r"S(\\d{1,2})E(\\d{1,3})(?:-?E(\\d{1,3}))?", name, re.I)
+    if not m or int(m.group(1)) != season:
+        return False
+    a = int(m.group(2)); b = int(m.group(3)) if m.group(3) else a
+    return a <= episode <= b
+
+
 def library_has(show_dir, season, episode):
     """None = not in Jellyfin yet, "confirmed" = there and the episode check confirmed it, "exists" = there, unconfirmed."""
     sd = LIBRARY_TV / show_dir / f"Season {season:02d}"
     tag = f"S{season:02d}E{episode:02d}"
-    found = [f for f in (sd.iterdir() if sd.is_dir() else []) if tag in f.name.upper() and f.suffix.lower() in (".mkv", ".mp4", ".m4v")]
+    found = [f for f in (sd.iterdir() if sd.is_dir() else []) if f.suffix.lower() in (".mkv", ".mp4", ".m4v") and _covers(f.name, season, episode)]  # RANGE-AWARE
     if not found:
         return None
     try:
@@ -120,6 +129,9 @@ def library_has(show_dir, season, episode):
     return "confirmed" if ok else "exists"
 
 '''
+
+NEW_FOUND = """    found = [f for f in (sd.iterdir() if sd.is_dir() else []) if f.suffix.lower() in (".mkv", ".mp4", ".m4v") and _covers(f.name, season, episode)]  # RANGE-AWARE"""
+COVERS = HAVE[HAVE.index("def _covers("):HAVE.index("def library_has(")]
 
 SKIP = '''        # ALREADY-HAVE: don't encode an episode Jellyfin already has
         have = library_has(show_dir, int(m.group(1)), int(m.group(2))) if m else None
@@ -176,6 +188,13 @@ def main():
         i = s.index("\ndef safe_move(")
         s = s[:i] + HAVE.rstrip() + "\n" + s[i:]
         done.append("episodes Jellyfin already has (confirmed) aren't encoded again")
+    if "ALREADY-HAVE" in s and "RANGE-AWARE" not in s:
+        old = "    found = [f for f in (sd.iterdir() if sd.is_dir() else []) if tag in f.name.upper() and f.suffix.lower() in (\".mkv\", \".mp4\", \".m4v\")]"
+        assert old in s, "library_has line not found"
+        s = s.replace(old, NEW_FOUND, 1)
+        i = s.index("\ndef library_has(")
+        s = s[:i] + "\n" + COVERS.rstrip() + "\n" + s[i:]
+        done.append("two-part episodes (S08E23-E24) count as both when checking what Jellyfin has")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:
