@@ -724,6 +724,7 @@ function arm(v){
               ${cell("Titles", esc(j.no_of_titles))}
             </div>` : `<div class="d">${esc(j.video_type||"?")} · ${esc(j.disctype||"")} · ${esc(String(j.start_time||"").slice(0,16))}${j.job_length?" · "+esc(j.job_length):""}</div>`}
             ${j.errors?`<div class="small" style="color:var(--err);margin-top:6px">${esc(j.errors)}</div>`:""}
+            ${j.redo ? `<div class="alert info" style="margin-top:10px;cursor:default">🔁 Re-rip from your Redo list: <b>${esc(j.redo.title)}</b>${j.redo.note?` – ${esc(j.redo.note)}`:""}. Once the new encode is in, run Cleanup to bin the old copy.</div>` : ""}
             ${j.duplicate ? `<div class="alert warn" style="margin-top:10px;cursor:default">📀 Already in your library: <b>${esc(j.duplicate.folder)}</b> (${esc(j.duplicate.quality.join(", "))}). Abandon below if you don't need another copy – or use Extras mode to grab just the bonus features.</div>` : ""}
             ${j.extras ? `<div class="alert info" style="margin-top:10px;cursor:default">🎞 <b>Extras mode</b> – ${{armed:"every title on the disc will be ripped and parked for your review (nothing goes to Tdarr)",ripping:"ripping every title for review",review:"ready for review in the Extras tab",moving:"moving approved extras",done:"done",failed:"something went wrong – see the Extras tab",discarded:"discarded"}[j.extras]||esc(j.extras)}
               ${j.extras==="armed"&&st.includes("wait")?` <button class="btn sm" style="margin-left:8px" onclick="xDisarm(${j.job_id})">Cancel extras mode</button>`:""}</div>` : ""}

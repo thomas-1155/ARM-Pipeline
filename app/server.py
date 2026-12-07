@@ -3766,6 +3766,20 @@ REDO_SEED = [
 _redo_lock = threading.Lock()
 
 
+def redo_match(title):
+    """The open redo-list item this disc is for, if any (matched on the title's letters)."""
+    t = letters(re.sub(r"\(\d{4}\)", "", str(title or "")))
+    if len(t) < 3:
+        return None
+    for it in redo_load():
+        if it.get("done"):
+            continue
+        it_t = letters(re.sub(r"\b(4k|uhd|blu-?ray|dvd|disc \d+|season \d+|s\d+(e\d+)?)\b", "", it["title"].lower()))
+        if it_t and (it_t in t or t in it_t):
+            return {"id": it["id"], "title": it["title"], "note": it.get("note", "")}
+    return None
+
+
 def _redo_open():
     try:
         return sum(1 for x in redo_load() if not x.get("done"))
@@ -4208,6 +4222,9 @@ def check_duplicate(j):
     _W["dup_done"].add(j["job_id"])
     yr = str(j.get("year") or "")[:4]
     hit = library_match(j.get("title"), yr if yr.isdigit() else "")
+    if hit and redo_match(j.get("title")):
+        tidy_note(f"Re-rip from the redo list: {j.get('title')} (old copy: {hit['folder']})")
+        return
     if hit:
         j_q = "4K" if "uhd" in str(j.get("disctype") or "").lower() or "4k" in str(j.get("label") or "").lower() else ""
         tidy_note(f"Already in library: {hit['folder']} ({', '.join(hit['quality'])})")
@@ -4222,6 +4239,10 @@ def enrich_jobs(jobs):
             x = extras_get(j["job_id"])
             j["extras"] = x["state"] if x else None
             j["duplicate"] = duplicate_info(j) if j.get("active") and not x else None
+            if j["duplicate"]:
+                r = redo_match(j.get("title"))
+                if r:                       # it's on the redo list: you know you have it, that's the point
+                    j["duplicate"], j["redo"] = None, r
             j["precheck"] = PRECHECK.get(j["job_id"])
         except Exception:
             pass
