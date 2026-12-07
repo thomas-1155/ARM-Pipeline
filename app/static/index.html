@@ -1808,15 +1808,29 @@ async function bestGuess(season){
   } catch(e) {}
 }
 async function pickEp(n, alignTo){
+  if (FX.ep !== n) FX.subRank = 0;
   FX.ep = n; document.querySelectorAll(".ep").forEach(b=>b.classList.toggle("on", b.id==="ep"+n)); updateAssign();
   $("#subs").innerHTML = `<div class="empty" style="padding:10px"><span class="spin"></span> fetching subtitles…</div>`; $("#subsrc").textContent="";
   try {
     const r = await api(`/api/subs?tmdb=${FX.tmdb}&show=${encodeURIComponent(FX.showName)}&season=${+$("#fx-season").value}&episode=${n}`);
-    FX.subs = r.lines; $("#subsrc").textContent = `· ${r.source} · ${r.lines.length} lines`;
+    showSubs(r, alignTo);
+  } catch(e){ FX.subs=[]; $("#subs").innerHTML = `<div class="empty" style="padding:10px">${esc(e.message)}</div>`; }
+}
+function showSubs(r, alignTo){
+    FX.subs = r.lines;
+    $("#subsrc").innerHTML = `· ${esc(r.source)} · ${r.lines.length} lines · <a href="#" onclick="refetchSubs();return false" title="If these look like another episode's subtitles">↻ wrong subtitles?</a>`;
     $("#subs").innerHTML = r.lines.map((l,i)=>`<div class="sub" id="sl${i}" onclick="syncTo(${i})"><span class="ts">${hms(l.s)}</span><span>${esc(l.t)}</span></div>`).join("");
     if (alignTo != null) { setOff(0); restartAt(Math.max(0, alignTo - 2)); }   // jump the video to the line instead of a huge offset
     highlightSub(curPos(), true);
-  } catch(e){ FX.subs=[]; $("#subs").innerHTML = `<div class="empty" style="padding:10px">${esc(e.message)}</div>`; }
+}
+async function refetchSubs(){
+  if (!FX.ep) return;
+  FX.subRank = (FX.subRank || 0);
+  $("#subsrc").innerHTML = `· <span class="spin"></span> getting different subtitles from OpenSubtitles…`;
+  try {
+    const r = await api(`/api/subs/refetch?tmdb=${FX.tmdb}&show=${encodeURIComponent(FX.showName)}&season=${+$("#fx-season").value}&episode=${FX.ep}&rank=${FX.subRank}`);
+    FX.subRank += 1; showSubs(r); toast("↻ Swapped in different subtitles for this episode – the check will use these too");
+  } catch(e){ toast("❌ "+esc(e.message), 8000); pickEp(FX.ep); }
 }
 const OFF_MIN = -10, OFF_MAX = 5;
 function setOff(v){ v = Math.max(OFF_MIN, Math.min(OFF_MAX, v)); $("#offset").value = v.toFixed(1); $("#offsetLbl").textContent = v.toFixed(1)+"s"; }

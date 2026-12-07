@@ -1232,6 +1232,13 @@ def opensubs_fetch(tmdb_id, show, season, episode, dir_name=None, rank=0):
     cands = []
     for d in res.get("data", []):
         a = d.get("attributes", {})
+        fd = a.get("feature_details") or {}
+        if fd.get("episode_number") not in (None, int(episode)) or fd.get("season_number") not in (None, int(season)):
+            continue        # uploaded under the wrong episode
+        names = " ".join([str(a.get("release") or "")] + [str(f.get("file_name") or "") for f in a.get("files", [])])
+        tags = {(int(x), int(y)) for x, y in re.findall(r"S(\d{1,2})E(\d{1,3})", names, re.I)}
+        if tags and (int(season), int(episode)) not in tags:
+            continue        # its own name says it's a different episode
         for f in a.get("files", []):
             cands.append((a.get("download_count", 0), f.get("file_id"), a.get("release")))
     if not cands:
@@ -1367,6 +1374,71 @@ def subs_prefetch_watch():
         except Exception:
             continue
         threading.Thread(target=prefetch_season, args=(f.parent, req), daemon=True).start()
+
+
+def sub_trigrams(path):
+    try:
+        return _trigrams(_words(" ".join(x["t"] for x in srt_parse(Path(path).read_text("utf-8", "replace")))))
+    except OSError:
+        return set()
+
+
+def same_text(a, b):
+    """True when two subtitle files are (nearly) the same episode's dialogue."""
+    if not a or not b:
+        return False
+    return len(a & b) / max(1, min(len(a), len(b))) > 0.5
+
+
+def refetch_distinct(tmdb_id, show, season, episode, others, dir_name=None, start=0, tries=4):
+    """Download the episode's next-best subtitles until one isn't a copy of another episode's (others: {ep: trigrams}).
+    Saves it as the cached subtitle and returns its path (None if nothing better was found)."""
+    name = dir_name or clean_name(show)
+    dest = SUB_CACHE / name / f"{name} - S{int(season):02d}E{int(episode):02d}.srt"
+    for rank in range(start, start + tries):
+        try:
+            time.sleep(1.2)
+            src, _ = opensubs_fetch(tmdb_id, show, season, episode, dir_name=name, rank=rank)
+        except Exception as e:
+            jlog("refetch subs", show, season, episode, rank, e)
+            return None
+        tri = sub_trigrams(src)
+        clash = [ep for ep, t in others.items() if ep != int(episode) and same_text(tri, t)]
+        if not clash:
+            if Path(src) != dest:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dest)
+            # clear out other cached copies (e.g. the matcher's own folder) so this one is what gets used
+            for f in SUB_CACHE.rglob(f"*S{int(season):02d}E{int(episode):02d}*.srt"):
+                if f != dest and re.sub(r"[^a-z0-9]", "", show.lower()) in re.sub(r"[^a-z0-9]", "", (f.parent.name + f.name).lower()):
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+            jlog("subtitle replaced", show, f"S{int(season):02d}E{int(episode):02d}", "rank", rank)
+            return dest
+        jlog("subtitle candidate is a copy of", clash, "for", show, season, episode, "rank", rank)
+    return None
+
+
+def fix_duplicate_subs(tmdb_id, show, season, tris, dir_name=None):
+    """tris: {episode: trigrams} for a season. When two episodes have the same dialogue, one of them got the
+    other's subtitles. Try fresh subtitles for each in turn, keeping the first that differs from everything else
+    (the episode whose real subtitles all clash is the one that was right). Returns the replaced episodes."""
+    eps = sorted(e for e, t in tris.items() if t)
+    pairs = [(a, b) for i, a in enumerate(eps) for b in eps[i + 1:] if same_text(tris[a], tris[b])]
+    fixed = []
+    for a, b in pairs:
+        if not same_text(tris[a], tris[b]):
+            continue                      # already sorted out by an earlier pair
+        for e in (a, b):
+            others = {k: v for k, v in tris.items() if k != e}
+            new = refetch_distinct(tmdb_id, show, season, e, others, dir_name)
+            if new:
+                tris[e] = sub_trigrams(new)
+                fixed.append(e)
+                break
+    return fixed
 
 
 def get_subs(tmdb_id, show, season, episode):
@@ -2622,7 +2694,7 @@ def show_checklist(force=False):
         out.append({"name": sh["name"], "year": sh["year"], "poster": meta.get("poster"), "tmdb_id": meta.get("id"),
                     "status": meta.get("status"), "seasons": seasons, "not_started": others, "complete": complete,
                     "gaps": sum(len(x["missing"]) for x in seasons), "extras": sum(len(x["extra"]) for x in seasons), "unreadable": sh.get("unreadable", [])[:30]})
-    out.sort(key=lambda x: (x["complete"], x["name"].lower()))
+    out.sort(key=lambda x: re.sub(r"^(the|a|an)\s+", "", x["name"].lower()))
     _shows.update(t=now(), data=out)
     return out
 
@@ -2796,7 +2868,16 @@ class ShowRefs:
         return self.tri[key]
 
     def season(self, se):
-        return {(se, n): t for n in self.season_eps(se) if (t := self.get(se, n))}
+        out = {(se, n): t for n in self.season_eps(se) if (t := self.get(se, n))}
+        if self.tmdb_id and not VERIFY.get("quota_hit") and se not in getattr(self, "deduped", set()):
+            self.deduped = getattr(self, "deduped", set()) | {se}
+            tris = {n: t for (_, n), t in out.items()}
+            fixed = fix_duplicate_subs(self.tmdb_id, self.name, se, tris, clean_name(self.name))
+            for n in fixed:
+                self.tri[(se, n)] = out[(se, n)] = tris[n]
+            if fixed:
+                self.task["msg"] = f"{self.name} S{se:02d}: replaced copied subtitles for E{', E'.join(map(str, fixed))}"
+        return out
 
     def everything(self):
         out = {}
@@ -4850,6 +4931,23 @@ class H(BaseHTTPRequestHandler):
                                         "overview": e.get("overview")} for e in r.get("episodes", [])])
             if p == "/api/subs":
                 return self.send_json(get_subs(q["tmdb"], q["show"], q["season"], q["episode"]))
+            if p == "/api/subs/refetch":
+                t, sh, se, ep = q["tmdb"], q["show"], int(q["season"]), int(q["episode"])
+                others = {}
+                try:
+                    for e in tmdb(f"/tv/{int(t)}/season/{se}").get("episodes", []):
+                        n = e["episode_number"]
+                        f = find_cached_sub(sh, se, n)
+                        if f and n != ep:
+                            others[n] = sub_trigrams(f)
+                except Exception:
+                    pass
+                rank = int(q.get("rank", 0))
+                new = refetch_distinct(t, sh, se, ep, others, start=rank, tries=3)
+                if not new:
+                    raise RuntimeError("OpenSubtitles has no other subtitle for this episode that differs from the rest of the season")
+                return self.send_json({"source": "OpenSubtitles (replaced)", "file": str(new),
+                                       "lines": srt_parse(Path(new).read_text("utf-8", "replace"))})
             if p == "/api/tv/seasons":
                 d = tmdb(f"/tv/{int(q['tmdb'])}")
                 return self.send_json([{"season": x["season_number"], "episodes": x.get("episode_count") or 0}
