@@ -65,19 +65,26 @@ NEW_OUT = '''    leftovers = []
 '''
 
 
-SPLIT = '''    # PLAYALL-SPLIT: an episode that's only inside a play-all (its own title wasn't on the disc) gets cut out
-    # by chapter and sent back through the organiser as a new folder
+SPLIT = '''    # PLAYALL-SPLIT2: an episode that's only inside a play-all (its own title wasn't on the disc) gets cut out
+    # and sent back through the organiser. Episode boundaries come from the chapters that line up with the
+    # episodes that WERE ripped (in disc order); chapters that are just scene marks are skipped over.
     for pa in playalls:
         try:
-            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "chapter=start_time,end_time", "-of", "csv=p=0", str(pa)],
-                                 capture_output=True, text=True, timeout=120).stdout
-            chaps = [tuple(float(x) for x in l.split(",")[:2]) for l in out.strip().splitlines() if l.count(",") >= 1]
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "chapter=start_time:format=duration",
+                                  "-of", "default=nw=1:nk=1", str(pa)], capture_output=True, text=True, timeout=120).stdout.split()
+            nums = [float(x) for x in out]
+            total, starts = nums[-1], nums[:-1]
         except Exception:
-            chaps = []
-        known = [v for v in lens.values() if v > 0]
-        missing = [(a, b) for a, b in chaps if b - a >= 600 and not any(abs((b - a) - k) <= 8 for k in known)]
-        if not chaps or not missing or len(missing) == len(chaps):
-            continue          # chapters aren't one-per-episode here: leave it for a human
+            continue
+        known = [lens[f] for f in sorted(lens, key=lambda f: f.name) if lens.get(f, 0) > 0]
+        segs = playall_segments(starts, total, known)
+        missing = [(a, b) for a, b, matched in (segs or []) if not matched]
+        if not segs:
+            log(f"PLAYALL  {pa.name}: its chapters don't line up with the ripped episodes - left in unmatched for you")
+            continue
+        if not missing:
+            log(f"PLAYALL  {pa.name}: every episode in it was ripped on its own - nothing to cut")
+            continue
         y = re.search(r"\\((\\d{4})\\)", folder.name)
         stem = re.sub(r"\\s*\\(\\d{4}\\).*$", "", folder.name).strip()
         newdir = folder.parent / (f"{stem} from play all ({y.group(1)})" if y else f"{stem} from play all")
@@ -93,6 +100,67 @@ SPLIT = '''    # PLAYALL-SPLIT: an episode that's only inside a play-all (its ow
             else:
                 tmp.unlink(missing_ok=True)
         log(f"PLAYALL  {cut} episode(s) only found inside {pa.name} - cut out into '{newdir.name}' for matching")
+'''
+
+ALGO = '''
+def playall_segments(starts, end, known):
+    """Split a play-all into episodes using its chapter marks.
+    starts: chapter start times (s); end: total length; known: lengths of the episodes ripped as their own titles,
+    in disc order. Each known episode is used once, in order. Returns [(start, end, matched)] or None."""
+    known = [k for k in known if k > 0]
+    if not known:
+        return None
+    pts = sorted({0.0, float(end), *[float(c) for c in starts if 0 < c < end]})
+    s = sorted(known)
+    med = s[len(s) // 2]
+    lo, hi = 0.72 * med, 1.4 * med
+    n, K = len(pts), len(known)
+
+    def solve(rhythm):
+        best = {(0, 0): (0.0, None)}
+        for i in range(1, n):
+            for j in range(i):
+                L = pts[i] - pts[j]
+                if not (lo <= L <= hi):
+                    continue
+                pen = 0.0
+                if rhythm and 0 < j < n - 1:
+                    mp, mn = rhythm
+                    pen = abs((pts[j] - pts[j - 1]) - mp) + abs((pts[j + 1] - pts[j]) - mn)
+                for k in range(K + 1):
+                    cur = best.get((j, k))
+                    if cur is None:
+                        continue
+                    opts = [((j, k), (i, k), cur[0] - pen)]                       # a missing episode
+                    if k < K and abs(L - known[k]) <= 8:
+                        opts.append(((j, k), (i, k + 1), cur[0] + 1000 - pen))    # the next known episode
+                    for frm, to, sc in opts:
+                        if to not in best or sc > best[to][0]:
+                            best[to] = (sc, frm)
+        ends = [(best[(n - 1, k)][0], k) for k in range(K + 1) if (n - 1, k) in best]
+        if not ends:
+            return None
+        _, k = max(ends)
+        path, st = [], (n - 1, k)
+        while best[st][1] is not None:
+            frm = best[st][1]
+            path.append((frm[0], st[0], st[1] > frm[1]))
+            st = frm
+        return path[::-1]
+
+    first = solve(None)
+    if not first or not any(m for _, _, m in first):
+        return None                     # nothing lines up with a ripped episode: chapters aren't usable
+    gp, gn = [], []
+    for j, i, m in first:
+        if m:
+            for b in (j, i):
+                if 0 < b < n - 1:
+                    gp.append(pts[b] - pts[b - 1]); gn.append(pts[b + 1] - pts[b])
+    rhythm = (sorted(gp)[len(gp) // 2], sorted(gn)[len(gn) // 2]) if gp else None
+    path = (solve(rhythm) if rhythm else None) or first
+    return [(pts[j], pts[i], m) for j, i, m in path]
+
 '''
 
 
@@ -181,6 +249,14 @@ def main():
         s = s.replace(a2, "            playalls.append(safe_move(f, aside))\n", 1)
         s = s.replace(a3, SPLIT + a3, 1)
         done.append("episodes only inside a play-all get cut out and matched")
+    if "def playall_segments(" not in s and "def safe_move(" in s:
+        i = s.index("\ndef safe_move(")
+        s = s[:i] + ALGO.rstrip() + "\n" + s[i:]
+    if "PLAYALL-SPLIT" in s and "PLAYALL-SPLIT2" not in s:      # replace the first version (it cut scene chapters)
+        a = s.index("    # PLAYALL-SPLIT:")
+        b = s.index("    log(f\"DONE     {show_dir} season {season}\")", a)
+        s = s[:a] + SPLIT + s[b:]
+        done.append("play-all splitting follows the ripped episodes instead of every chapter")
     if "ALREADY-HAVE" not in s:
         anchor = "        if target and not target.exists():\n"
         assert anchor in s, "match-out anchor not found"
