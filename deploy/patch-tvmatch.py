@@ -96,6 +96,51 @@ SPLIT = '''    # PLAYALL-SPLIT: an episode that's only inside a play-all (its ow
 '''
 
 
+HAVE = '''
+
+LIBRARY_TV = Path("/mnt/media/TV Shows")
+SKIPPED = Path("/mnt/scratch/tvmatch/skipped")
+HISTORY_DB = Path("/mnt/scratch/pipeline-app/history.db")
+
+
+def library_has(show_dir, season, episode):
+    """None = not in Jellyfin yet, "confirmed" = there and the episode check confirmed it, "exists" = there, unconfirmed."""
+    sd = LIBRARY_TV / show_dir / f"Season {season:02d}"
+    tag = f"S{season:02d}E{episode:02d}"
+    found = [f for f in (sd.iterdir() if sd.is_dir() else []) if tag in f.name.upper() and f.suffix.lower() in (".mkv", ".mp4", ".m4v")]
+    if not found:
+        return None
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{HISTORY_DB}?mode=ro", uri=True, timeout=10)
+        ok = any(con.execute("SELECT 1 FROM verify WHERE path=? AND verdict='ok'", (str(f),)).fetchone() for f in found)
+        con.close()
+    except Exception:
+        ok = False
+    return "confirmed" if ok else "exists"
+
+'''
+
+SKIP = '''        # ALREADY-HAVE: don't encode an episode Jellyfin already has
+        have = library_has(show_dir, int(m.group(1)), int(m.group(2))) if m else None
+        if have == "confirmed":
+            skip_dir = SKIPPED / folder.name
+            skip_dir.mkdir(parents=True, exist_ok=True)
+            safe_move(f, skip_dir)
+            log(f"SKIPPED  {target.name}: already in Jellyfin and confirmed - not encoding it again")
+            continue
+        if have == "exists":
+            keep_dir = UNMATCHED / f"{show_dir} S{int(m.group(1)):02d} already in library"
+            keep_dir.mkdir(parents=True, exist_ok=True)
+            moved = safe_move(f, keep_dir)
+            nice = keep_dir / f"new rip - {target.name}"
+            if not nice.exists():
+                moved.rename(nice)
+            log(f"HAVE     {target.name}: Jellyfin already has it (not confirmed yet) - put in unmatched for you to compare")
+            continue
+'''
+
+
 def main():
     p = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / "scripts/tvmatch.py")
     s = orig = p.read_text()
@@ -124,6 +169,13 @@ def main():
         s = s.replace(a2, "            playalls.append(safe_move(f, aside))\n", 1)
         s = s.replace(a3, SPLIT + a3, 1)
         done.append("episodes only inside a play-all get cut out and matched")
+    if "ALREADY-HAVE" not in s:
+        anchor = "        if target and not target.exists():\n"
+        assert anchor in s, "match-out anchor not found"
+        s = s.replace(anchor, SKIP + anchor, 1)
+        i = s.index("\ndef safe_move(")
+        s = s[:i] + HAVE.rstrip() + "\n" + s[i:]
+        done.append("episodes Jellyfin already has (confirmed) aren't encoded again")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:

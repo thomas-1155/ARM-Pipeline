@@ -2158,8 +2158,17 @@ def trash_list():
     return sorted(out, key=lambda x: x["name"].split(" · ")[-1], reverse=True)
 
 
+SKIPPED_TV = Path("/mnt/scratch/tvmatch/skipped")
+
+
 def empty_trash(older_than_days=None):
     n = 0
+    # re-ripped episodes the organiser didn't encode (Jellyfin already had them confirmed)
+    if SKIPPED_TV.exists():
+        for d in SKIPPED_TV.iterdir():
+            if d.is_dir() and (older_than_days is None or now() - d.stat().st_mtime > older_than_days * 86400):
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
     for root in trash_roots():
         for d in root.iterdir():
             if not d.is_dir():
@@ -2187,6 +2196,7 @@ FILE_ROOTS = {  # key: (label, path, note) - Ripper SSD only; the NAS holds fini
     "tvready": ("TV for Tdarr", READY, "Ripper SSD · matched episodes"),
     "unmatched": ("Unmatched", UNMATCHED, "Ripper SSD · episodes that need you"),
     "raw": ("Raw rips", RAW, "Ripper SSD · ARM's folder while a disc rips"),
+    "skipped": ("Already had", SKIPPED_TV, "Ripper SSD · re-ripped episodes Jellyfin already had – auto-deleted"),
     "trash": ("Trash", SCRATCH_MEDIA / TRASH_NAME, "Ripper SSD · deleted items, kept a few days"),
 }
 _dirsize = {}
