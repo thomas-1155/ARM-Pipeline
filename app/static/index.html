@@ -1413,7 +1413,23 @@ async function history(v){
 }
 
 /* ---------------- shows (episode checklist) ---------------- */
-let SH = null, SHF = "", VR = {shows:{}}, VRT = null;
+let SH = null, SHF = "", VR = {shows:{}}, VRT = null, CH = {changes:[], autofix:null};
+function changesCard(){
+  const a = CH.autofix, ch = CH.changes || [];
+  if (!a && !ch.length) return "";
+  const runs = {}; ch.forEach(c=>(runs[c.run] ||= []).push(c));
+  return `<details class="card" ${a && a.phase!=="done" ? "open" : ""}><summary style="cursor:pointer"><b>🧾 Changes</b> <span class="small muted">${ch.filter(c=>!c.reverted).length} rename(s) that can be undone${a?` · overnight auto-fix: ${esc(a.phase)}`:""}</span></summary>
+    ${a ? `<div class="small" style="margin:8px 0">${a.phase==="done" ? `🌙 Overnight auto-fix finished ${ago(a.finished)}: moved <b>${a.moved||0}</b> file(s), left ${(a.skipped_list||[]).length} for you; after the second check <b>${a.still_wrong??"?"}</b> still look wrong.`
+        : `🌙 Overnight auto-fix running – <b>${esc(a.phase)}</b> (first check → fixing → second check).`}</div>
+      ${(a.skipped_list||[]).length ? `<details><summary class="small muted">Not moved (${a.skipped_list.length})</summary><div class="small mono muted">${a.skipped_list.map(esc).join("<br>")}</div></details>` : ""}` : ""}
+    ${Object.entries(runs).map(([run, cs])=>`<div class="sec-title" style="margin-top:12px">${run.startsWith("autofix")?"🌙 "+esc(run.replace("autofix-","auto-fix ")):"✋ by you"}
+        ${cs.some(c=>!c.reverted) ? `<button class="btn sm" style="margin-left:auto;text-transform:none;letter-spacing:0" data-r="${esc(run)}" onclick="undoRun(this.dataset.r)">↶ Undo all ${cs.filter(c=>!c.reverted).length}</button>` : ""}</div>
+      ${cs.map(c=>`<div class="row"><div class="main"><div class="t" style="white-space:normal;${c.reverted?"text-decoration:line-through;opacity:.6":""}">${esc(c.show)} – ${esc(c.note)}</div><div class="d">${ago(c.ts)} · ${c.files} file(s)${c.reverted?" · undone":""}</div></div>
+        ${c.reverted ? "" : `<button class="btn sm" onclick="undoChange(${c.id})">↶ Undo</button>`}</div>`).join("")}`).join("")}
+  </details>`;
+}
+async function undoChange(id){ if(!confirm("Undo this rename?")) return; try{ const r = await api("/api/changes/undo",{body:{ids:[id]}}); toast(r.problems.length?"⚠ "+r.problems.map(esc).join("<br>"):"↶ Undone"); shows($("#view"), true); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function undoRun(run){ if(!confirm("Undo every rename from this run?")) return; try{ const r = await api("/api/changes/undo",{body:{run}}); toast(`↶ Undid ${r.undone.length} change(s)` + (r.problems.length?"<br>⚠ "+r.problems.map(esc).join("<br>"):""), 9000); shows($("#view"), true); }catch(e){ toast("❌ "+esc(e.message)); } }
 const SHX = new Set();   // shows opened up
 function shToggle(k){ SHX.has(k) ? SHX.delete(k) : SHX.add(k); shows($("#view")); }
 async function shows(v, force){
@@ -1423,6 +1439,7 @@ async function shows(v, force){
     if (tab!=="shows") return;
   }
   try { VR = await api("/api/verify"); } catch(e){}
+  try { CH = await api("/api/changes"); } catch(e){}
   if (tab!=="shows") return;
   clearTimeout(VRT); if (VR.running) VRT = setTimeout(()=>{ if (tab==="shows") shows($("#view")); }, 8000);
   const vtask = (S?.tasks||[]).find(t=>t.id===VR.task);
@@ -1503,6 +1520,7 @@ async function shows(v, force){
         return Object.entries(by).filter(([d,rs])=>rs.length>1).map(([d,rs])=>`<button class="btn primary" style="width:100%;margin-top:10px" data-d="${esc(d)}" onclick="verifyFixSeason(this.dataset.d, ${rs.length})">✨ Fix all ${rs.length} in ${esc(d.split("/").slice(-2).join(" – "))} at once</button>`).join(""); })()}
       <div class="small muted" style="margin-top:6px">When episodes are shuffled in a loop (15→16, 16→17, 17→15), use <b>Fix all</b> – it renames them together so every one lands right.
         “Make it” renames the file (and its subtitles) on the NAS. If that episode number is already taken, the two files swap names – usually they were simply swapped. Not sure? Play it from Files first.</div></div>` : ""}
+    ${changesCard()}
     ${!VR.running ? `<div class="small muted" style="margin:-4px 2px 10px">🌙 ${VR.nightly ? `Episode check runs by itself every night at ${VR.hour}:00 – it works through everything not confirmed yet and retries ones it couldn't decide` : `Nightly episode check is off (System → Settings)`}${VR.last_run?` · last checked ${ago(VR.last_run)}`:""}</div>` : ""}
     ${(()=>{ const un = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="unsure"));
       return un.length ? `<details class="card"><summary class="small" style="color:var(--warn)">⚠ ${un.length} episode(s) the check couldn't decide – review them yourself</summary>

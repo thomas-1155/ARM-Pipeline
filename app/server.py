@@ -3181,7 +3181,7 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1, full=False):
     # "done" = settled answers. Unsure results caused by a failure (couldn't listen / no subtitles) or older than a
     # week get another go, so the nightly run keeps working through the whole library by itself.
     done = {r[0]: r[1] for r in con.execute(
-        "SELECT path, mtime FROM verify WHERE verdict!='unsure' OR (ts > ? AND detail NOT LIKE 'couldn%' AND detail NOT LIKE 'no subtitles%')",
+        "SELECT path, mtime FROM verify WHERE verdict!='unsure' OR (ts > ? AND detail NOT LIKE 'couldn%' AND detail NOT LIKE 'no subtitles%' AND detail NOT LIKE 'moved automatically%')",
         (now() - 7 * 86400,))}
     confirmed = {r[0]: r[1] for r in con.execute("SELECT path, mtime FROM verify WHERE verdict='ok'")}
     con.close()
@@ -3281,6 +3281,199 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1, full=False):
     return counts
 
 
+def changes_db():
+    con = hist_db()
+    con.execute("""CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT, ts REAL, show TEXT,
+                   note TEXT, pairs TEXT, reverted REAL)""")
+    return con
+
+
+def journal_change(run, show, note, pairs):
+    """Remember every rename (old path → new path) so it can be undone later."""
+    if not pairs:
+        return
+    con = changes_db()
+    con.execute("INSERT INTO changes(run, ts, show, note, pairs) VALUES(?,?,?,?,?)", (run, now(), show, note, json.dumps(pairs)))
+    con.commit()
+    con.close()
+
+
+def changes_list(limit=300):
+    con = changes_db()
+    rows = con.execute("SELECT id, run, ts, show, note, pairs, reverted FROM changes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    con.close()
+    return [{"id": i, "run": r, "ts": t, "show": sh, "note": n, "files": len(json.loads(p)), "reverted": rv} for i, r, t, sh, n, p, rv in rows]
+
+
+def revert_changes(ids):
+    """Undo renames, newest first. Everything is parked under temporary names before going back, so swaps and
+    loops undo cleanly. A file that has moved on since (or whose old name is taken) is reported and left alone."""
+    con = changes_db()
+    rows = [con.execute("SELECT id, pairs, reverted FROM changes WHERE id=?", (int(i),)).fetchone() for i in ids]
+    rows = sorted([r for r in rows if r and not r[2]], key=lambda r: -r[0])
+    done, problems = [], []
+    for cid, pairs, _ in rows:
+        pairs = [(Path(a), Path(b)) for a, b in json.loads(pairs)]
+        missing = [b.name for a, b in pairs if not b.exists()]
+        if missing:
+            problems.append(f"#{cid}: {', '.join(missing[:3])} isn't where it was put any more")
+            continue
+        parked = []
+        for a, b in pairs:
+            t = b.with_name(".undo-" + b.name)
+            os.rename(b, t)
+            parked.append((t, a))
+        clash = [a.name for _, a in parked if a.exists()]
+        if clash:
+            for t, a in parked:          # put everything back as it was
+                os.rename(t, Path(str(t).replace(".undo-", "", 1)))
+            problems.append(f"#{cid}: {', '.join(clash[:3])} exists again – undo the later change first")
+            continue
+        for t, a in parked:
+            a.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(t, a)
+        con.execute("UPDATE changes SET reverted=? WHERE id=?", (now(), cid))
+        for a, b in pairs:      # same database file: use the same connection (a second one would wait on our lock)
+            con.execute("DELETE FROM verify WHERE path IN (?, ?)", (str(a), str(b)))
+        con.commit()
+        for a, b in pairs:
+            if b.parent != a.parent:
+                try:
+                    b.parent.rmdir()        # an emptied season folder
+                except OSError:
+                    pass
+        done.append(cid)
+    con.commit()
+    con.close()
+    for cid in done:
+        record("renamed", f"undid change #{cid}", "")
+    _jf["pending"] = True
+    _shows["t"] = 0
+    return {"undone": done, "problems": problems}
+
+
+def revert_run(run):
+    con = changes_db()
+    ids = [r[0] for r in con.execute("SELECT id FROM changes WHERE run=? AND reverted IS NULL", (run,))]
+    con.close()
+    return revert_changes(ids)
+
+
+AUTOFIX = {"state": None}
+AUTOFIX_FILE = Path("/mnt/scratch/pipeline-app/autofix.json")
+
+
+def _autofix_conf(ls, bs):
+    """How clearly the best match beats the file's own label (0..1)."""
+    return (bs - ls) / bs if bs > 0 else 0.0
+
+
+def autofix_moves(run, task, threshold=0.75):
+    """Apply every 'wrong' result whose best match is a clear winner. Same-season fixes for one folder are applied
+    together (so loops like 15→16→17→15 land right); each file is moved at most once per run."""
+    con = verify_db()
+    rows = con.execute("SELECT path, season, best, best_season, score, best_score FROM verify WHERE verdict='wrong'").fetchall()
+    con.close()
+    by_folder, cross, moved, skipped = {}, [], [], []
+    for path, se, best, bse, ls, bs in rows:
+        p = Path(path)
+        if not p.exists() or not best or bs < 0.15:
+            continue
+        conf = _autofix_conf(ls or 0, bs or 0)
+        if conf < threshold:
+            skipped.append(f"{p.name}: only {round(conf * 100)}% sure")
+            continue
+        if bse is not None and bse != se:
+            cross.append((p, bse, best))
+        else:
+            by_folder.setdefault(p.parent, {})[str(p)] = (best, bs)
+    for folder, plan in by_folder.items():
+        # two files wanting the same number: keep the stronger claim, leave the other for you
+        want = {}
+        for path, (ep, bs) in plan.items():
+            if ep not in want or bs > want[ep][1]:
+                want[ep] = (path, bs)
+        final = {path: ep for ep, (path, _) in want.items()}
+        for path in set(plan) - set(final):
+            skipped.append(f"{Path(path).name}: another file has the stronger claim on E{plan[path][0]:02d}")
+        try:
+            task["msg"] = f"renumbering {folder.parent.name} / {folder.name}"
+            res = renumber_episodes(final, journal=run)
+            moved += [f"{folder.parent.name}: {r['from']} → {r['to']}" for r in res]
+            _mark_recheck([folder / r["to"] for r in res])
+        except Exception as e:
+            skipped.append(f"{folder.parent.name}/{folder.name}: {e}")
+    for p, bse, best in cross:
+        try:
+            r = move_to_season(p, bse, best, journal=run)
+            moved.append(f"{p.parent.parent.name}: {p.name} → Season {bse:02d}")
+            _mark_recheck([Path(r["path"])])
+        except Exception as e:
+            skipped.append(f"{p.name}: {e}")
+    return moved, skipped
+
+
+def _mark_recheck(paths):
+    con = verify_db()
+    for p in paths:
+        con.execute("UPDATE verify SET verdict='unsure', detail='moved automatically – second check pending' WHERE path=?", (str(p),))
+    con.commit()
+    con.close()
+
+
+def autofix_start(threshold=0.75):
+    """Tonight's job: full re-scan → apply clear fixes → check again (the second check never moves anything)."""
+    with _verify_lock:
+        if VERIFY["running"]:
+            raise RuntimeError("an episode check is already running")
+        VERIFY["running"] = True
+        VERIFY["last_error"] = VERIFY["subs_error"] = None
+        VERIFY["quota_hit"] = False
+    run = time.strftime("autofix-%Y%m%d-%H%M")
+    dirs = [d for d in sorted(TVSHOWS.iterdir()) if d.is_dir() and not d.name.startswith((".", "_"))] if TVSHOWS.exists() else []
+
+    def job(task):
+        try:
+            whisper_model()
+            AUTOFIX.update(state={"run": run, "phase": "first check", "started": now()})
+            for i, d in enumerate(dirs):
+                task["progress"] = int(60 * i / max(1, len(dirs)))
+                verify_show(d, task, False, 0, 1, True)
+            AUTOFIX["state"]["phase"] = "fixing"
+            moved, skipped = autofix_moves(run, task, threshold)
+            AUTOFIX["state"].update(phase="second check", moved=len(moved))
+            for i, d in enumerate(dirs):
+                task["progress"] = 60 + int(40 * i / max(1, len(dirs)))
+                verify_show(d, task, True, 0, 1, False)     # re-checks what moved; never moves anything itself
+            con = verify_db()
+            still = con.execute("SELECT COUNT(*) FROM verify WHERE verdict='wrong'").fetchone()[0]
+            con.close()
+            task["msg"] = f"moved {len(moved)} file(s), left {len(skipped)} for you; after the second check {still} still look wrong"
+            AUTOFIX["state"].update(phase="done", finished=now(), moved_list=moved[:300], skipped_list=skipped[:300], still_wrong=still)
+            AUTOFIX_FILE.write_text(json.dumps(AUTOFIX["state"]))
+            record("verified", "TV library – overnight auto-fix", task["msg"])
+            notify("info", f"🌙 Overnight episode fix: {task['msg']}. Every change can be undone in Library → Shows → Changes.")
+            _shows["t"] = 0
+        finally:
+            VERIFY["running"] = False
+    VERIFY["task"] = start_task("verify", "overnight auto-fix – all shows", job)
+    return VERIFY["task"]
+
+
+def maybe_autofix_tonight():
+    """One-off: run the auto-fix once, early on 7 Dec 2026, if it hasn't been run yet."""
+    if VERIFY["running"] or AUTOFIX_FILE.exists() or AUTOFIX.get("started"):
+        return
+    lt = time.localtime()
+    if time.strftime("%Y-%m-%d", lt) != "2026-12-07" or lt.tm_hour >= 9:
+        return
+    AUTOFIX["started"] = True
+    try:
+        autofix_start()
+    except Exception as e:
+        jlog("autofix", e)
+
+
 def verify_start(show=None, only_new=False, quiet=False, full=False):
     with _verify_lock:
         if VERIFY["running"]:
@@ -3358,7 +3551,7 @@ def _ep_of(p):
     return (int(m.group(1)), int(m.group(2))) if m else (None, None)
 
 
-def renumber_episodes(plan):
+def renumber_episodes(plan, journal=None):
     """plan: {episode file: new episode number}, all in one season folder. Applies every rename at once
     (via temporary names), so chains like 15→16, 16→17, 17→15 come out right. A file that isn't in the plan
     but sits on a number the plan needs takes the one number the plan frees up."""
@@ -3401,6 +3594,9 @@ def renumber_episodes(plan):
         if b.exists():
             raise FileExistsError(f"{b.name} appeared while renaming – check the folder")
         os.rename(t, b)
+    journal_change(journal or "manual", folder.parent.name,
+                   "renumbered " + ", ".join(f"E{vids[f]:02d}→E{final[f]:02d}" for f in movers),
+                   [(str(a), str(b)) for f in movers for a, b in steps[f]])
     # results carry over: what was confirmed / suggested stays attached to the right file
     con = verify_db()
     out = []
@@ -3434,7 +3630,7 @@ def renumber_episodes(plan):
     return out
 
 
-def move_to_season(p, season, ep):
+def move_to_season(p, season, ep, journal=None):
     """Move an episode (with its side files) to another season folder under its right number."""
     show_dir = p.parent.parent
     dest = show_dir / f"Season {int(season):02d}"
@@ -3451,6 +3647,8 @@ def move_to_season(p, season, ep):
     for a, b in moves:
         os.rename(a, b)
     new_path = next(b for a, b in moves if a == p)
+    journal_change(journal or "manual", show_dir.name, f"moved {p.parent.name}/{tag} → {dest.name}/{new_tag}",
+                   [(str(a), str(b)) for a, b in moves])
     con = verify_db()
     con.execute("DELETE FROM verify WHERE path=?", (str(p),))
     _save_verify(con, new_path, show_dir.name, int(season), [(int(season), int(ep))], "ok", (int(season), int(ep)), 1, 1, "moved here by you")
@@ -4961,6 +5159,7 @@ def watch_loop():
             migrate_off_nas()
             maybe_backup()
             maybe_verify_nightly()
+            maybe_autofix_tonight()
             jellyfin_watch()
         except Exception as e:
             jlog("watch loop error", repr(e))
@@ -5093,6 +5292,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(redo_load())
             if p == "/api/verify":
                 return self.send_json(verify_results())
+            if p == "/api/changes":
+                st = AUTOFIX.get("state") or (json.loads(AUTOFIX_FILE.read_text()) if AUTOFIX_FILE.exists() else None)
+                return self.send_json({"changes": changes_list(), "autofix": st})
             if p == "/api/poster":
                 return self.send_json(poster_for(q.get("title", ""), q.get("year", ""), q.get("kind", "")))
             if p == "/api/update/status":
@@ -5306,6 +5508,10 @@ class H(BaseHTTPRequestHandler):
                 else:
                     HOLD_JOBS.pop(jid, None)
                 return self.send_json({"ok": True, "held": sorted(HOLD_JOBS)})
+            if p == "/api/changes/undo":
+                return self.send_json(revert_run(b["run"]) if b.get("run") else revert_changes(b.get("ids", [])))
+            if p == "/api/verify/autofix":
+                return self.send_json({"task": autofix_start(float(b.get("threshold", 0.75)))})
             if p == "/api/verify/fix-season":
                 return self.send_json(verify_fix_season(b["dir"]))
             if p == "/api/verify/renumber":
