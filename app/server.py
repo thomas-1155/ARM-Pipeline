@@ -2540,6 +2540,53 @@ def _scan_eps(root, where, shows):
                     box["paths"][n] = str(f)
 
 
+_durs = {}
+
+
+def _dur_cached(p):
+    """Length of a file in seconds, remembered until the file changes."""
+    try:
+        m = os.stat(p).st_mtime
+    except (OSError, TypeError):
+        return 0
+    hit = _durs.get(p)
+    if hit and hit[0] == m:
+        return hit[1]
+    d = probe(str(p))["duration"] or 0
+    _durs[p] = (m, d)
+    return d
+
+
+def library_to_extra(path, cat="extras", name=""):
+    """An 'episode' that's really a bonus feature: move it (already encoded) into the season's extras folder."""
+    p = safe_under(path, TVSHOWS)
+    if not p.is_file():
+        raise ValueError("not a file")
+    if cat not in EXTRA_CATS:
+        raise ValueError("unknown extras type")
+    if str(p) in {_tdarr_to_local(b) for b in busy_paths()}:
+        raise PermissionError("in use by Tdarr right now")
+    dest_dir = p.parent / EXTRA_CATS[cat]
+    dest_dir.mkdir(exist_ok=True)
+    label = _safe_name(name) if name else re.sub(r"\s*-?\s*S\d+E\d+(-?E\d+)?\s*-?\s*", " ", p.stem).strip() or p.stem
+    moves = []
+    for g in p.parent.iterdir():
+        if g.is_file() and g.name.startswith(p.stem):
+            moves.append((g, dest_dir / (label + g.name[len(p.stem):])))
+    if any(b.exists() for _, b in moves):
+        raise FileExistsError("something with that name is already in the extras folder")
+    for a, b in moves:
+        os.rename(a, b)
+    con = verify_db()
+    con.execute("DELETE FROM verify WHERE path=?", (str(p),))
+    con.commit()
+    con.close()
+    record("renamed", f"{p.parent.parent.name}/{p.parent.name}/{EXTRA_CATS[cat]}/{label}{p.suffix}", f"was {p.name} – moved to extras")
+    _jf["pending"] = True
+    _shows["t"] = 0
+    return {"ok": True}
+
+
 def show_checklist(force=False):
     if _shows["data"] is not None and not force and now() - _shows["t"] < 300:
         return _shows["data"]
@@ -2555,14 +2602,26 @@ def show_checklist(force=False):
             total = (meta.get("seasons") or {}).get(n) or 0
             have = box["library"] | box["pipeline"]
             top = max([total] + list(have))
-            missing = [e for e in range(1, top + 1) if e not in have]
+            missing = [e for e in range(1, total + 1) if e not in have] if total else [e for e in range(1, top + 1) if e not in have]
+            # numbers past the season's real last episode: almost always a bonus feature / gag reel named as an episode
+            extra = []
+            if total:
+                lens = sorted(d for p2 in box["paths"].values() if (d := _dur_cached(p2)) > 0)
+                med = lens[len(lens) // 2] if lens else 0
+                for e in sorted(x for x in have if x > total):
+                    p2 = box["paths"].get(e)
+                    d = _dur_cached(p2) if p2 else 0
+                    why = f"Season {n} only has {total} episodes"
+                    if d and med >= 300 and (d < 0.6 * med or d > 1.6 * med):
+                        why += f" – and it runs {round(d / 60)} min vs ~{round(med / 60)} min episodes, so probably a bonus feature"
+                    extra.append({"episode": e, "path": p2, "minutes": round(d / 60) if d else None, "why": why})
             seasons.append({"season": n, "total": total, "library": sorted(box["library"]), "paths": box["paths"],
-                            "pipeline": sorted(box["pipeline"] - box["library"]), "missing": missing})
+                            "pipeline": sorted(box["pipeline"] - box["library"]), "missing": missing, "extra": extra})
         others = sorted(k for k, v in (meta.get("seasons") or {}).items() if k > 0 and v and k not in sh["seasons"])
-        complete = all(not x["missing"] and x["total"] for x in seasons) and not others
+        complete = all(not x["missing"] and not x["extra"] and x["total"] for x in seasons) and not others
         out.append({"name": sh["name"], "year": sh["year"], "poster": meta.get("poster"), "tmdb_id": meta.get("id"),
                     "status": meta.get("status"), "seasons": seasons, "not_started": others, "complete": complete,
-                    "gaps": sum(len(x["missing"]) for x in seasons), "unreadable": sh.get("unreadable", [])[:30]})
+                    "gaps": sum(len(x["missing"]) for x in seasons), "extras": sum(len(x["extra"]) for x in seasons), "unreadable": sh.get("unreadable", [])[:30]})
     out.sort(key=lambda x: (x["complete"], x["name"].lower()))
     _shows.update(t=now(), data=out)
     return out
@@ -4910,6 +4969,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(verify_fix(b["path"], b["episode"], b.get("season")))
             if p == "/api/library/delete":
                 return self.send_json(delete_episode(b["path"], b.get("redo", True), b.get("why", "")))
+            if p == "/api/library/to-extra":
+                return self.send_json(library_to_extra(b["path"], b.get("cat", "extras"), b.get("name", "")))
             if p == "/api/verify/fix-season":
                 return self.send_json(verify_fix_season(b["dir"]))
             if p == "/api/verify/renumber":

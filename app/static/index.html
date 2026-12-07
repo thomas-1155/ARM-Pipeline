@@ -42,6 +42,7 @@ nav button.on .ni{filter:none;opacity:1}
   nav button .ni{font-size:21px}
   nav button .badge{position:absolute;top:2px;left:calc(50% + 6px);min-width:16px;line-height:16px;font-size:10px}
   #main{padding-bottom:calc(env(safe-area-inset-bottom) + 90px)}
+  .ph{flex-wrap:wrap}.ph .pa{margin-left:0;flex-wrap:wrap}
   .tile{flex-wrap:wrap}.tile .acts{width:100%;justify-content:flex-start;padding-left:56px}
   .fb-roots{display:flex;overflow-x:auto;scrollbar-width:none;gap:6px}
   .fb-roots .seg{flex:none;padding:8px 12px}.fb-roots .seg small{display:none}
@@ -74,6 +75,7 @@ nav button.on .ni{filter:none;opacity:1}
 .epc.lib{background:rgba(67,196,124,.2);border-color:rgba(67,196,124,.5);color:#bff0d3}
 .epc.pipe{background:rgba(106,168,255,.18);border-color:rgba(106,168,255,.5);color:#cfe1ff}
 .epc.miss{border-style:dashed;border-color:rgba(240,180,60,.55);color:var(--warn);background:transparent}
+.epc.xtra{background:rgba(190,120,255,.25);border:1.5px solid #b98cff;color:#ecdcff}
 .epc.bad{background:rgba(240,100,106,.25);border-color:var(--err);color:#ffd0d2}
 .epc.lib.chk{background:var(--ok);border-color:var(--ok);color:#06210f}
 .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin:0 2px 10px}
@@ -1369,15 +1371,17 @@ async function shows(v, force){
   const ranges = a => { const out=[]; let st=null, pv=null; a.forEach(n=>{ if(st===null){st=pv=n;} else if(n===pv+1){pv=n;} else {out.push(st===pv?`${st}`:`${st}–${pv}`); st=pv=n;} }); if(st!==null) out.push(st===pv?`${st}`:`${st}–${pv}`); return out.join(", "); };
   const brief = x => {
     const rs = vOf(x), w = rs.filter(r=>r.verdict==="wrong").length, u = rs.filter(r=>r.verdict==="unsure").length, ok = rs.filter(r=>r.verdict==="ok").length;
-    const lib = x.seasons.reduce((t,se)=>t+se.library.length,0), pipe = x.seasons.reduce((t,se)=>t+se.pipeline.length,0);
+    const lib = x.seasons.reduce((t,se)=>t+se.library.length-(se.extra||[]).length,0), pipe = x.seasons.reduce((t,se)=>t+se.pipeline.length,0);
     const tot = x.seasons.reduce((t,se)=>t+(se.total||se.library.length+se.pipeline.length+se.missing.length),0);
     const unchecked = Math.max(0, lib - rs.length);
     const miss = x.seasons.filter(se=>se.missing.length).map(se=>`S${String(se.season).padStart(2,"0")}: E${ranges(se.missing)}`);
-    const level = w ? "err" : (x.gaps || u) ? "warn" : (unchecked ? "" : "ok");
-    const pill = w ? `<span class="pill err">${w} mislabelled</span>` : x.gaps ? `<span class="pill warn">${x.gaps} missing</span>` : u ? `<span class="pill warn">${u} to review</span>`
+    const xs = x.seasons.flatMap(se=>(se.extra||[]).map(e=>({...e, season:se.season, total:se.total})));
+    const level = (w || xs.length) ? "err" : (x.gaps || u) ? "warn" : (unchecked ? "" : "ok");
+    const pill = w ? `<span class="pill err">${w} mislabelled</span>` : xs.length ? `<span class="pill err">${xs.length} extra episode${xs.length>1?"s":""}</span>` : x.gaps ? `<span class="pill warn">${x.gaps} missing</span>` : u ? `<span class="pill warn">${u} to review</span>`
       : unchecked ? `<span class="pill">${unchecked} unchecked</span>` : `<span class="pill ok">all good</span>`;
     const lines = [
       `${x.seasons.length} season${x.seasons.length>1?"s":""} · ${lib}${tot?` of ${tot}`:""} episodes in Jellyfin${pipe?` · ${pipe} encoding`:""}${x.not_started.length?` · season${x.not_started.length>1?"s":""} ${ranges(x.not_started)} not ripped`:""}`,
+      xs.length ? `<span style="color:#c9a6ff">⚠ ${xs.map(e=>`S${String(e.season).padStart(2,"0")}E${String(e.episode).padStart(2,"0")}`).join(", ")} doesn't exist – season has ${xs[0].total} episodes</span>` : "",
       miss.length ? `<span style="color:var(--warn)">Missing ${esc(miss.slice(0,3).join(" · "))}${miss.length>3?" …":""}</span>` : "",
       rs.length ? `<span style="color:${w?"var(--err)":ok?"var(--ok)":"var(--dim)"}">🔎 ${ok} confirmed${w?` · ${w} mislabelled`:""}${u?` · ${u} unsure`:""}${unchecked?` · ${unchecked} not checked yet`:""}</span>` : `<span class="muted">🔎 not checked yet</span>`,
     ].filter(Boolean);
@@ -1404,14 +1408,19 @@ async function shows(v, force){
           const okN = rs.length - w - u;
           return `<div class="small" style="margin-top:4px;color:${w?"var(--err)":okN?"var(--ok)":"var(--warn)"}">🔎 ${rs.length} checked · ${w?`${w} look mislabelled`:okN?`${okN} confirmed right`:"none confirmed"}${u?` <span class="muted">· ${u} unsure</span>`:""}</div>
             ${top && u ? `<div class="small muted">Unsure mostly because: ${esc(top[0])}</div>` : ""}`; })()}
-        ${x.seasons.map(se=>{ const have = se.library.length + se.pipeline.length, tot = se.total || have + se.missing.length; const vm = verdictMap(x);
+        ${x.seasons.map(se=>{ const nx = (se.extra||[]).length, have = se.library.length + se.pipeline.length - nx, tot = se.total || have + se.missing.length; const vm = verdictMap(x);
           const all = Math.max(tot, ...se.library, ...se.pipeline, 0);
-          return `<div style="margin-top:10px"><div class="small" style="display:flex;justify-content:space-between"><b>Season ${se.season}</b><span class="muted">${have} of ${tot||"?"}</span></div>
+          const xb = (se.extra||[]).length ? `<div class="alert error" style="cursor:default;margin:6px 0">${se.extra.map(e=>`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:2px 0">
+              <div style="flex:1;min-width:200px"><b>E${String(e.episode).padStart(2,"0")} doesn't exist</b> <span class="small">– ${esc(e.why)}${e.minutes?` · ${e.minutes} min`:""}</span></div>
+              ${e.path?`<button class="btn sm" data-p="${esc(e.path)}" onclick="reviewEp(this.dataset.p)">🔍 Review</button>
+              <button class="btn sm" data-p="${esc(e.path)}" onclick="toExtra(this.dataset.p)">🎁 Move to extras</button>
+              <button class="btn sm danger" data-p="${esc(e.path)}" onclick="delEpisode(this.dataset.p, ()=>shows($('#view'), true))">🗑</button>`:""}</div>`).join("")}</div>` : "";
+          return `<div style="margin-top:10px"><div class="small" style="display:flex;justify-content:space-between"><b>Season ${se.season}${(se.extra||[]).length?` <span style="color:#c9a6ff">⚠ ${se.extra.length} more than it should have</span>`:""}</b><span class="muted">${have} of ${tot||"?"}${nx?` + ${nx} extra`:""}</span></div>${xb}
             <div class="bar"><i style="width:${tot?100*se.library.length/tot:0}%;background:var(--ok)"></i></div>
             <div class="epgrid">${Array.from({length:all},(_,i)=>i+1).map(n=>{ const c = se.library.includes(n)?"lib":se.pipeline.includes(n)?"pipe":"miss";
-              const r = vm[`${se.season}|${n}`], vc = r ? (r.verdict==="wrong"?" bad":r.verdict==="ok"?" chk":"") : "";
+              const r = vm[`${se.season}|${n}`], isX = (se.extra||[]).some(e=>e.episode===n), vc = isX ? " xtra" : r ? (r.verdict==="wrong"?" bad":r.verdict==="ok"?" chk":"") : "";
               const click = c==="lib" && se.paths?.[n] ? ` style="cursor:pointer" onclick="reviewEp(this.dataset.p)" data-p="${esc(se.paths[n])}"` : "";
-              return `<span class="epc ${c}${vc}"${click} title="E${n}: ${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
+              return `<span class="epc ${c}${vc}"${click} title="E${n}: ${isX?"doesn't exist – season has "+se.total+" episodes · ":""}${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
         <div style="margin-top:10px"><button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button></div>
         ${x.not_started.length ? `<div class="small muted" style="margin-top:8px">Not ripped yet: season${x.not_started.length>1?"s":""} ${x.not_started.join(", ")}</div>` : ""}
         ${(x.unreadable||[]).length ? `<details style="margin-top:8px"><summary class="small" style="color:var(--warn)">${x.unreadable.length} video file(s) without an SxxEyy in the name – not counted, so they can show up as “missing”</summary>
@@ -1437,7 +1446,7 @@ async function shows(v, force){
         ${un.slice(0,150).map(r=>`<div class="row"><div class="main"><div class="t">${esc(base(r.path))}</div><div class="d">${esc(r.detail)}</div></div>
           <button class="btn sm danger" data-p="${esc(r.path)}" onclick="delEpisode(this.dataset.p, ()=>shows($('#view'), true))">🗑</button>
           <button class="btn sm" data-p="${esc(r.path)}" onclick="reviewEp(this.dataset.p)">🔍 Review</button></div>`).join("")}</details>` : ""; })()}
-    <div class="legend"><span><i class="epc lib">1</i> in Jellyfin</span><span><i class="epc lib chk">2</i> confirmed right</span><span><i class="epc bad">3</i> sounds like another episode</span><span><i class="epc pipe">4</i> on its way</span><span><i class="epc miss">5</i> missing</span></div>
+    <div class="legend"><span><i class="epc lib">1</i> in Jellyfin</span><span><i class="epc lib chk">2</i> confirmed right</span><span><i class="epc bad">3</i> sounds like another episode</span><span><i class="epc pipe">4</i> on its way</span><span><i class="epc xtra">25</i> doesn't exist (season is shorter)</span><span><i class="epc miss">5</i> missing</span></div>
     <input type="text" placeholder="Filter shows…" value="${esc(SHF)}" oninput="SHF=this.value;shows($('#view'))" style="margin-bottom:12px">
     ${list.length ? `<div class="shows">${list.map(card).join("")}</div>` : `<div class="card"><div class="empty">${SH.length?"No show matches.":"No TV shows in the library yet."}</div></div>`}
     <div class="small muted" style="margin:10px 2px">Episode counts come from TMDb. A show's other seasons are listed once you have at least one episode of the show. Multi-part episodes (S01E16-E17) count as both.</div>`;
@@ -1450,6 +1459,12 @@ function reviewEp(path){
     {lib:true, cur:+m[2], hint: r ? {ep: r.verdict==="wrong" ? r.best : null, season: r.best_season, detail: r.detail} : null});
 }
 function reviewWrong(i){ reviewEp(_wrongList()[i].path); }
+async function toExtra(path){
+  const name = prompt(`Move ${base(path)} into this season's Extras in Jellyfin?\n\nName it (what Jellyfin shows):`, "Gag reel");
+  if (name === null) return;
+  try { await api("/api/library/to-extra",{body:{path, cat:"extras", name}}); toast(`🎁 Moved to Extras as <b>${esc(name||base(path))}</b>`); shows($("#view"), true); }
+  catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
 window.VWRONG = [];
 async function verifyStart(show){
   if (!confirm(show ? `Check every episode of ${show}?` : "Check every episode in your TV library?\n\nIt runs in the background on the Ripper – roughly 15–30 s per episode – and messages you if anything looks mislabelled.")) return;
