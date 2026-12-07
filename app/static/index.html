@@ -649,7 +649,41 @@ function stageList(k){
     : `<div class="empty">Nothing here.</div>`}</div>`;
 }
 
+let RT = {titles:[], held:[]}, RTT = null;
+let RTat = 0;
+async function ripTitles(){
+  if (!$("#riptitles")) return;
+  RTat = Date.now();
+  try { RT = await api("/api/rip/titles"); } catch(e){ return; }
+  const box = $("#riptitles"); if (box) box.innerHTML = ripTitlesHtml();
+}
+function ripTitlesHtml(){
+  const j = (S.arm.jobs||[]).find(x=>x.active), held = j && RT.held.includes(+j.job_id);
+  return `<h2 style="display:flex;align-items:center;gap:8px">Ripped so far <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500">${RT.titles.filter(t=>!t.growing).length} title(s)</span>
+      ${j ? `<button class="btn sm ${held?"primary":""}" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="armHold(${j.job_id}, ${!held})">${held?"✋ Holding for you – tap to let the matcher do it":"⏸ Hold this disc – I'll name the episodes"}</button>` : ""}</h2>
+    ${RT.titles.length ? RT.titles.map(t=>`<div class="row"><span class="fb-ic">${t.growing?`<span class="spin" style="width:14px;height:14px"></span>`:"🎞"}</span>
+        <div class="main"><div class="t">${esc(t.name)}</div><div class="d">${t.growing ? `ripping… ${gb(t.size)}` : `${t.duration?hms(t.duration):""} · ${gb(t.size)}${t.duration && t.duration>5400?" · probably the play-all":""}`}</div></div>
+        ${t.growing ? "" : `<button class="btn sm" data-p="${esc(t.path)}" onclick="playIn(this.dataset.p)">▶ Watch</button>`}</div>`).join("")
+      : `<div class="empty">Titles appear here one by one as MakeMKV finishes them.</div>`}
+    <div class="small muted" style="margin-top:8px">${held ? "When the rip finishes, this disc waits in Processing → TV matching. Name each episode there (🔍), then let the matcher do the rest." : "When the rip finishes the matcher names the episodes by itself. Hold the disc if you'd rather check them first."}</div>`;
+}
+async function armHold(job, hold){
+  const j = (S.arm.jobs||[]).find(x=>+x.job_id===+job);
+  try { await api("/api/arm/hold",{body:{job, hold, title:j?.title||""}}); ripTitles(); } catch(e){ toast("❌ "+esc(e.message)); }
+}
+async function playIn(path){
+  openModal(`<h3 style="display:flex;align-items:center">${esc(base(path))}<button class="btn sm" style="margin-left:auto" onclick="closeModal()">✕</button></h3>
+    <video id="mvid" controls playsinline style="width:100%;border-radius:10px;background:#000"></video><div class="small muted" id="mvm"><span class="spin"></span> preparing…</div>`);
+  try {
+    const p = await api("/api/play/start",{body:{path, t:0}}), url = `/hls/${p.sid}/index.m3u8`, mv = $("#mvid");
+    for (let i=0;i<60;i++){ const r=await fetch(url,{cache:"no-store"}); if(r.ok && ((await r.text()).match(/\.ts/g)||[]).length>=2) break; await new Promise(r=>setTimeout(r,500)); }
+    if (window.MHLS){ MHLS.destroy(); MHLS=null; }
+    if (mv.canPlayType("application/vnd.apple.mpegurl")) mv.src=url; else { await loadHlsJs(); window.MHLS=new Hls(); MHLS.loadSource(url); MHLS.attachMedia(mv); }
+    mv.play().catch(()=>{}); $("#mvm").textContent = `${hms(p.duration)} long`;
+  } catch(e){ const m=$("#mvm"); if (m) m.textContent = "Playback failed: "+e.message; }
+}
 function arm(v){
+  if (Date.now() - RTat > 8000) setTimeout(ripTitles, 50);
   const jobs = S.arm.jobs || [];
   const trayTxt = {1:"closed, no disc",2:"open",3:"not ready",4:"disc loaded"}[S.tray] || "unknown";
   const cell = (k, val) => val==null||val==="" ? "" : `<div><div class="d">${k}</div><div>${val}</div></div>`;
@@ -719,6 +753,7 @@ function arm(v){
     ${active.length ? active.map(j=>jobCard(j,true)).join("") : `<div class="heroes" style="grid-template-columns:1fr">${hero({label:"Drive", idle:"💿", color:"var(--dim)",
         title:{1:"Empty – pop a disc in",2:"Tray is open",3:"Reading the disc…",4:"Disc loaded"}[S.tray] || "Idle",
         sub:"Discs show up here while ARM counts down, so you can fix the title, switch to extras or start straight away."})}</div>`}
+    ${active.some(j=>j.video_type==="series" || /season|disc|S\d+D\d+/i.test(j.title||"")) ? `<div class="card" id="riptitles">${ripTitlesHtml()}</div>` : ""}
     <div class="card"><h2>Drive & ARM</h2>
       <div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div></div>
         <button class="btn sm" onclick="armRestart()">Restart ARM safely</button></div>
@@ -843,9 +878,11 @@ function thumb(t, ph="📺"){
 }
 function organiser(v){
   const inbox = S.organiser.inbox || [], run = S.running.matcher;
+  const pa = $("#pa"); if (pa) pa.innerHTML = `<button class="btn sm" onclick="orgRunNow()" ${run?"disabled":""}>▶ Run matcher now</button>`;
   const tileOf = i => {
     const g = showGuess(i.name), sub = i.subs;
-    const state = run && base(run.folder)===i.name ? `<span class="pill run"><span class="spin" style="width:10px;height:10px"></span> matching now</span>`
+    const state = i.held ? `<span class="pill warn">✋ on hold for you</span>`
+      : run && base(run.folder)===i.name ? `<span class="pill run"><span class="spin" style="width:10px;height:10px"></span> matching now</span>`
       : sub?.state==="fetching" ? `<span class="pill run">getting subtitles</span>`
       : sub?.state==="error" || i.nosubs ? `<span class="pill err">needs attention</span>`
       : `<span class="pill">waiting</span>`;
@@ -856,7 +893,14 @@ function organiser(v){
     return `<div class="tile">${thumb({title:g.title, year:g.year, kind:"tv"})}
       <div class="main"><div class="t">${esc(g.title||i.name)}${g.season!=null?` <span class="muted" style="font-weight:500">· season ${g.season}${g.disc?` · disc ${g.disc}`:""}</span>`:""}</div>
         <div class="d">${i.files} file(s) · ${gb(i.size)} · <span class="mono">${esc(i.name)}</span></div>${why}</div>
-      <div class="acts">${state}${i.nosubs?`<button class="btn sm" onclick="retryInbox('${encodeURIComponent(i.path)}')">Retry now</button>`:""}</div></div>`;
+      <div class="acts">${state}${i.nosubs?`<button class="btn sm" onclick="retryInbox('${encodeURIComponent(i.path)}')">Retry now</button>`:""}
+        ${i.held ? `<button class="btn sm primary" data-p="${esc(i.path)}" onclick="orgHold(this.dataset.p, false)">▶ Let the matcher do the rest</button>`
+          : (run && base(run.folder)===i.name) ? "" : `<button class="btn sm" data-p="${esc(i.path)}" onclick="orgHold(this.dataset.p, true)">⏸ Hold</button>`}</div></div>
+      ${i.held ? `<div style="margin:-4px 0 10px 56px">${(i.videos||[]).map(x=>`<div class="row"><span class="fb-ic">🎞</span>
+          <div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${x.duration?hms(x.duration):""} · ${gb(x.size)}${x.duration>5400?" · probably the play-all":""}</div></div>
+          <button class="btn sm" data-p="${esc(x.path)}" onclick="playIn(this.dataset.p)">▶</button>
+          <button class="btn sm primary" data-p="${esc(x.path)}" data-f="${esc(i.path)}" onclick="nameInbox(this.dataset.p, this.dataset.f)">🔍 Name it</button></div>`).join("") || `<div class="small muted">No videos left – let the matcher finish up.</div>`}
+        <div class="small muted" style="margin-top:4px">Name the ones you want to check; whatever's left goes to the matcher when you tap “Let the matcher do the rest”.</div></div>` : ""}`;
   };
   v.innerHTML = `
     ${run ? hero({label:"Matching episodes", color:"var(--accent)", title:esc(showGuess(base(run.folder)).title || base(run.folder)),
@@ -866,6 +910,18 @@ function organiser(v){
       ${inbox.length ? inbox.map(tileOf).join("") : `<div class="empty">Nothing waiting. Ripped TV discs show up here before their episodes get named.</div>`}
     </div>
     <div class="card"><h2>Recent runs</h2>${runsList(S.organiser.runs, true)}</div>`;
+}
+async function orgHold(path, hold){
+  try { await api("/api/organiser/hold",{body:{path, hold}}); toast(hold ? "⏸ On hold – the matcher will leave it alone" : "▶ Handed to the matcher – it starts within a minute"); poll(); }
+  catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
+async function orgRunNow(){
+  try { await api("/api/organiser/run",{body:{}}); toast("▶ Matcher started – give it a minute to show up here"); setTimeout(poll, 4000); }
+  catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
+function nameInbox(path, folder){
+  const g = showGuess(base(folder));
+  openFixerFor(path, folder, {show:g.title, year:g.year, season:g.season ?? 1});
 }
 async function retryInbox(p){ try{ const r=await api("/api/retry/inbox",{body:{folder:decodeURIComponent(p)}}); toast(esc(r.msg)); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
 
@@ -1230,7 +1286,7 @@ function fbEpisode(path){
 
 /* ---------------- modal: move + make extra ---------------- */
 function openModal(html){ $("#mbox").innerHTML = html; $("#modal").classList.add("on"); }
-function closeModal(){ $("#modal").classList.remove("on"); $("#mbox").innerHTML = ""; }
+function closeModal(){ $("#modal").classList.remove("on"); if (window.MHLS){ MHLS.destroy(); MHLS=null; } $("#mbox").innerHTML = ""; }
 const MV = {paths:[], root:"ssd", path:"", data:null};
 async function moveDialog(paths){
   MV.paths = paths; MV.root = FB.root || "ssd"; MV.path = FB.root ? (FB.data?.path || "") : "";
@@ -1562,6 +1618,7 @@ async function settingsView(v){
     </div>
     <div class="card"><h2>ARM automation</h2>
       ${tog("auto_mainfeature_off","Auto Main Feature OFF for TV discs","During ARM's wait, a disc identified as a series gets Main Feature switched off")}
+      ${tog("hold_tv","Hold every TV rip for me","New TV rips wait in TV matching until you name the episodes or tap “Let the matcher do the rest”")}
       ${tog("auto_tv_ident","Recognise TV discs from their label","A label like FRIENDS_S1_D2 switches the job to TV, named 'Friends season 1 disc 2' – no typing")}
       ${tog("notify_auto_mainfeature","Message me when it does that (needs “Chatty extras”)")}
       ${tog("tidy_arm_titles","Fix dashed titles during ARM's wait","'The-Monuments-Men' → 'The Monuments Men' using TMDb")}

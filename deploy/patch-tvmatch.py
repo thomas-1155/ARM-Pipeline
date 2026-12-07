@@ -271,6 +271,11 @@ def main():
         i = s.index("\ndef library_has(")
         s = s[:i] + "\n" + COVERS.rstrip() + "\n" + s[i:]
         done.append("two-part episodes (S08E23-E24) count as both when checking what Jellyfin has")
+    if "# HOLD:" not in s:
+        anchor = "        if not any(folder.rglob(\"*.mkv\")) or not settled(folder):\n"
+        assert anchor in s, "main loop anchor not found"
+        s = s.replace(anchor, "        if (folder / \".hold\").exists():\n            continue          # HOLD: you're naming these yourself in the app\n" + anchor, 1)
+        done.append("folders you put on hold in the app are left alone")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:

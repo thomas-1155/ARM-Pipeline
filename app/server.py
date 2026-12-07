@@ -807,6 +807,70 @@ def organiser_runs(limit=15):
     return list(reversed(runs))[:limit]
 
 
+RUN_NOW = Path("/mnt/scratch/tvmatch/.run-now")     # a systemd path unit on the host starts the organiser when this changes
+HOLD_JOBS = {}                                        # ARM job id -> title letters, for discs you want to name yourself
+_inbox_seen = {"set": None}
+
+
+def organiser_run_now():
+    """Start the TV organiser now instead of waiting up to 5 minutes (also retries subtitle waits straight away)."""
+    if DONE_TV.exists():
+        for d in DONE_TV.iterdir():
+            (d / ".nosubs").unlink(missing_ok=True)
+    RUN_NOW.parent.mkdir(parents=True, exist_ok=True)
+    RUN_NOW.write_text(str(now()))
+    return {"ok": True}
+
+
+def organiser_hold(path, hold):
+    d = safe_under(path, DONE_TV)
+    if not d.is_dir():
+        raise ValueError("not an organiser folder")
+    if hold:
+        (d / ".hold").touch()
+    else:
+        (d / ".hold").unlink(missing_ok=True)
+        organiser_run_now()
+    return {"ok": True}
+
+
+def hold_watch():
+    """Put new TV rips on hold when you asked for it (globally, or for that disc while it ripped)."""
+    if not DONE_TV.exists():
+        return
+    dirs = {str(d): d for d in DONE_TV.iterdir() if d.is_dir()}
+    if _inbox_seen["set"] is None:           # first look after a restart: leave existing folders alone
+        _inbox_seen["set"] = set(dirs)
+        return
+    for k, d in dirs.items():
+        if k in _inbox_seen["set"]:
+            continue
+        _inbox_seen["set"].add(k)
+        want = setting("hold_tv") or any(t and letters(d.name).startswith(t) for t in HOLD_JOBS.values())
+        if want:
+            (d / ".hold").touch()
+            jlog("holding new TV rip for you:", d.name)
+
+
+def rip_titles():
+    """Titles of the disc that's ripping right now, as MakeMKV finishes them."""
+    if not RAW.exists():
+        return []
+    dirs = [d for d in RAW.iterdir() if d.is_dir()]
+    if not dirs:
+        return []
+    d = max(dirs, key=lambda x: x.stat().st_mtime)
+    if now() - d.stat().st_mtime > 6 * 3600:
+        return []
+    out = []
+    for f in sorted(d.glob("*.mkv")):
+        st = f.stat()
+        growing = now() - st.st_mtime < 20
+        out.append({"path": str(f), "name": f.name, "size": st.st_size, "growing": growing,
+                    "duration": None if growing else _dur_cached(str(f))})
+    return out
+
+
 def tv_inbox():
     out = []
     if DONE_TV.exists():
@@ -814,6 +878,9 @@ def tv_inbox():
             vids = list_videos(d)
             marker = d / ".nosubs"
             out.append({"name": d.name, "path": str(d), "files": len(vids), "size": sum(v["size"] for v in vids),
+                        "held": (d / ".hold").exists(),
+                        "videos": [{"path": v["path"], "size": v["size"], "duration": _dur_cached(v["path"])} for v in vids]
+                                  if (d / ".hold").exists() else [],
                         "subs": SUBS_STATE.get(str(d)), "needsubs": (d / ".needsubs").exists(),
                         "nosubs": marker.exists(), "retry_at": marker.stat().st_mtime + 3600 if marker.exists() else None})
     return out
@@ -1584,7 +1651,7 @@ DEFAULTS = {
     "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
-    "auto_tv_ident": True, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
+    "auto_tv_ident": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
     "disk_scratch_warn_gb": 100, "disk_nas_warn_pct": 90, "notify_disk": True,
     "cpu_temp_warn_c": 90, "notify_temp": True,
     "trash_days": 7,
@@ -4735,6 +4802,7 @@ def watch_loop():
             watch_events()
             extras_watch()
             subs_prefetch_watch()
+            hold_watch()
             check_makemkv()
             migrate_off_nas()
             maybe_backup()
@@ -4863,6 +4931,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(file_info(q["path"]))
             if p == "/api/tdarr/report":
                 return self.send_json(tdarr_report(q["file"]))
+            if p == "/api/rip/titles":
+                return self.send_json({"titles": rip_titles(), "held": sorted(HOLD_JOBS)})
             if p == "/api/library/shows":
                 return self.send_json(show_checklist(q.get("force") == "1"))
             if p == "/api/redo":
@@ -5069,6 +5139,17 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(delete_episode(b["path"], b.get("redo", True), b.get("why", "")))
             if p == "/api/library/to-extra":
                 return self.send_json(library_to_extra(b["path"], b.get("cat", "extras"), b.get("name", "")))
+            if p == "/api/organiser/run":
+                return self.send_json(organiser_run_now())
+            if p == "/api/organiser/hold":
+                return self.send_json(organiser_hold(b["path"], bool(b.get("hold", True))))
+            if p == "/api/arm/hold":
+                jid = int(b["job"])
+                if b.get("hold", True):
+                    HOLD_JOBS[jid] = letters(b.get("title", ""))
+                else:
+                    HOLD_JOBS.pop(jid, None)
+                return self.send_json({"ok": True, "held": sorted(HOLD_JOBS)})
             if p == "/api/verify/fix-season":
                 return self.send_json(verify_fix_season(b["dir"]))
             if p == "/api/verify/renumber":

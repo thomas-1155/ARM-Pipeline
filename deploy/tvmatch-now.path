@@ -1,0 +1,11 @@
+# Lets the pipeline app start the TV organiser straight away ("Run matcher now").
+# The app writes /mnt/scratch/tvmatch/.run-now; this starts tvmatch.service when that file changes.
+[Unit]
+Description=Run the TV organiser when the pipeline app asks
+
+[Path]
+PathChanged=/mnt/scratch/tvmatch/.run-now
+Unit=tvmatch.service
+
+[Install]
+WantedBy=paths.target
