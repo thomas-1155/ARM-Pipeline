@@ -2967,10 +2967,9 @@ def _chapters(path):
         return []
 
 
-def split_two_parter(f, se, a, b, dur, show_name, show_dir):
-    """Cut a two-part episode into its two episodes at the chapter where part 1 ends.
-    Part 1's end is estimated from its subtitles (last line) and from part 2's length (its subtitles, counted back
-    from the end); the cut goes on the chapter mark closest to that. No suitable chapter = don't cut."""
+def two_parter_cut(f, se, a, b, dur, show_name):
+    """Where part 1 ends: estimated from part 1's subtitles (its last line) and part 2's (its length, counted back
+    from the end), snapped to the nearest chapter mark. None when no chapter is close enough."""
     s1, s2 = find_cached_sub(show_name, se, a), find_cached_sub(show_name, se, b)
     if not s1 or not s2:
         return None
@@ -2989,7 +2988,80 @@ def split_two_parter(f, se, a, b, dur, show_name, show_dir):
     if not near:
         jlog("two-parter", f.name, f"no chapter near {round(est)}s (chapters {[round(c) for c in chaps]}) – keeping it whole")
         return None
-    cut = min(near, key=lambda c: abs(c - est))
+    return min(near, key=lambda c: abs(c - est))
+
+
+def split_unmatched(path, show, year, season):
+    """A two-part episode the matcher couldn't name (each half sounds like a different episode): find which two
+    episodes it holds, cut it at the chapter between them and send both to Tdarr under their names."""
+    src = safe_under(path, UNMATCHED, DONE_TV)
+    se = int(season)
+    show = clean_name(show)
+    show_dir = f"{show} ({year})" if year else show
+
+    def job(task):
+        task["msg"] = "listening to both halves"
+        meta = _tv_meta(show, year) or {}
+        refs = ShowRefs(show, year, meta, {}, task)
+        sref = refs.season(se)
+        if not sref:
+            raise RuntimeError("no subtitles for that season to compare with")
+        dur = probe(str(src))["duration"] or 0
+        bits = transcribe_bits(src, dur, spots=(0.12, 0.32, 0.62, 0.84))
+        s1, n1 = score_bits(bits[:2], sref)
+        s2, n2 = score_bits(bits[2:], sref)
+        if n1 < 12 or n2 < 12:
+            raise RuntimeError("couldn't hear enough dialogue in it")
+        b1, b2 = max(s1, key=s1.get), max(s2, key=s2.get)
+        if b1 == b2:
+            raise RuntimeError(f"both halves sound like E{b1[1]:02d} – it's one long episode, name it with 🔍")
+        if abs(b1[1] - b2[1]) != 1 or min(s1[b1], s2[b2]) < 0.12:
+            raise RuntimeError(f"halves sound like E{b1[1]:02d} and E{b2[1]:02d} ({round(s1[b1]*100)}%/{round(s2[b2]*100)}%) – not a clear two-parter")
+        a, b = sorted([b1[1], b2[1]])
+        cut = two_parter_cut(src, se, a, b, dur, show)
+        if cut is None:
+            raise RuntimeError(f"it's E{a:02d} + E{b:02d}, but there's no chapter mark where part 1 ends – name it as one with 🔍")
+        stage = STAGING / uuid.uuid4().hex[:8]
+        stage.mkdir(parents=True, exist_ok=True)
+        parts = []
+        for n, (start, length) in ((a, (0, cut)), (b, (cut, dur - cut))):
+            task["msg"] = f"cutting E{n:02d}"
+            out = stage / f"{show} S{se:02d}E{n:02d}.mkv"
+            r = subprocess.run(["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", str(src), "-map", "0",
+                                "-c", "copy", "-t", str(length), "-map_chapters", "-1", str(out)], capture_output=True, timeout=3600)
+            if r.returncode != 0:
+                shutil.rmtree(stage, ignore_errors=True)
+                raise RuntimeError("ffmpeg couldn't cut it: " + r.stderr.decode("utf-8", "replace")[-200:])
+            parts.append((n, out))
+        final_dir = READY / show_dir / f"Season {se:02d}"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        sent = []
+        for n, out in parts:
+            final = final_dir / out.name
+            have = (TVSHOWS / show_dir / f"Season {se:02d}").glob(f"*S{se:02d}E{n:02d}*")
+            if final.exists() or any(have):
+                keep = src.parent / f"{out.stem} (from two-parter, already have it).mkv"
+                os.rename(out, keep)
+                sent.append(f"E{n:02d} already in Jellyfin – left in Unmatched")
+            else:
+                os.rename(out, final)
+                sent.append(f"E{n:02d} → Tdarr")
+        chown_tree(READY / show_dir)
+        shutil.rmtree(stage, ignore_errors=True)
+        move_to_trash([str(src)])
+        record("organised", f"{show_dir} S{se:02d}E{a:02d} + E{b:02d}", f"two-parter {src.name} split at {hms_s(cut)}")
+        task["msg"] = f"split at {hms_s(cut)}: " + ", ".join(sent)
+        jlog("TWO-PARTER", src, task["msg"])
+    return start_task("split", f"two-parter {src.name}", job)
+
+
+def split_two_parter(f, se, a, b, dur, show_name, show_dir):
+    """Cut a two-part episode into its two episodes at the chapter where part 1 ends.
+    Part 1's end is estimated from its subtitles (last line) and from part 2's length (its subtitles, counted back
+    from the end); the cut goes on the chapter mark closest to that. No suitable chapter = don't cut."""
+    cut = two_parter_cut(f, se, a, b, dur, show_name)
+    if cut is None:
+        return None
     tag = EP_RE.search(f.name).group(0)
     outs = []
     for n, (start, length) in ((a, (0, cut)), (b, (cut, dur - cut))):
@@ -5063,6 +5135,8 @@ class H(BaseHTTPRequestHandler):
                         vids = list_videos(d)
                         if not vids:
                             continue
+                        for v in vids:
+                            v["duration"] = _dur_cached(v["path"])
                         out.append({"folder": str(d), "name": d.name, "guess": parse_folder_guess(d.name), "files": vids})
                 return self.send_json({"folders": out})
             if p == "/api/probe":
@@ -5275,6 +5349,8 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/assign":
                 tid = assign_episode(b["path"], b["show_dir"], b["show_name"], b["season"], b["episode"])
                 return self.send_json({"ok": True, "task": tid})
+            if p == "/api/split/unmatched":
+                return self.send_json({"task": split_unmatched(b["path"], b["show"], b.get("year", ""), b["season"])})
             if p == "/api/retry/unmatched":
                 tid = retry_unmatched_folder(b["folder"], b["show"], b["season"], b.get("year", ""))
                 return self.send_json({"ok": True, "task": tid})

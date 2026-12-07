@@ -923,6 +923,12 @@ function nameInbox(path, folder){
   const g = showGuess(base(folder));
   openFixerFor(path, folder, {show:g.title, year:g.year, season:g.season ?? 1});
 }
+async function splitTwoParter(fi, xi){
+  const f = UN.folders[fi], x = f.files[xi];
+  if (!confirm(`Split ${base(x.path)} as a two-part episode?\n\nIt listens to both halves to find which two episodes of ${f.guess.show} season ${f.guess.season} they are, cuts it at the chapter between them and sends both to Tdarr. Takes a minute or two.`)) return;
+  try { const r = await api("/api/split/unmatched",{body:{path:x.path, show:f.guess.show, year:f.guess.year, season:f.guess.season}}); MINE.add(r.task); toast("✂ Working out the two halves…"); }
+  catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
 async function retryInbox(p){ try{ const r=await api("/api/retry/inbox",{body:{folder:decodeURIComponent(p)}}); toast(esc(r.msg)); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
 
 function tdarr(v){
@@ -970,8 +976,9 @@ async function unmatched(v){
     <div class="card"><div class="tile" style="padding-top:0">${thumb({title:f.guess.show, year:f.guess.year, kind:"tv"})}
       <div class="main"><div class="t" style="font-size:16px">${esc(f.guess.show)} ${f.guess.year?`<span class="muted" style="font-weight:500">(${esc(f.guess.year)})</span>`:""}</div>
         <div class="d">season ${f.guess.season} · ${f.files.length} title(s) · <span class="mono">${esc(f.name)}</span></div></div></div>
-      ${f.files.map((x,xi)=>`<div class="row"><span class="fb-ic">🎞</span><div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${gb(x.size)} · ${ago(x.mtime)}</div></div>
+      ${f.files.map((x,xi)=>`<div class="row"><span class="fb-ic">🎞</span><div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${x.duration?hms(x.duration)+" · ":""}${gb(x.size)} · ${ago(x.mtime)}${x.duration>=2100?` · <span style="color:var(--warn)">long – maybe a two-part episode</span>`:""}</div></div>
         ${(S?.tasks||[]).some(k=>k.state==="running" && k.label.startsWith(base(x.path))) ? `<span class="pill run">moving…</span>` : `
+          ${x.duration>=2100 ? `<button class="btn sm" onclick="splitTwoParter(${fi},${xi})">✂ Two-parter</button>` : ""}
           <button class="btn sm" onclick="extraDialog(UN.folders[${fi}].files[${xi}].path, {kind:'tv', title:UN.folders[${fi}].guess.show, year:UN.folders[${fi}].guess.year, season:UN.folders[${fi}].guess.season})">🎁 Extra</button>
           <button class="btn sm danger" onclick="fbTrashPaths([UN.folders[${fi}].files[${xi}].path], ()=>unmatched($('#view')))">🗑</button>
           <button class="btn sm primary" onclick="openFixer(${fi},${xi})">Name it</button>`}</div>`).join("")}
