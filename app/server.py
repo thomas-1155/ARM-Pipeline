@@ -852,6 +852,59 @@ def organiser_hold(path, hold):
     return {"ok": True}
 
 
+_subs_lib = {"t": 0}
+
+
+def subs_to_library(force=False):
+    """Give library episodes the subtitles the matcher already downloaded, as '<episode>.en.srt' next to the file,
+    so Jellyfin doesn't have to fetch them again. Never touches an episode that already has a subtitle file."""
+    if not setting("copy_subs_to_library") or (not force and now() - _subs_lib["t"] < 900) or not TVSHOWS.exists():
+        return 0
+    _subs_lib["t"] = now()
+    cache = {}
+    for f in SUB_CACHE.rglob("*.srt"):
+        m = EP_RE.search(f.name)
+        if m:
+            show = letters(re.sub(r"\s*-?\s*S\d+E\d+.*$", "", f.stem, flags=re.I) or f.parent.name)
+            cache.setdefault((show, int(m.group(1)), int(m.group(2))), f)
+    n = 0
+    for sd in TVSHOWS.iterdir():
+        if not sd.is_dir() or sd.name.startswith((".", "_")):
+            continue
+        fm = FOLDER_RE.match(sd.name)
+        show = letters(fm.group("name") if fm else sd.name)
+        for season in sd.glob("Season *"):
+            try:
+                names = [f.name for f in season.iterdir()]
+            except OSError:
+                continue
+            for v in season.iterdir():
+                if v.suffix.lower() not in VIDEO_EXT or v.name.startswith("."):
+                    continue
+                m = EP_RE.search(v.name)
+                if not m or m.group(3):          # two-part files: the subtitles of one part wouldn't fit
+                    continue
+                if any(x.startswith(v.stem) and x.lower().endswith((".srt", ".ass", ".ssa", ".vtt", ".sub")) for x in names):
+                    continue
+                src = cache.get((show, int(m.group(1)), int(m.group(2))))
+                if not src:
+                    continue
+                try:
+                    dst = season / f"{v.stem}.en.srt"
+                    shutil.copyfile(src, dst)
+                    try:
+                        os.chown(dst, OWNER_UID, OWNER_GID)
+                    except OSError:
+                        pass
+                    n += 1
+                except OSError as e:
+                    jlog("subs to library", v.name, e)
+    if n:
+        jlog(f"subtitles: gave {n} library episode(s) the matcher's subtitles")
+        _jf["pending"] = True
+    return n
+
+
 def hold_watch():
     """Put new TV rips on hold when you asked for it (globally, or for that disc while it ripped)."""
     if not DONE_TV.exists():
@@ -1675,7 +1728,7 @@ DEFAULTS = {
     "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
-    "auto_tv_ident": True, "split_two_parters": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
+    "auto_tv_ident": True, "copy_subs_to_library": True, "split_two_parters": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
     "disk_scratch_warn_gb": 100, "disk_nas_warn_pct": 90, "notify_disk": True,
     "cpu_temp_warn_c": 90, "notify_temp": True,
     "trash_days": 7,
@@ -5205,6 +5258,7 @@ def watch_loop():
             extras_watch()
             subs_prefetch_watch()
             hold_watch()
+            subs_to_library()
             check_makemkv()
             migrate_off_nas()
             maybe_backup()
