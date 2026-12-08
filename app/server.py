@@ -416,6 +416,7 @@ def arm_start_now(job_id):
         title, manual, status = row
         if "wait" not in str(status or "").lower():
             raise RuntimeError("This job isn't waiting any more – ARM has already started.")
+        stop_precheck("you pressed Start now")
         sets = {"title_manual": manual or title or "Unknown"}
         if "hasnicetitle" in cols:
             sets["hasnicetitle"] = 1
@@ -575,6 +576,19 @@ def _parse_makemkv_info(text):
     return [v for v in t.values() if v.get("dur")]
 
 
+def stop_precheck(why=""):
+    """Make sure our title check isn't holding the drive when ARM starts ripping."""
+    busy = [k for k, v in PRECHECK.items() if isinstance(v, dict) and v.get("state") == "reading"]
+    try:
+        arm_exec("pkill -KILL -f '^pipeline-precheck' || true", timeout=15, user="root")
+    except Exception:
+        pass
+    for k in busy:
+        PRECHECK[k] = {"state": "error", "error": "stopped so ARM can start ripping"}
+    if busy:
+        jlog("title check stopped –", why)
+
+
 def precheck_disc(j):
     """During ARM's countdown, list the disc's titles and compare ARM's main-feature pick with TMDb's runtime."""
     jid = j["job_id"]
@@ -588,14 +602,18 @@ def precheck_disc(j):
         tm = tmdb_movie_info(j.get("title") or "", j.get("year") or "")
         PRECHECK[jid] = judge_titles(prev["titles"], prev.get("arm_pick"), tm.get("runtime"), key)
         return
-    if not j.get("wait_until") or j["wait_until"] - now() < 150:   # not enough time left to read the disc safely
+    if not j.get("wait_until") or j["wait_until"] - now() < 200:   # not enough time left to read the disc safely
         return
     PRECHECK[jid] = {"state": "reading", "key": key}
 
     def work():
         out = ARM_LOGS / f".titles-{jid}.txt"
         try:
-            arm_exec(f"makemkvcon -r --minlength=0 info dev:/dev/sr0 > /home/arm/logs/.titles-{jid}.txt 2>&1", timeout=140, user="arm")
+            # `timeout` runs inside the container: stopping the docker exec alone would leave MakeMKV running and
+            # holding the drive, and ARM's own rip then fails with "Failed to open disc"
+            # renamed to "pipeline-precheck" so it can be stopped without touching ARM's own MakeMKV runs
+            arm_exec("timeout -s KILL 110 bash -c 'exec -a pipeline-precheck makemkvcon -r --minlength=120 info dev:/dev/sr0'"
+                     f" > /home/arm/logs/.titles-{jid}.txt 2>&1", timeout=130, user="arm")
             text = out.read_text(errors="replace") if out.exists() else ""
         except Exception as e:
             PRECHECK[jid] = {"state": "error", "error": str(e)}
@@ -4092,6 +4110,9 @@ def watch_events():
         jid, st = j["job_id"], (j.get("status") or "").lower()
         prev = _W["arm"].get(jid)
         _W["arm"][jid] = st
+        reading = isinstance(PRECHECK.get(jid), dict) and PRECHECK[jid].get("state") == "reading"
+        if reading and ("wait" not in st or (j.get("wait_until") and j["wait_until"] - now() < 45)):
+            stop_precheck(f"job #{jid} is about to rip")
         if "wait" in st and j.get("active"):
             try:
                 enrich_jobs([j])
