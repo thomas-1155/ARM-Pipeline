@@ -41,9 +41,22 @@ git reset --quiet --hard "$NEW"
 status updated "updated to v$REMOTE_VER"
 
 if git diff --quiet "$OLD" "$NEW" -- Dockerfile; then
-  docker restart pipeline >/dev/null           # code is bind-mounted, a restart is enough
+  docker restart -t 30 pipeline >/dev/null 2>&1   # code is bind-mounted, a restart is enough
 else
   (cd "$COMPOSE_DIR" && docker compose up -d --build pipeline)   # new system packages
+fi
+
+# Never leave the app stopped. A restart can fail half-way (the old process stuck finishing a read from the
+# NAS shows up as a "zombie"); keep trying to start it for a few minutes and say so if it still won't come up.
+for i in $(seq 1 20); do
+  [ "$(docker inspect -f '{{.State.Running}}' pipeline 2>/dev/null)" = "true" ] && break
+  sleep 15
+  docker start pipeline >/dev/null 2>&1 || (cd "$COMPOSE_DIR" && docker compose up -d pipeline >/dev/null 2>&1)
+done
+if [ "$(docker inspect -f '{{.State.Running}}' pipeline 2>/dev/null)" != "true" ]; then
+  status failed "updated to v$REMOTE_VER but the app wouldn't start again - run: docker start pipeline"
+  logger -t pipeline-update "app did not come back after updating to v$REMOTE_VER"
+  exit 1
 fi
 logger -t pipeline-update "updated $(git rev-parse --short "$OLD") -> $(git rev-parse --short "$NEW") (v$REMOTE_VER)"
 echo "updated to v$REMOTE_VER"
