@@ -830,12 +830,21 @@ HOLD_JOBS = {}                                        # ARM job id -> title lett
 _inbox_seen = {"set": None}
 
 
-def organiser_run_now():
-    """Start the TV organiser now instead of waiting up to 5 minutes (also retries subtitle waits straight away)."""
+def organiser_run_now(folder=None):
+    """Start the TV organiser now instead of waiting up to 5 minutes (also retries subtitle waits straight away).
+    With a folder: the organiser does just that one, skipping its 'wait until the copy has settled' pause."""
+    RUN_NOW.parent.mkdir(parents=True, exist_ok=True)
+    if folder:
+        d = safe_under(folder, DONE_TV)
+        if not d.is_dir():
+            raise ValueError("that folder isn't waiting for the organiser")
+        if running_now().get("matcher"):
+            raise RuntimeError("the matcher is busy with another disc – this one goes next once you press it again")
+        RUN_NOW.write_text(json.dumps({"folder": str(d), "at": now()}))
+        return {"ok": True}
     if DONE_TV.exists():
         for d in DONE_TV.iterdir():
             (d / ".nosubs").unlink(missing_ok=True)
-    RUN_NOW.parent.mkdir(parents=True, exist_ok=True)
     RUN_NOW.write_text(str(now()))
     return {"ok": True}
 
@@ -5602,7 +5611,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/library/to-extra":
                 return self.send_json(library_to_extra(b["path"], b.get("cat", "extras"), b.get("name", "")))
             if p == "/api/organiser/run":
-                return self.send_json(organiser_run_now())
+                return self.send_json(organiser_run_now(b.get("folder")))
             if p == "/api/organiser/hold":
                 return self.send_json(organiser_hold(b["path"], bool(b.get("hold", True))))
             if p == "/api/arm/hold":

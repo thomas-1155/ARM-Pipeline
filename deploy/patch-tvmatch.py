@@ -221,6 +221,31 @@ SKIP = '''        # ALREADY-HAVE: don't encode an episode Jellyfin already has
 '''
 
 
+RUN_ONE_PRE = '''    # RUN-ONE: the app's "Match this now" names one folder in .run-now – do just that one, straight away
+    only = None
+    trigger = Path("/mnt/scratch/tvmatch/.run-now")
+    try:
+        req = trigger.read_text().strip()
+        if req.startswith("{"):
+            only = json.loads(req).get("folder")
+            trigger.write_text(str(time.time()))      # used up: later runs go back to doing every folder
+    except Exception:
+        pass
+'''
+RUN_ONE_IN = '''        if only and str(folder) != only:
+            continue
+        if only:
+            (folder / ".hold").unlink(missing_ok=True)
+            (folder / ".nosubs").unlink(missing_ok=True)
+            if any(folder.rglob("*.mkv")):
+                try:
+                    process(folder, key)
+                except Exception as e:
+                    log(f"ERROR    '{folder.name}': {e}")
+            continue
+'''
+
+
 def main():
     p = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / "scripts/tvmatch.py")
     s = orig = p.read_text()
@@ -276,6 +301,11 @@ def main():
         assert anchor in s, "main loop anchor not found"
         s = s.replace(anchor, "        if (folder / \".hold\").exists():\n            continue          # HOLD: you're naming these yourself in the app\n" + anchor, 1)
         done.append("folders you put on hold in the app are left alone")
+    if "# RUN-ONE" not in s:
+        anchor = "    for folder in sorted(p for p in INBOX.iterdir() if p.is_dir()):\n"
+        assert anchor in s, "main loop header not found"
+        s = s.replace(anchor, RUN_ONE_PRE + anchor + RUN_ONE_IN, 1)
+        done.append("'Match this now' runs the matcher on just that folder")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:

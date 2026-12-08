@@ -896,7 +896,8 @@ function organiser(v){
         <div class="d">${i.files} file(s) · ${gb(i.size)} · <span class="mono">${esc(i.name)}</span></div>${why}</div>
       <div class="acts">${state}${i.nosubs?`<button class="btn sm" onclick="retryInbox('${encodeURIComponent(i.path)}')">Retry now</button>`:""}
         ${i.held ? `<button class="btn sm primary" data-p="${esc(i.path)}" onclick="orgHold(this.dataset.p, false)">▶ Let the matcher do the rest</button>`
-          : (run && base(run.folder)===i.name) ? "" : `<button class="btn sm" data-p="${esc(i.path)}" onclick="orgHold(this.dataset.p, true)">⏸ Hold</button>`}</div></div>
+          : (run && base(run.folder)===i.name) ? "" : `<button class="btn sm" data-p="${esc(i.path)}" onclick="orgHold(this.dataset.p, true)">⏸ Hold</button>
+            <button class="btn sm primary" data-p="${esc(i.path)}" onclick="orgRunOne(this.dataset.p)" ${run?"disabled title='the matcher is busy with another disc'":""}>▶ Match now</button>`}</div></div>
       ${i.held ? `<div style="margin:-4px 0 10px 56px">${(i.videos||[]).map(x=>`<div class="row"><span class="fb-ic">🎞</span>
           <div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${x.duration?hms(x.duration):""} · ${gb(x.size)}${x.duration>5400?" · probably the play-all":""}</div></div>
           <button class="btn sm" data-p="${esc(x.path)}" onclick="playIn(this.dataset.p)">▶</button>
@@ -914,6 +915,10 @@ function organiser(v){
 }
 async function orgHold(path, hold){
   try { await api("/api/organiser/hold",{body:{path, hold}}); toast(hold ? "⏸ On hold – the matcher will leave it alone" : "▶ Handed to the matcher – it starts within a minute"); poll(); }
+  catch(e){ toast("❌ "+esc(e.message), 8000); }
+}
+async function orgRunOne(folder){
+  try { await api("/api/organiser/run",{body:{folder}}); toast("▶ Matching this disc now – it'll show as “matching now” in a moment"); setTimeout(poll, 4000); }
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function orgRunNow(){
