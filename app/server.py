@@ -939,6 +939,12 @@ def stage_summary():
                 if m and (letters(m["name"]), m["year"]) in idx:
                     v["encoded"] = True
                     leftovers += 1
+        if key == "rip" and vids:
+            # MakeMKV writes continuously while ripping; anything untouched for hours is a leftover of a failed rip
+            for v in vids:
+                if now() - v.get("mtime", now()) > 3 * 3600:
+                    v["stale"] = True
+                    leftovers += 1
         out.append({"key": key, "label": label, "path": str(root), "count": len(vids) - leftovers, "leftovers": leftovers,
                     "size": sum(v["size"] for v in vids), "files": vids[:200]})
     return out

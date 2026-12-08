@@ -645,7 +645,7 @@ function stageList(k){
       return {...f, st: w ? `🎞 encoding now · ${Math.round(w.percentage||0)}%` : stage(x).label, now: !!w};
     })).sort((a,b)=> b.now - a.now);
   return `<div style="margin-top:12px">${items.length ? items.map(f=>`
-    <div class="row" ${f.encoded?`style="opacity:.7;cursor:pointer" onclick="go('cleanup')"`:""}><div class="main"><div class="t">${esc(f.rel)}</div><div class="d">${f.encoded?`<span style="color:var(--ok)">✔ already encoded into your library</span> – leftover original, clear it in Cleanup`:f.now?`<span style="color:var(--accent)">${esc(f.st)}</span>`:esc(f.st)} · ${gb(f.size)} · ${ago(f.mtime)}</div></div></div>`).join("")
+    <div class="row" ${f.encoded?`style="opacity:.7;cursor:pointer" onclick="go('cleanup')"`:f.stale?`style="opacity:.7;cursor:pointer" onclick="FB.root='raw';FB.path='';go('files')"`:""}><div class="main"><div class="t">${esc(f.rel)}</div><div class="d">${f.encoded?`<span style="color:var(--ok)">✔ already encoded into your library</span> – leftover original, clear it in Cleanup`:f.stale?`<span style="color:var(--warn)">leftover from a rip that didn't finish</span> – delete it in Files → Raw rips`:f.now?`<span style="color:var(--accent)">${esc(f.st)}</span>`:esc(f.st)} · ${gb(f.size)} · ${ago(f.mtime)}</div></div></div>`).join("")
     : `<div class="empty">Nothing here.</div>`}</div>`;
 }
 
