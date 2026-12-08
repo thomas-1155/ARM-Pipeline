@@ -914,6 +914,41 @@ def subs_to_library(force=False):
     return n
 
 
+def match_soon_watch():
+    """A TV disc just finished ripping: start the matcher on its folder right away instead of after the settle wait."""
+    q = _W.get("match_soon") or []
+    if not q or not DONE_TV.exists():
+        return
+    if running_now().get("matcher"):
+        return                       # busy with another disc: try again on the next pass
+    new_q, started = [], False
+    for item in q:
+        t, path, title = item
+        if now() - t > 1800:
+            continue                 # gave up after 30 min – the normal 5-minute run has it by now
+        if started:
+            new_q.append(item)       # one at a time; the next waits for this one
+            continue
+        d = DONE_TV / Path(str(path)).name if path else None
+        if not d or not d.is_dir():
+            key = letters(re.sub(r"\(\d{4}\)", "", title))[:10]
+            cands = [x for x in DONE_TV.iterdir() if x.is_dir() and now() - x.stat().st_mtime < 900 and letters(x.name).startswith(key)]
+            d = max(cands, key=lambda x: x.stat().st_mtime) if cands else None
+        if not d or not any(d.rglob("*.mkv")):
+            new_q.append(item)       # ARM hasn't moved it into place yet
+            continue
+        if (d / ".hold").exists():
+            continue                 # you're naming this one yourself
+        try:
+            organiser_run_now(str(d))
+            started = True
+            jlog("matching straight after the rip:", d.name)
+        except Exception as e:
+            jlog("match after rip:", e)
+            new_q.append(item)
+    _W["match_soon"] = new_q
+
+
 def hold_watch():
     """Put new TV rips on hold when you asked for it (globally, or for that disc while it ripped)."""
     if not DONE_TV.exists():
@@ -1737,7 +1772,7 @@ DEFAULTS = {
     "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
-    "auto_tv_ident": True, "copy_subs_to_library": True, "split_two_parters": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
+    "auto_tv_ident": True, "match_when_ripped": True, "copy_subs_to_library": True, "split_two_parters": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
     "disk_scratch_warn_gb": 100, "disk_nas_warn_pct": 90, "notify_disk": True,
     "cpu_temp_warn_c": 90, "notify_temp": True,
     "trash_days": 7,
@@ -4196,6 +4231,8 @@ def watch_events():
             notify("error", f"❌ Rip failed: {title}\n{(j.get('errors') or 'see ARM log')[:200]}")
         elif st == "success":
             record("ripped", title, j.get("video_type") or "")
+            if j.get("video_type") == "series" and setting("match_when_ripped"):
+                _W.setdefault("match_soon", []).append((now(), j.get("path") or "", title))
             if setting("notify_rip_done"):
                 took = f" in {j['job_length']}" if j.get("job_length") else ""
                 if extras_get(jid):
@@ -5267,6 +5304,7 @@ def watch_loop():
             extras_watch()
             subs_prefetch_watch()
             hold_watch()
+            match_soon_watch()
             subs_to_library()
             check_makemkv()
             migrate_off_nas()
