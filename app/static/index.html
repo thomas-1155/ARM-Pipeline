@@ -1450,7 +1450,7 @@ async function shows(v, force){
   if (tab!=="shows") return;
   clearTimeout(VRT); if (VR.running) VRT = setTimeout(()=>{ if (tab==="shows") shows($("#view")); }, 8000);
   const vtask = (S?.tasks||[]).find(t=>t.id===VR.task);
-  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
+  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
   const vOf = x => VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || [];
   const verdictMap = x => { const m = {}; vOf(x).forEach(r=>String(r.episode).split("-").forEach(e=>m[`${r.season}|${+e}`]=r)); return m; };
   const wrong = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="wrong").map(r=>({...r, show:x})));
@@ -1560,6 +1560,11 @@ async function verifyStart(show){
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 function _wrongList(){ return SH.flatMap(x => (VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || []).filter(r=>r.verdict==="wrong")); }
+async function autofixNow(){
+  if (!confirm("Run the auto-fix once, now?\n\n1) Full re-scan of every show\n2) Moves every episode that's at least 75% clearly another episode (loops renamed together, each file moved at most once)\n3) Second check of what moved – that pass never moves anything\n\nEvery rename is listed in 🧾 Changes with Undo. Takes several hours.")) return;
+  try { const r = await api("/api/verify/autofix",{body:{threshold:0.75}}); MINE.add(r.task); toast("🌙 Auto-fix started – you'll get a message when it's done"); setTimeout(()=>shows($("#view")), 1500); }
+  catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
 async function verifyFull(){
   if (!confirm("Full re-scan of every TV show?\n\n• Episodes that aren't confirmed: fresh subtitles are downloaded for every episode, each is compared with the whole show (all seasons), and when an episode's own subtitle looks wrong the next-best one is tried.\n• Confirmed (green) episodes: only re-checked against the subtitles already saved – no downloads.\n\nRuns in the background and can take several hours. If OpenSubtitles' daily download limit runs out, it carries on with saved subtitles and the nightly run picks up the rest.")) return;
   try { const r = await api("/api/verify/start",{body:{full:true}}); MINE.add(r.task); toast("🔁 Full re-scan started"); setTimeout(()=>shows($("#view")), 1500); }
