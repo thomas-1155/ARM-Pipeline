@@ -2487,11 +2487,66 @@ def busy_paths():
     return {b for b in out if b}
 
 
+_TDARR_MAP = (("/rips/movies/", DONE_MOV), ("/tvready/", READY), ("/nas/", MEDIA_ROOT), ("/rips/", SCRATCH_MEDIA / "completed"))
+
+
 def _tdarr_to_local(p):
-    for pre, root in (("/rips/movies/", DONE_MOV), ("/tvready/", READY), ("/nas/", MEDIA_ROOT), ("/rips/", SCRATCH_MEDIA / "completed")):
+    for pre, root in _TDARR_MAP:
         if p.startswith(pre):
             return str(root / p[len(pre):])
     return p
+
+
+def _local_to_tdarr(p):
+    """Reverse of _tdarr_to_local: the path Tdarr knows a local file by."""
+    p = str(p)
+    for pre, root in sorted(_TDARR_MAP, key=lambda x: -len(str(x[1]))):
+        r = str(root)
+        if p == r or p.startswith(r + "/"):
+            return pre + p[len(r) + 1:]
+    return p
+
+
+def active_paths():
+    """Files being worked on this very moment (encoding in Tdarr, or a disc ripping into its raw folder).
+    Unlike busy_paths() this leaves out files that are only waiting in Tdarr's queue."""
+    td = _tdarr_cache.get("data") or {}
+    out = {_tdarr_to_local(str(w.get("file"))) for w in td.get("workers", []) if w.get("file")}
+    rip = (running_now().get("rip") or {}).get("target")
+    if rip and rip != "disc":
+        out.add(str(RAW / rip))
+    return out
+
+
+def _queued_under(src):
+    """Tdarr queue entries for src itself or anything inside it: [(tdarr_path, local_path, library_id)]."""
+    td = _tdarr_cache.get("data") or {}
+    out = []
+    for q in td.get("queue", []):
+        f = str(q.get("file") or "")
+        loc = _tdarr_to_local(f)
+        if loc == str(src) or loc.startswith(str(src) + "/"):
+            out.append((f, loc, q.get("library")))
+    return out
+
+
+def _tdarr_follow_rename(moves):
+    """After renaming files Tdarr had queued: forget the old names and get Tdarr to pick up the new ones.
+    moves: [(old_tdarr_path, new_local_path, library_id)]. Best effort - Tdarr's own scan catches anything missed."""
+    done, notes = 0, []
+    h = {"x-api-key": TDARR_KEY} if TDARR_KEY else {}
+    for old, new_local, lib in moves:
+        new = _local_to_tdarr(new_local)
+        try:
+            tdarr("FileJSONDB", "removeOne", {"docID": old})
+            if lib:
+                http_json(f"{TDARR_URL}/api/v2/scan-files", "POST",
+                          {"data": {"scanConfig": {"dbID": lib, "arrayOrPath": [new], "mode": "scanFindNew"}}}, h, timeout=20)
+            done += 1
+        except Exception as e:
+            notes.append(f"{base_name(new)}: {e}")
+    _tdarr_cache["t"] = 0
+    return done, notes
 
 
 def browse(root_key, rel=""):
@@ -2502,6 +2557,7 @@ def browse(root_key, rel=""):
     if not d.is_dir():
         raise FileNotFoundError("folder not found")
     busy = {_tdarr_to_local(b) for b in busy_paths()}
+    act = active_paths()
     entries = []
     for e in sorted(os.scandir(d), key=lambda e: (not e.is_dir(), e.name.lower())):
         if e.name.startswith(".") or e.name == TRASH_NAME:
@@ -2513,7 +2569,8 @@ def browse(root_key, rel=""):
             continue
         isdir = e.is_dir()
         inuse = any(b == str(p) or b.startswith(str(p) + "/") for b in busy)
-        entries.append({"name": e.name, "dir": isdir, "unident": isdir and p.parent == UNIDENT, "size": dir_size(p) if isdir else st.st_size,
+        working = any(b == str(p) or b.startswith(str(p) + "/") for b in act)
+        entries.append({"working": working, "queued": inuse and not working,"name": e.name, "dir": isdir, "unident": isdir and p.parent == UNIDENT, "size": dir_size(p) if isdir else st.st_size,
                         "mtime": st.st_mtime, "video": (not isdir) and p.suffix.lower() in VIDEO_EXT,
                         "busy": inuse, "path": str(p)})
     relp = str(d.relative_to(root)) if d != root else ""
@@ -2535,8 +2592,10 @@ def file_info(path):
             "audio": tr("audio"), "subs": tr("subtitle"), "size": p.stat().st_size}
 
 
-def rename_by_hand(path, new_name):
-    """Rename a file or folder on the Ripper SSD (same folder, new name)."""
+def rename_by_hand(path, new_name, with_folder=False):
+    """Rename a file or folder on the Ripper SSD (same folder, new name).
+    Files that are only waiting in Tdarr's queue can be renamed too - Tdarr is told about the new name.
+    with_folder: for a file whose folder carries the same name (Movie (2008)/Movie (2008).mkv), rename the folder to match."""
     roots = [v[1] for v in FILE_ROOTS.values()]
     try:
         src = safe_under(path, *roots)
@@ -2549,19 +2608,50 @@ def rename_by_hand(path, new_name):
     protected = _protected_dirs()
     if src in protected:
         raise PermissionError("that's one of the pipeline's own folders")
-    busy = {_tdarr_to_local(b) for b in busy_paths()}
-    if any(b == str(src) or b.startswith(str(src) + "/") for b in busy):
-        raise PermissionError("in use right now (ripping or in Tdarr)")
+    tdarr_status()                      # fresh view of what Tdarr is doing
+    act = active_paths()
+    folder = src.parent if (with_folder and src.is_file()) else None
+    if folder is not None and (folder in protected or folder.name != src.stem):
+        folder = None                   # only rename a folder that's named after this file
+    check = folder or src
+    if any(b == str(check) or b.startswith(str(check) + "/") for b in act):
+        raise PermissionError("in use right now (ripping or being encoded) - try again when it's finished")
     if src.is_file() and src.suffix and not Path(new_name).suffix:
         new_name += src.suffix          # keep .mkv if it was left off
     dst = src.with_name(new_name)
-    if dst.exists():
+    if dst.exists() and dst != src:
         raise FileExistsError(f"'{new_name}' already exists here")
+    new_folder = None
+    if folder is not None:
+        new_folder = folder.with_name(Path(new_name).stem)
+        if new_folder == folder:
+            new_folder = None
+        elif new_folder.exists():
+            raise FileExistsError(f"a folder called '{new_folder.name}' already exists")
+    queued = _queued_under(check)
     os.rename(src, dst)
+    final = dst
+    if new_folder is not None:
+        os.rename(folder, new_folder)
+        final = new_folder / dst.name
     _dirsize.clear()
-    record("renamed", str(dst).replace(str(SCRATCH_MEDIA) + "/", "Ripper SSD/").replace("/mnt/scratch/", "Ripper SSD/"),
-           f"was {src.name}")
-    return {"ok": True, "path": str(dst), "name": dst.name}
+
+    def _swap(loc, old, new):
+        old = str(old)
+        return str(new) + loc[len(old):] if (loc == old or loc.startswith(old + "/")) else loc
+
+    def _now_at(loc):
+        loc = _swap(loc, src, dst)
+        return _swap(loc, folder, new_folder) if new_folder is not None else loc
+    moved_q, notes = _tdarr_follow_rename([(f, _now_at(loc), lib) for f, loc, lib in queued]) if queued else (0, [])
+    was = src.name + (f" (folder {folder.name})" if new_folder is not None else "")
+    record("renamed", _ssd_label(final), f"was {was}")
+    msg = ""
+    if queued:
+        msg = (f"Tdarr's queue updated to the new name" if not notes
+               else "Tdarr couldn't be updated straight away - it will pick up the new name on its next scan")
+    return {"ok": True, "path": str(final), "name": final.name, "folder": new_folder.name if new_folder else None,
+            "tdarr": msg, "tdarr_errors": notes}
 
 
 def trash_by_hand(paths, note=""):
@@ -5630,7 +5720,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/files/to-movie":
                 return self.send_json(unidentified_to_movie(b["path"], b["title"], b["year"]))
             if p == "/api/files/rename":
-                return self.send_json(rename_by_hand(b["path"], b["name"]))
+                return self.send_json(rename_by_hand(b["path"], b["name"], bool(b.get("with_folder"))))
             if p == "/api/files/move":
                 return self.send_json(move_by_hand(b.get("paths", []), b["root"], b.get("dest", "")))
             if p == "/api/files/mkdir":

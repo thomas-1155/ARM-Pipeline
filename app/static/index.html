@@ -1183,7 +1183,8 @@ async function files(v, keep){
         <div class="small muted">💬 ${i.subs.map(a=>esc(`${a.lang} ${a.codec}`)).join(" · ") || "no subtitles"}</div>`}
       <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
         ${e.video ? `<button class="btn sm primary" onclick="fbPlay(FB.open)">▶ Play</button>` : ""}
-        ${e.busy ? `<span class="pill run">in use</span>` : `
+        ${e.working ? `<span class="pill run">in use</span>` : e.busy ? `<span class="pill">waiting in Tdarr</span>
+          <button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>` : `
           <button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>
           <button class="btn sm" onclick="moveDialog([FB.open])">📦 Move</button>
           ${e.video && FB.root!=="trash" ? `<button class="btn sm" onclick="fbEpisode(FB.open)">📺 Name as episode</button>
@@ -1211,10 +1212,10 @@ async function files(v, keep){
           <input type="checkbox" ${FB.sel.has(e.path)?"checked":""} ${e.busy?"disabled":""} onclick="event.stopPropagation(); fbSel(${i}, this.checked)">
           <span class="fb-ic">${icon(e)}</span>
           <div class="main"><div class="t" style="white-space:normal;word-break:break-word">${esc(e.name)}</div>
-            <div class="d">${gb(e.size)} · ${ago(e.mtime)}${e.busy?` · <span style="color:var(--accent)">in use</span>`:""}</div>
+            <div class="d">${gb(e.size)} · ${ago(e.mtime)}${e.working?` · <span style="color:var(--accent)">in use</span>`:e.busy?` · <span class="muted">waiting in Tdarr</span>`:""}</div>
             ${FB.open===e.path ? infoBox(e) : ""}</div>
           ${e.unident && !e.busy ? `<button class="btn sm" onclick="event.stopPropagation(); fbToMovie(${i})">🎬 Name it → Tdarr</button>` : ""}
-          ${e.dir && !e.busy ? `<button class="btn sm" title="Rename" onclick="event.stopPropagation(); fbRename(FB.view[${i}].path)">✏️</button>` : ""}
+          ${!e.working ? `<button class="btn sm" title="Rename" onclick="event.stopPropagation(); fbRename(FB.view[${i}].path, ${e.dir})">✏️</button>` : ""}
           ${e.dir?`<span class="muted">›</span>`:""}</div>`).join("") : `<div class="empty">Nothing here.</div>`}
     </div>
     ${FB.sel.size ? `<div class="fb-bar"><span>${FB.sel.size} selected · ${gb(selSize)}</span>
@@ -1250,11 +1251,21 @@ async function fbToMovie(i){
         files($("#view")); }
   catch(err){ toast("❌ "+esc(err.message), 8000); }
 }
-async function fbRename(path){
+async function fbRename(path, isDir){
   const old = base(path), name = prompt("New name:", old);
   if (!name || name === old) return;
-  try { const r = await api("/api/files/rename",{body:{path, name}});
-        toast(`✏️ Renamed to <b>${esc(r.name)}</b>`); if (FB.open===path) FB.open = r.path; files($("#view")); }
+  const parts = path.split("/"), folder = parts[parts.length-2] || "", stem = old.replace(/\.[^.]+$/, "");
+  let with_folder = false;
+  if (!isDir && folder === stem) {
+    const nstem = name.replace(/\.[^.]+$/, "");
+    with_folder = nstem !== folder && confirm(`Rename the folder to match?\n\n${folder}\n→ ${nstem}`);
+  }
+  try { const r = await api("/api/files/rename",{body:{path, name, with_folder}});
+        toast(`✏️ Renamed to <b>${esc(r.name)}</b>` + (r.folder?`<br><span class="muted">folder: ${esc(r.folder)}</span>`:"") +
+              (r.tdarr?`<br><span class="muted">${esc(r.tdarr)}</span>`:""), 6000);
+        if (FB.open===path) FB.open = r.path;
+        if (r.folder && FB.path) FB.path = FB.path.split("/").slice(0,-1).concat(r.folder).join("/");
+        files($("#view")); }
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function fbTrash(list){
