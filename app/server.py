@@ -3932,6 +3932,271 @@ def verify_fix_season(season_dir):
     return {"ok": True, "changes": renumber_episodes(plan)}
 
 
+# ------------------------------------------------------------------ suggested fixes for one show
+SEASON_DIR_RE = re.compile(r"^season\s*0*(\d+)$", re.I)
+
+
+def _show_dir(show):
+    d = safe_under(TVSHOWS / show, TVSHOWS)
+    if not d.is_dir() or d.parent != TVSHOWS.resolve():
+        raise FileNotFoundError("show folder not found")
+    return d
+
+
+def _ep_files(folder, recurse=True):
+    it = folder.rglob("*") if recurse else folder.iterdir()
+    out = []
+    for f in it:
+        if not f.is_file() or f.suffix.lower() not in VIDEO_EXT or "/_trash/" in str(f) or f.name.startswith("."):
+            continue
+        if any(_is_extras_dir(x) for x in f.relative_to(folder).parts[:-1]):
+            continue
+        if EP_RE.search(f.name):
+            out.append(f)
+    return out
+
+
+def _name_prefix(fname):
+    """'Futurama S07E01.mp4' -> 'Futurama'; 'Bones (2005) - S04E16 - Title.mkv' -> 'Bones'"""
+    m = EP_RE.search(fname)
+    pre = fname[:m.start()] if m else ""
+    pre = re.sub(r"\(\d{4}\)", "", pre)
+    return re.sub(r"[\s._\-]+$", "", pre).strip(" ._-")
+
+
+def _group_of(p):
+    """A video and its side files (subtitles, nfo, thumbnails) - they move together."""
+    return [p] + sorted(f for f in p.parent.iterdir() if f != p and f.is_file() and f.name.startswith(p.stem + "."))
+
+
+def _verify_repath(pairs):
+    """Keep the episode-check results attached to files/folders that moved."""
+    con = verify_db()
+    for a, b in pairs:
+        a, b = str(a), str(b)
+        con.execute("UPDATE OR REPLACE verify SET path=? WHERE path=?", (b, a))
+        con.execute("UPDATE OR REPLACE verify SET path=? || substr(path, ?) WHERE path LIKE ?", (b, len(a) + 1, a + "/%"))
+    con.commit()
+    con.close()
+
+
+def show_suggestions(show):
+    """Everything worth fixing in one show, as a list you can tick and apply:
+    folders Jellyfin won't read as seasons, episodes in the wrong season folder, files from another show,
+    episodes the check heard as a different one, numbers past the season's end - plus what's still unchecked."""
+    sd = _show_dir(show)
+    m = FOLDER_RE.match(sd.name)
+    name = m.group("name") if m else sd.name
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    out = []
+    files = _ep_files(sd)
+    # 1) season folders Jellyfin won't recognise ("Volume 08", "Disc 2", ...)
+    for d in sorted(x for x in sd.iterdir() if x.is_dir() and not x.name.startswith((".", "_")) and not _is_extras_dir(x.name)):
+        if SEASON_DIR_RE.match(d.name) or d.name.lower() == "specials":
+            continue
+        seasons = [_ep_of(f)[0] for f in _ep_files(d)]
+        if not seasons:
+            continue
+        n = max(set(seasons), key=seasons.count)
+        if seasons.count(n) != len(seasons):
+            out.append({"id": f"info:{d.name}", "kind": "info", "title": f"“{d.name}” mixes seasons",
+                        "detail": "its files are named for several seasons – sort it out in Files or by hand"})
+            continue
+        target = sd / f"Season {n:02d}"
+        out.append({"id": f"folder:{d.name}", "kind": "folder", "pick": True,
+                    "title": f"Rename folder “{d.name}” → “{target.name}”" if not target.exists() else f"Move “{d.name}” into “{target.name}”",
+                    "detail": f"Jellyfin only reads folders called “Season NN” – its {len(seasons)} episode(s) are all S{n:02d}"})
+    # 2) episodes sitting in another season's folder, and files that belong to a different show
+    shows = {letters(FOLDER_RE.match(x.name).group("name") if FOLDER_RE.match(x.name) else x.name): x
+             for x in TVSHOWS.iterdir() if x.is_dir() and not x.name.startswith((".", "_"))}
+    me = letters(name)
+    for f in files:
+        rel = str(f.relative_to(sd))
+        if str(f) in busy:
+            continue
+        pre = letters(_name_prefix(f.name))
+        if pre and not (pre.startswith(me) or me.startswith(pre)):
+            other = shows.get(pre) or next((v for k, v in shows.items() if k.startswith(pre) or pre.startswith(k)), None)
+            se, ep = _ep_of(f)
+            if other is None or other == sd:
+                out.append({"id": f"info:{rel}", "kind": "info", "title": f"{f.name} looks like another show",
+                            "detail": f"it's named “{_name_prefix(f.name)}”, which isn't in your TV library – move or delete it by hand"})
+                continue
+            twin = next((g for g in _ep_files(other) if _ep_of(g) == (se, ep)), None)
+            if twin and twin.stat().st_size == f.stat().st_size:
+                out.append({"id": f"other:{rel}", "kind": "dupe", "pick": True,
+                            "title": f"Delete {rel} – it's a stray copy",
+                            "detail": f"identical to {other.name}/{twin.parent.name}/{twin.name} (same size) – goes to the library trash"})
+            elif twin:
+                out.append({"id": f"info:{rel}", "kind": "info", "title": f"{f.name} belongs to {other.name}",
+                            "detail": f"but {other.name} already has S{se:02d}E{ep:02d} (a different file) – review both by hand"})
+            else:
+                out.append({"id": f"other:{rel}", "kind": "other", "pick": True,
+                            "title": f"Move {f.name} to {other.name}",
+                            "detail": f"it's named for {other.name}, not {name} → {other.name}/Season {se:02d}"})
+            continue
+        par = SEASON_DIR_RE.match(f.parent.name)
+        se = _ep_of(f)[0]
+        if par and f.parent.parent == sd and int(par.group(1)) != se:
+            out.append({"id": f"place:{rel}", "kind": "place", "pick": False,
+                        "title": f"Move {f.name} → Season {se:02d}",
+                        "detail": f"it's named S{se:02d} but sits in {f.parent.name} – Jellyfin goes by the folder. "
+                                  f"If the folder is the right one, rename the file instead"})
+    # 3) what the episode check heard
+    con = verify_db()
+    rows = con.execute("SELECT path, season, best, best_season, score, best_score, detail, verdict FROM verify WHERE path LIKE ?",
+                       (str(sd) + "/%",)).fetchall()
+    con.close()
+    checked = {r[0] for r in rows}
+    for path, se, best, bse, ls, bs, detail, verdict in rows:
+        p = Path(path)
+        if verdict != "wrong" or not best or not p.exists() or str(p) in busy:
+            continue
+        bse = bse if bse is not None else se
+        conf = _autofix_conf(ls or 0, bs or 0)
+        tag = f"S{bse:02d}E{best:02d}"
+        out.append({"id": f"ep:{p.relative_to(sd)}", "path": str(p), "kind": "rename" if bse == se else "season", "pick": conf >= 0.75 and (bs or 0) >= 0.15,
+                    "conf": round(conf * 100), "title": f"{p.name} → {tag}",
+                    "detail": f"{detail} · {round(conf * 100)}% sure"})
+    # 4) numbers past the season's end (bonus features named as episodes)
+    sh = next((x for x in show_checklist() if letters(x["name"]) == me), None)
+    for s in (sh or {}).get("seasons", []):
+        for e in s.get("extra", []):
+            if e.get("path") and Path(e["path"]).is_relative_to(sd):
+                out.append({"id": f"extra:{Path(e['path']).relative_to(sd)}", "kind": "extra", "pick": False,
+                            "title": f"Move S{s['season']:02d}E{e['episode']:02d} to Extras", "detail": e["why"]})
+        if s.get("missing"):
+            miss = ", ".join(f"E{n:02d}" for n in s["missing"][:12]) + (" …" if len(s["missing"]) > 12 else "")
+            out.append({"id": f"info:missing{s['season']}", "kind": "info", "title": f"Season {s['season']} is missing {miss}",
+                        "detail": "apply the fixes above first – a renamed episode often fills a gap. What's left needs ripping"})
+    unchecked = [f for f in files if str(f) not in checked]
+    if unchecked:
+        out.append({"id": "check", "kind": "check", "pick": not VERIFY["running"],
+                    "title": f"Listen to the {len(unchecked)} episode(s) not checked yet",
+                    "detail": "runs the episode check on this show (in the background); new suggestions show up here when it's done"})
+    order = {"folder": 0, "dupe": 1, "other": 1, "place": 2, "rename": 3, "season": 3, "extra": 4, "check": 5, "info": 6}
+    out.sort(key=lambda x: (order.get(x["kind"], 9), x["title"]))
+    return {"show": sd.name, "suggestions": out, "running": VERIFY["running"]}
+
+
+def _move_files(pairs, run, show, note):
+    for a, b in pairs:
+        if b.exists():
+            raise FileExistsError(f"{b.name} already exists in {b.parent.name}")
+    for a, b in pairs:
+        b.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(a, b)
+    chown_tree(pairs[0][1].parent) if pairs else None
+    journal_change(run, show, note, [(str(a), str(b)) for a, b in pairs])
+    _verify_repath(pairs)
+
+
+def apply_suggestions(show, ids):
+    """Apply the ticked suggestions: folders first, then strays, then episode renames (loops renamed together),
+    then extras, then (if asked) start the check. Every rename goes in 🧾 Changes with Undo."""
+    sd = _show_dir(show)
+    ids = set(ids)
+    run = f"fix-{int(now())}"
+    done, problems = [], []
+
+    def current(kinds):
+        return {x["id"]: x for x in show_suggestions(sd.name)["suggestions"] if x["id"] in ids and x["kind"] in kinds}
+    for sid in current({"folder"}):
+        d = sd / sid.split(":", 1)[1]
+        try:
+            n = max(set(s := [_ep_of(f)[0] for f in _ep_files(d)]), key=s.count)
+            target = sd / f"Season {n:02d}"
+            if not target.exists():
+                _move_files([(d, target)], run, sd.name, f"folder {d.name} → {target.name}")
+            else:
+                pairs = [(g, target / g.name) for f in _ep_files(d, recurse=False) for g in _group_of(f)]
+                _move_files(pairs, run, sd.name, f"{d.name} → {target.name}")
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+            done.append(f"{d.name} → {target.name}")
+        except Exception as e:
+            problems.append(f"{d.name}: {e}")
+    for sid, x in current({"other", "dupe", "place"}).items():
+        f = sd / sid.split(":", 1)[1]
+        try:
+            se, ep = _ep_of(f)
+            if x["kind"] == "dupe":
+                moved, errs = move_to_trash([str(g) for g in _group_of(f)])
+                if errs:
+                    raise RuntimeError("; ".join(errs))
+                con = verify_db(); con.execute("DELETE FROM verify WHERE path=?", (str(f),)); con.commit(); con.close()
+                record("trashed", f"TV Shows/{sd.name}/{f.relative_to(sd)}", json.dumps({"kind": "stray duplicate", "why": x["detail"]}),
+                       round(f.stat().st_size / 1e9, 2) if f.exists() else None, None)
+                done.append(f"deleted stray {f.name}")
+            elif x["kind"] == "other":
+                pre = letters(_name_prefix(f.name))
+                other = next(v for v in TVSHOWS.iterdir() if v.is_dir() and (
+                    (k := letters(FOLDER_RE.match(v.name).group("name") if FOLDER_RE.match(v.name) else v.name)) == pre or k.startswith(pre) or pre.startswith(k)) and v != sd)
+                dest = other / f"Season {se:02d}"
+                _move_files([(g, dest / g.name) for g in _group_of(f)], run, other.name, f"{f.name} moved in from {sd.name}")
+                done.append(f"{f.name} → {other.name}")
+            else:
+                dest = sd / f"Season {se:02d}"
+                _move_files([(g, dest / g.name) for g in _group_of(f)], run, sd.name, f"{f.parent.name}/{f.name} → {dest.name}")
+                done.append(f"{f.name} → {dest.name}")
+        except Exception as e:
+            problems.append(f"{f.name}: {e}")
+    eps = current({"rename", "season"})
+    con = verify_db()
+    rows = {r[0]: r for r in con.execute("SELECT path, season, best, best_season, best_score FROM verify WHERE verdict='wrong' AND path LIKE ?",
+                                         (str(sd) + "/%",))}
+    con.close()
+    by_folder, cross = {}, []
+    for sid in eps:
+        p = sd / sid.split(":", 1)[1]
+        r = rows.get(str(p))
+        if not r:
+            continue
+        _, se, best, bse, bs = r
+        bse = bse if bse is not None else se
+        if bse == se:
+            by_folder.setdefault(p.parent, {})[str(p)] = (best, bs or 0)
+        else:
+            cross.append((p, bse, best))
+    for folder, plan in by_folder.items():
+        want = {}
+        for path, (ep, bs) in plan.items():
+            if ep not in want or bs > want[ep][1]:
+                want[ep] = (path, bs)
+        final = {path: ep for ep, (path, _) in want.items()}
+        for path in set(plan) - set(final):
+            problems.append(f"{Path(path).name}: another file has a stronger claim on E{plan[path][0]:02d}")
+        try:
+            res = renumber_episodes(final, journal=run)
+            done += [f"{r['from']} → {r['to']}" for r in res]
+        except Exception as e:
+            problems.append(f"{folder.name}: {e}")
+    for p, bse, best in cross:
+        try:
+            move_to_season(p, bse, best, journal=run)
+            done.append(f"{p.name} → S{bse:02d}E{best:02d}")
+        except Exception as e:
+            problems.append(f"{p.name}: {e}")
+    for sid in current({"extra"}):
+        p = sd / sid.split(":", 1)[1]
+        try:
+            library_to_extra(str(p), "extras", f"Bonus {EP_RE.search(p.name).group(0).upper()}")
+            done.append(f"{p.name} → Extras")
+        except Exception as e:
+            problems.append(f"{p.name}: {e}")
+    started = None
+    if "check" in ids:
+        try:
+            started = verify_start(sd.name)
+        except Exception as e:
+            problems.append(f"episode check: {e}")
+    _shows["t"] = 0
+    _jf["pending"] = True
+    return {"ok": True, "done": done, "problems": problems, "run": run, "task": started}
+
+
 def verify_mark_ok(path):
     """You listened and it's right: stop flagging it (until the file changes)."""
     p = safe_under(path, TVSHOWS)
@@ -5529,6 +5794,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"titles": rip_titles(), "held": sorted(HOLD_JOBS)})
             if p == "/api/library/shows":
                 return self.send_json(show_checklist(q.get("force") == "1"))
+            if p == "/api/shows/suggest":
+                return self.send_json(show_suggestions(q["show"]))
             if p == "/api/redo":
                 return self.send_json(redo_load())
             if p == "/api/verify":
@@ -5753,6 +6020,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(revert_run(b["run"]) if b.get("run") else revert_changes(b.get("ids", [])))
             if p == "/api/verify/autofix":
                 return self.send_json({"task": autofix_start(float(b.get("threshold", 0.75)))})
+            if p == "/api/shows/fix":
+                return self.send_json(apply_suggestions(b["show"], b.get("ids", [])))
             if p == "/api/verify/fix-season":
                 return self.send_json(verify_fix_season(b["dir"]))
             if p == "/api/verify/renumber":

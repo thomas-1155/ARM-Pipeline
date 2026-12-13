@@ -1524,7 +1524,8 @@ async function shows(v, force){
               const r = vm[`${se.season}|${n}`], isX = (se.extra||[]).some(e=>e.episode===n), vc = isX ? " xtra" : r ? (r.verdict==="wrong"?" bad":r.verdict==="ok"?" chk":"") : "";
               const click = c==="lib" && se.paths?.[n] ? ` style="cursor:pointer" onclick="reviewEp(this.dataset.p)" data-p="${esc(se.paths[n])}"` : "";
               return `<span class="epc ${c}${vc}"${click} title="E${n}: ${isX?"doesn't exist – season has "+se.total+" episodes · ":""}${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
-        <div style="margin-top:10px"><button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button></div>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm primary" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="fixDialog(this.dataset.show)">💡 Suggested fixes</button>
+          <button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button></div>
         ${x.not_started.length ? `<div class="small muted" style="margin-top:8px">Not ripped yet: season${x.not_started.length>1?"s":""} ${x.not_started.join(", ")}</div>` : ""}
         ${(x.unreadable||[]).length ? `<details style="margin-top:8px"><summary class="small" style="color:var(--warn)">${x.unreadable.length} video file(s) without an SxxEyy in the name – not counted, so they can show up as “missing”</summary>
           <div class="small mono muted" style="margin-top:4px">${x.unreadable.map(esc).join("<br>")}</div></details>` : ""}
@@ -1556,6 +1557,39 @@ async function shows(v, force){
     <div class="small muted" style="margin:10px 2px">Episode counts come from TMDb. A show's other seasons are listed once you have at least one episode of the show. Multi-part episodes (S01E16-E17) count as both.</div>`;
 }
 
+const FIXK = {folder:"📁", place:"↪️", other:"📦", dupe:"🗑", rename:"🔢", season:"🔀", extra:"🎁", check:"🔎", info:"ℹ️"};
+let FIX = null;
+async function fixDialog(show){
+  openModal(`<h2 style="margin-top:0">💡 ${esc(show)}</h2><div><span class="spin"></span> Looking through the show…</div>`);
+  try { FIX = await api(`/api/shows/suggest?show=${encodeURIComponent(show)}`); }
+  catch(e){ openModal(`<h2 style="margin-top:0">💡 ${esc(show)}</h2><div class="alert error">${esc(e.message)}</div><button class="btn" onclick="closeModal()">Close</button>`); return; }
+  const sg = FIX.suggestions, act = sg.filter(x=>x.kind!=="info"), info = sg.filter(x=>x.kind==="info");
+  openModal(`<h2 style="margin-top:0">💡 ${esc(FIX.show)}</h2>
+    ${act.length ? `<div class="small muted" style="margin-bottom:8px">Ticked ones are the safe bets. Low-confidence guesses are left unticked – tap 🔍 to hear them first.</div>
+      ${act.map(x=>`<label class="row" style="align-items:flex-start;cursor:pointer;gap:10px">
+        <input type="checkbox" class="fixc" data-id="${esc(x.id)}" ${x.pick?"checked":""} style="margin-top:3px">
+        <div class="main"><div class="t" style="white-space:normal">${FIXK[x.kind]||"•"} ${esc(x.title)}${x.conf!=null?` <span class="pill ${x.conf>=75?"ok":"warn"}">${x.conf}%</span>`:""}</div>
+          <div class="d" style="white-space:normal">${esc(x.detail)}</div></div>
+        ${x.path ? `<button class="btn sm" data-p="${esc(x.path)}" onclick="event.preventDefault(); closeModal(); reviewEp(this.dataset.p)">🔍</button>` : ""}</label>`).join("")}
+      <div style="display:flex;gap:8px;margin-top:12px"><button class="btn primary" onclick="fixApply()">Apply ticked</button><button class="btn" onclick="closeModal()">Cancel</button></div>`
+      : `<div class="alert ok" style="cursor:default">Nothing to fix that the app can see.</div>`}
+    ${info.length ? `<div style="margin-top:12px">${info.map(x=>`<div class="small" style="margin:4px 0">${FIXK.info} <b>${esc(x.title)}</b> <span class="muted">– ${esc(x.detail)}</span></div>`).join("")}</div>` : ""}
+    <div class="small muted" style="margin-top:10px">Every rename and move is listed in 🧾 Changes with Undo. Deleted strays go to the library trash.</div>
+    ${!act.length ? `<button class="btn" style="margin-top:10px" onclick="closeModal()">Close</button>` : ""}`);
+}
+async function fixApply(){
+  const ids = [...document.querySelectorAll(".fixc:checked")].map(c=>c.dataset.id);
+  if (!ids.length) { toast("Nothing ticked"); return; }
+  openModal(`<h2 style="margin-top:0">💡 ${esc(FIX.show)}</h2><div><span class="spin"></span> Applying ${ids.length} fix(es)…</div>`);
+  try { const r = await api("/api/shows/fix",{body:{show:FIX.show, ids}});
+        if (r.task) MINE.add(r.task);
+        openModal(`<h2 style="margin-top:0">💡 ${esc(FIX.show)}</h2>
+          ${r.done.length?`<div class="alert ok" style="cursor:default">✅ ${r.done.length} done<div class="small" style="margin-top:4px">${r.done.map(esc).join("<br>")}</div></div>`:""}
+          ${r.problems.length?`<div class="alert error" style="cursor:default">⚠ ${r.problems.length} left alone<div class="small" style="margin-top:4px">${r.problems.map(esc).join("<br>")}</div></div>`:""}
+          ${r.task?`<div class="small muted">🔎 Episode check started – open 💡 again when it's finished for anything new it finds.</div>`:""}
+          <div style="display:flex;gap:8px;margin-top:12px"><button class="btn" onclick="undoRun('${esc(r.run)}'); closeModal()">↶ Undo all of this</button><button class="btn primary" onclick="closeModal(); shows($('#view'), true)">Done</button></div>`); }
+  catch(e){ openModal(`<div class="alert error">${esc(e.message)}</div><button class="btn" onclick="closeModal()">Close</button>`); }
+}
 function reviewEp(path){
   const r = Object.values(VR.shows).flat().find(x=>x.path===path);
   const m = base(path).match(/S(\d+)E(\d+)/i), show = path.split("/").slice(-3)[0], g = showGuess(show);
