@@ -483,6 +483,9 @@ function hero({kind, label, title, sub, meta, pct, poster, backdrop, right, acti
     </div></div>`;
 }
 const chip = (t, cls="") => `<span class="chip ${cls}">${t}</span>`;
+/* drive names: "sr1 · DH16AFSH" (model's last word is the useful bit) */
+const driveLabel = name => { const d=(S?.drives||[]).find(x=>x.name===name); const m=String(d?.model||"").trim().split(/\s+/).pop(); return m ? `${name} · ${m}` : (name||"drive"); };
+const trayWords = t => ({1:"Empty – pop a disc in",2:"Tray is open",3:"Reading the disc…",4:"Disc loaded"}[t] || "Idle");
 function greeting(){
   const h = new Date().getHours();
   return h < 5 ? "Up late" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
@@ -496,35 +499,49 @@ function loadOvHistory(){
 function overview(v){
   const r = S.running, w = worker();
   const ripS = stage("rip"), mov = stage("movies"), inbox = stage("tvinbox"), work = stage("work"), ready = stage("ready"), un = stage("unmatched");
-  const job = (S.arm.jobs||[]).find(j=>j.active);
-  const st = String(job?.status||"").toLowerCase();
-  const waiting = job && st.includes("wait") && job.wait_until;
+  const activeJobs = (S.arm.jobs||[]).filter(j=>j.active);
+  const job = activeJobs[0];
+  const isWaiting = j => String(j?.status||"").toLowerCase().includes("wait") && j.wait_until;
+  const waiting = activeJobs.some(isWaiting);
   const queue = (S.tdarr.queue||[]).length, errs = (S.tdarr.errors||[]).length;
   const eta = S.tdarr.eta;
   loadOvHistory();
 
-  /* --- rip hero --- */
-  let ripHero;
-  if (job) {
+  /* --- rip hero(es): one per active disc, so two drives each get their own --- */
+  const multi = (S.drives||[]).length > 1;
+  const ripHeroFor = job => {
+    const rip = (r.rips||[]).find(x => x.job_id===job.job_id || (x.drive && x.drive===job.drive)) || ((r.rips||[]).length===1 && activeJobs.length===1 ? r.rip : null);
     const pst = jobPoster(job);
     const bd = posterOf({title:String(job.title||"").replace(/-+/g," "), year:job.year, kind: job.video_type==="series"?"tv":"movie"}).backdrop;
     const pr = job.progress || {};
-    const meta = [chip(job.video_type==="series"?"📺 TV":"🎬 Movie"), chip(esc(job.disctype||"disc")),
+    const meta = [multi && job.drive ? chip("💿 "+esc(driveLabel(job.drive))) : "", chip(job.video_type==="series"?"📺 TV":"🎬 Movie"), chip(esc(job.disctype||"disc")),
       job.extras ? chip("🎞 Extras mode","run") : "", job.duplicate ? chip("📀 already owned","warn") : "",
       job.mainfeature!=null && !job.extras ? chip(job.mainfeature ? "Main feature only" : "All titles") : ""].join("");
-    if (waiting) {
-      ripHero = hero({kind:"arm", label:"Disc in – waiting for you", color:"var(--warn)", poster:pst, backdrop:bd,
+    if (isWaiting(job)) {
+      return hero({kind:"arm", label:"Disc in – waiting for you", color:"var(--warn)", poster:pst, backdrop:bd,
         title: `${esc(job.title)} ${job.year?`<span class="yr">${esc(job.year)}</span>`:""}`,
         sub: `<div class="countdown" data-until="${job.wait_until}"><b class="cd-num">${hms(Math.max(0, job.wait_until - Date.now()/1000))}</b> until ripping starts<div class="bar"><i class="cd-bar" style="background:var(--warn)"></i></div></div>`,
         meta, actions: `<button class="btn sm primary" onclick="startNow(${job.job_id})">▶ Start now</button>
           ${!job.extras && job.video_type!=="series" ? `<button class="btn sm" onclick="xArm(${job.job_id}, '${esc(String(job.title||"").replace(/'/g,""))}')">🎞 Extras</button>` : ""}
           <button class="btn sm" onclick="go('arm')">Details</button>` + (job.precheck?.wrong ? `<div class="small" style="color:var(--err);width:100%;margin-top:4px">⚠️ ARM would rip the wrong title (${hms(job.precheck.arm_pick.dur)}) – TMDb says ${job.precheck.runtime} min. Use Extras.</div>` : "")});
-    } else {
-      ripHero = hero({kind:"arm", label: r.rip ? "Ripping · whole disc" : esc(job.status||"working"), poster:pst, backdrop:bd,
-        title: `${esc(job.title)} ${job.year?`<span class="yr">${esc(job.year)}</span>`:""}`,
-        sub: pr.task ? esc(pr.task) : r.rip ? `${esc(r.rip.mode||"")}` : "", meta,
-        pct: pr.overall!=null ? pr.overall : null});
     }
+    return hero({kind:"arm", label: rip ? "Ripping · whole disc" : esc(job.status||"working"), poster:pst, backdrop:bd,
+      title: `${esc(job.title)} ${job.year?`<span class="yr">${esc(job.year)}</span>`:""}`,
+      sub: pr.task ? esc(pr.task) : rip ? `${esc(rip.mode||"")}` : "", meta,
+      pct: pr.overall!=null ? pr.overall : null});
+  };
+  let ripHero;
+  if (activeJobs.length) {
+    ripHero = activeJobs.map(ripHeroFor).join("");
+    // the other drive is free: say so, so it's obvious a second disc can go in
+    const busy = new Set(activeJobs.map(j=>j.drive).filter(Boolean));
+    const free = multi ? (S.drives||[]).filter(d=>!busy.has(d.name)) : [];
+    if (free.length && activeJobs.length===1) ripHero += hero({kind:"arm", label:"💿 "+esc(driveLabel(free[0].name)), idle:"💿", color:"var(--dim)",
+      title: trayWords(free[0].tray), sub:"Free – a second disc can go in"});
+  } else if (multi) {
+    ripHero = hero({kind:"arm", label:"Ripper · "+S.drives.length+" drives", idle:"💿", color:"var(--dim)",
+      title: S.drives.every(d=>d.tray===1||d.tray===2) ? "Both drives empty – pop discs in" : S.drives.map(d=>`${esc(driveLabel(d.name))}: ${trayWords(d.tray).toLowerCase()}`).join(" · "),
+      sub: ripS.count ? `${ripS.count} finished rip(s) waiting to move on` : "Nothing ripping right now"});
   } else {
     const trayTxt = {1:"Drive empty – pop a disc in", 2:"Tray is open", 3:"Drive is reading…", 4:"Disc loaded"}[S.tray] || "Drive idle";
     ripHero = hero({kind:"arm", label:"Ripper", idle:"💿", color:"var(--dim)", title: trayTxt,
@@ -548,7 +565,7 @@ function overview(v){
 
   /* --- pipeline --- */
   const steps = [
-    {k:"rip", ic:"💿", label:"Rip", val: ripS.count, sub: r.rip ? "ripping" : waiting ? "waiting" : "idle", busy: !!r.rip},
+    {k:"rip", ic:"💿", label:"Rip", val: ripS.count, sub: (r.rips||[]).length>1 ? (r.rips.length+" ripping") : r.rip ? "ripping" : waiting ? "waiting" : "idle", busy: !!r.rip},
     {k:"tvinbox", ic:"📺", label:"Match TV", val: inbox.count + work.count, sub: r.matcher ? "matching" : inbox.count ? "waiting" : "idle", busy: !!r.matcher, alert: un.count>0},
     {k:"ready", ic:"🎞", label:"Encode", val: queue || (ready.count + mov.count), sub: w ? Math.round(w.percentage||0)+"%" : "idle", busy: !!(w||r.encode), alert: errs>0},
     {k:"jellyfin", ic:"🍿", label:"Jellyfin", val: "✓", sub: "library"},
@@ -713,7 +730,7 @@ function arm(v){
           <div style="flex:1;min-width:0">
             <div style="display:flex;align-items:flex-start;gap:10px">
               <div style="flex:1;min-width:0"><div class="t" style="font-size:${big?18:15}px"><b>${esc(j.title||j.label||"Unknown")}</b> ${j.year?`<span class="muted">(${esc(j.year)})</span>`:""}</div>
-                <div class="d">#${j.job_id} · ${esc(j.label||"")}</div></div>
+                <div class="d">#${j.job_id} · ${esc(j.label||"")}${(S.drives||[]).length>1 && j.drive ? ` · 💿 ${esc(driveLabel(j.drive))}` : ""}</div></div>
               <span class="pill ${j.active?"run":/fail/i.test(j.status)?"err":"ok"}">${esc(j.status||"?")}</span>
             </div>
             ${big ? `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px 14px;margin-top:10px;font-size:14px">
@@ -751,14 +768,17 @@ function arm(v){
   };
   v.innerHTML = `
     ${S.arm.error ? `<div class="alert info">${esc(S.arm.error)}</div>` : ""}
-    ${active.length ? active.map(j=>jobCard(j,true)).join("") : `<div class="heroes" style="grid-template-columns:1fr">${hero({label:"Drive", idle:"💿", color:"var(--dim)",
-        title:{1:"Empty – pop a disc in",2:"Tray is open",3:"Reading the disc…",4:"Disc loaded"}[S.tray] || "Idle",
-        sub:"Discs show up here while ARM counts down, so you can fix the title, switch to extras or start straight away."})}</div>`}
+    ${active.length ? active.map(j=>jobCard(j,true)).join("") : `<div class="heroes" style="grid-template-columns:1fr">${hero({label:(S.drives||[]).length>1?"Drives":"Drive", idle:"💿", color:"var(--dim)",
+        title:(S.drives||[]).length>1 ? S.drives.map(d=>`${esc(driveLabel(d.name))}: ${trayWords(d.tray).toLowerCase()}`).join(" · ") : trayWords(S.tray),
+        sub:"Discs show up here while ARM counts down, so you can fix the title, switch to extras or start straight away."+((S.drives||[]).length>1?" Both drives can rip at the same time.":"")})}</div>`}
     ${active.some(j=>j.video_type==="series" || /season|disc|S\d+D\d+/i.test(j.title||"")) ? `<div class="card" id="riptitles">${ripTitlesHtml()}</div>` : ""}
     <div class="card"><h2>Drive & ARM</h2>
-      <div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div></div>
+      ${(S.drives||[]).length>1 ? S.drives.map(d=>{ const j=active.find(x=>x.drive===d.name);
+        return `<div class="row"><div class="main"><div class="d">💿 ${esc(d.name)}${d.model?` · ${esc(d.model)}`:""}</div>
+          <div class="t">${j ? `${esc(j.title||j.label||"disc")} – ${esc(j.status||"working")}` : ({1:"closed, no disc",2:"open",3:"not ready",4:"disc loaded"}[d.tray]||"unknown")}</div></div></div>`; }).join("")
+        : `<div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div></div></div>`}
+      <div class="row"><div class="main"><div class="small muted">Restart only goes ahead when no rip is running on any drive. Tray open or closed doesn't matter.</div></div>
         <button class="btn sm" onclick="armRestart()">Restart ARM safely</button></div>
-      <div class="small muted">Restart only goes ahead when no rip is running. Tray open or closed doesn't matter.</div>
     </div>
     <div class="card"><h2>Previous jobs</h2>${past.length ? past.map(j=>jobCard(j,false)).join("") : `<div class="empty">None yet.</div>`}</div>`;
   tickCountdowns();

@@ -188,8 +188,28 @@ def processes():
     return procs
 
 
+def proc_drive(cmd):
+    """Which drive a makemkvcon / ARM ripper process is working on ('sr1'), from its command line."""
+    for i, c in enumerate(cmd):
+        if c.startswith("dev:"):
+            return dev_name(c)
+        if c == "-d" and i + 1 < len(cmd):
+            return dev_name(cmd[i + 1])
+    return ""
+
+
+def proc_job(cmd):
+    """ARM job id from makemkvcon's --progress=/home/arm/logs/progress/<job>.log (None if not there)."""
+    for c in cmd:
+        if c.startswith("--progress="):
+            m = re.search(r"/(\d+)\.\w+$", c)
+            return int(m.group(1)) if m else None
+    return None
+
+
 def running_now():
     rip = match = enc = None
+    rips, armdrives = [], []
     armjob = False
     for p in processes():
         joined = " ".join(p["cmd"])
@@ -197,10 +217,16 @@ def running_now():
         if exe.startswith("python") and len(p["cmd"]) > 1:
             exe = os.path.basename(p["cmd"][1])
         if "makemkvcon" in exe:
+            if "pipeline-precheck" in joined or " info " in f" {joined} ":
+                continue
             dest = next((c for c in p["cmd"] if c.startswith("/home/arm/media/raw/")), "")
-            rip = {"pid": p["pid"], "target": os.path.basename(dest) or "disc", "mode": "all titles" if " all " in f" {joined} " else "single title"}
+            one = {"pid": p["pid"], "target": os.path.basename(dest) or "disc", "mode": "all titles" if " all " in f" {joined} " else "single title",
+                   "drive": proc_drive(p["cmd"]), "job_id": proc_job(p["cmd"])}
+            rips.append(one)
+            rip = rip or one
         elif "arm/ripper/main.py" in joined:
             armjob = True
+            armdrives.append(proc_drive(p["cmd"]))
         elif "mkv-match" in joined and "match" in p["cmd"]:
             i = p["cmd"].index("match")
             folder = p["cmd"][i + 1] if i + 1 < len(p["cmd"]) else ""
@@ -215,7 +241,8 @@ def running_now():
                 i = p["cmd"].index("-Z")
                 preset = p["cmd"][i + 1] if i + 1 < len(p["cmd"]) else ""
             enc = {"pid": p["pid"], "file": src, "preset": preset, "elapsed": proc_elapsed(p["pid"])}
-    return {"rip": rip, "armjob": armjob or bool(rip), "matcher": match, "encode": enc}
+    return {"rip": rip, "rips": rips, "armjob": armjob or bool(rip), "armdrives": [d for d in armdrives if d],
+            "matcher": match, "encode": enc}
 
 
 def proc_elapsed(pid):
@@ -228,10 +255,35 @@ def proc_elapsed(pid):
         return None
 
 
-def tray_status():
+def drives():
+    """Optical drives this container can see: DRIVES="/dev/sr0,/dev/sr1" if set, else every /dev/srN mapped in."""
+    devs = [d.strip() for d in E("DRIVES", "").split(",") if d.strip()]
+    return devs or sorted(glob.glob("/dev/sr[0-9]*"), key=lambda d: int(re.sub(r"\D", "", d) or 0)) or [DRIVE]
+
+
+def dev_name(dev):
+    """'/dev/sr1', 'sr1' -> 'sr1' ('' when unknown)."""
+    m = re.search(r"(sr\d+)", str(dev or ""))
+    return m.group(1) if m else ""
+
+
+def drive_info():
+    out = []
+    for d in drives():
+        n = dev_name(d)
+        model = ""
+        try:
+            model = " ".join(Path(f"/sys/block/{n}/device/{k}").read_text().strip() for k in ("vendor", "model")).strip()
+        except Exception:
+            pass
+        out.append({"dev": d, "name": n, "model": model, "tray": tray_status(d)})
+    return out
+
+
+def tray_status(dev=None):
     """0 no info, 1 no disc, 2 tray open, 3 not ready, 4 disc ok."""
     try:
-        fd = os.open(DRIVE, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(dev or DRIVE, os.O_RDONLY | os.O_NONBLOCK)
         try:
             return fcntl.ioctl(fd, 0x5326)
         finally:
@@ -295,14 +347,23 @@ def arm_wait_deadline(logfile):
     return None
 
 
-def rip_progress():
-    """Read MakeMKV's progress file (path taken from the running makemkvcon command line)."""
-    pfile = None
+def rip_progress(job_id=None, drive=None):
+    """Read MakeMKV's progress file (path taken from the running makemkvcon command line).
+    With two drives ripping, pick the makemkvcon for this job (by its progress file) or this drive."""
+    cands = []
     for p in processes():
-        if "makemkvcon" in exe_name(p["cmd"]):
-            for c in p["cmd"]:
-                if c.startswith("--progress="):
-                    pfile = c.split("=", 1)[1].replace("/home/arm/logs", str(ARM_LOGS), 1)
+        if "makemkvcon" in exe_name(p["cmd"]) and "pipeline-precheck" not in " ".join(p["cmd"]):
+            pf = next((c.split("=", 1)[1] for c in p["cmd"] if c.startswith("--progress=")), None)
+            if pf:
+                cands.append((proc_job(p["cmd"]), proc_drive(p["cmd"]), pf))
+    pick = None
+    if job_id is not None:
+        pick = next((c for c in cands if c[0] == int(job_id)), None)
+    if not pick and drive:
+        pick = next((c for c in cands if c[1] and c[1] == dev_name(drive)), None)
+    if not pick and len(cands) == 1 and (job_id is None or cands[0][0] is None):
+        pick = cands[0]
+    pfile = pick[2].replace("/home/arm/logs", str(ARM_LOGS), 1) if pick else None
     if not pfile or not os.path.isfile(pfile):
         return None
     cur = tot = mx = None
@@ -346,15 +407,14 @@ def arm_jobs(limit=15):
             r["maxlength"] = cfg.get("MAXLENGTH")
             r["wait_time"] = cfg.get("MANUAL_WAIT_TIME")
         con.close()
-        prog = None
         for r in rows:
             st = (r.get("status") or "").lower()
             r["active"] = st not in ("success", "fail", "failed", "")
             if r["active"] and "wait" in st:
                 r["wait_until"] = arm_wait_deadline(r.get("logfile"))
             if r["active"] and "wait" not in st:
-                prog = prog or rip_progress()
-                r["progress"] = prog
+                r["progress"] = rip_progress(r["job_id"], r.get("devpath"))
+            r["drive"] = dev_name(r.get("devpath"))
         return {"jobs": rows}
     except Exception as e:
         return {"error": f"ARM DB read failed: {e}", "jobs": []}
@@ -428,9 +488,9 @@ def arm_start_now(job_id):
     return {"ok": True}
 
 
-def eject_drive():
+def eject_drive(dev=None):
     try:
-        fd = os.open(DRIVE, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(dev or DRIVE, os.O_RDONLY | os.O_NONBLOCK)
         try:
             fcntl.ioctl(fd, 0x5309)  # CDROMEJECT
         finally:
@@ -453,13 +513,34 @@ def arm_abandon(job_id):
         row = con.execute("SELECT * FROM job WHERE job_id=?", (int(job_id),)).fetchone()
         if not row:
             raise RuntimeError(f"job {job_id} not found")
-        before = sum(1 for p in processes() if "arm/ripper/main.py" in " ".join(p["cmd"])
-                     or "makemkvcon" in os.path.basename(p["cmd"][0]))
-        arm_exec("pkill -TERM -f '[m]akemkvcon'; pkill -TERM -f '[r]ipper/main.py'; sleep 3; "
-                 "pkill -KILL -f '[m]akemkvcon'; pkill -KILL -f '[r]ipper/main.py'; true")
+        row = dict(row)
+        dn = dev_name(row.get("devpath"))
+        jid = int(job_id)
+
+        def mine(p):
+            """Only this job's rip: its makemkvcon (by progress file or drive) and ARM's ripper for its drive."""
+            j = " ".join(p["cmd"])
+            if "pipeline-precheck" in j:
+                return False
+            if "makemkvcon" in os.path.basename(p["cmd"][0]):
+                return proc_job(p["cmd"]) == jid or (dn and proc_drive(p["cmd"]) == dn) or not dn
+            if "arm/ripper/main.py" in j:
+                return (dn and proc_drive(p["cmd"]) == dn) or not dn
+            return False
+
+        other_drives = {d for d in running_now()["armdrives"] if d != dn}
+        if not dn and other_drives:
+            raise RuntimeError("ARM didn't record which drive this job is on, and another drive is ripping – "
+                               "use Abandon on ARM's own page so the other rip isn't stopped too")
+        before = sum(1 for p in processes() if mine(p))
+        if dn:
+            mk = f"'[m]akemkvcon.*(progress/{jid}\\.|dev:/dev/{dn}( |$))'"
+            rp = f"'[r]ipper/main\\.py.*(/dev/)?{dn}( |$)'"
+        else:
+            mk, rp = "'[m]akemkvcon'", "'[r]ipper/main.py'"
+        arm_exec(f"pkill -TERM -f {mk}; pkill -TERM -f {rp}; sleep 3; pkill -KILL -f {mk}; pkill -KILL -f {rp}; true")
         time.sleep(1)
-        left = sum(1 for p in processes() if "arm/ripper/main.py" in " ".join(p["cmd"])
-                   or "makemkvcon" in os.path.basename(p["cmd"][0]))
+        left = sum(1 for p in processes() if mine(p))
         targets = range(max(0, before - left))
         sets = {"status": "fail", "errors": "Abandoned from the pipeline app",
                 "stop_time": time.strftime("%Y-%m-%d %H:%M:%S")}
@@ -475,10 +556,11 @@ def arm_abandon(job_id):
         con.commit()
     finally:
         con.close()
-    ejected = eject_drive()
+    dev = f"/dev/{dn}" if dn else DRIVE
+    ejected = eject_drive(dev) if os.path.exists(dev) else False
     if not ejected:
         try:
-            ejected = arm_exec(f"eject {DRIVE}", timeout=15) == 0
+            ejected = arm_exec(f"eject {dev}", timeout=15) == 0
         except Exception:
             pass
     if left:
@@ -612,7 +694,8 @@ def precheck_disc(j):
             # `timeout` runs inside the container: stopping the docker exec alone would leave MakeMKV running and
             # holding the drive, and ARM's own rip then fails with "Failed to open disc"
             # renamed to "pipeline-precheck" so it can be stopped without touching ARM's own MakeMKV runs
-            arm_exec("timeout -s KILL 110 bash -c 'exec -a pipeline-precheck makemkvcon -r --minlength=120 info dev:/dev/sr0'"
+            dev = "/dev/" + (dev_name(j.get("devpath")) or dev_name(DRIVE) or "sr0")
+            arm_exec(f"timeout -s KILL 110 bash -c 'exec -a pipeline-precheck makemkvcon -r --minlength=120 info dev:{dev}'"
                      f" > /home/arm/logs/.titles-{jid}.txt 2>&1", timeout=130, user="arm")
             text = out.read_text(errors="replace") if out.exists() else ""
         except Exception as e:
@@ -662,9 +745,9 @@ def hms(sec):
 
 def arm_safe_restart():
     run = running_now()
-    t = tray_status()
+    trays = [d["tray"] for d in drive_info()]
     # closing the tray makes ARM run a few-second "is there a disc?" check - don't count that as a rip
-    if run["rip"] or (run["armjob"] and t not in (1, 2)):
+    if run["rip"] or (run["armjob"] and any(t not in (1, 2) for t in trays)):
         return {"ok": False, "msg": "An ARM job is still running (rip in progress). Try again when it's finished."}
     # an open tray is fine now: ARM's own Telegram messages are off, so its "tray open" complaint goes nowhere
     if not os.path.exists("/var/run/docker.sock"):
@@ -1089,7 +1172,7 @@ def status():
     alerts = health_alerts(h) + alerts
     return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr), "redo_open": _redo_open(),
             "organiser": {"runs": organiser_runs(6), "inbox": tv_inbox()}, "alerts": alerts,
-            "tray": tray_status(), "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
+            "tray": tray_status(), "drives": drive_info(), "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
 
 
 # ------------------------------------------------------------------ background tasks (copies/moves)
@@ -5921,7 +6004,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({
                     "password_set": bool(PASSWORD), "tdarr_key_set": bool(TDARR_KEY), "tdarr_url": TDARR_URL,
                     "arm_db_found": os.path.exists(ARM_DB), "docker_socket": os.path.exists("/var/run/docker.sock"),
-                    "drive": DRIVE, "tray": tray_status(), "vaapi": vaapi_ok(), "matcher_config": MATCHER_CFG.exists(),
+                    "drive": DRIVE, "tray": tray_status(), "drives": drive_info(), "vaapi": vaapi_ok(), "matcher_config": MATCHER_CFG.exists(),
                     "found_keys": {k: bool(v) for k, v in s.items()},
                     "paths": {str(x): x.exists() for x in (RAW, DONE_MOV, DONE_TV, WORK, READY, UNMATCHED, TVLOG, SUB_CACHE, ARM_LOGS)},
                     "sees_host_processes": any("dockerd" in " ".join(pp["cmd"]) or "systemd" in " ".join(pp["cmd"]) for pp in processes()),

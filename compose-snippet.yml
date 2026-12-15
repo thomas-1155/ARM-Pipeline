@@ -15,6 +15,7 @@
     devices:
       - /dev/dri:/dev/dri       # Intel graphics for playback conversion
       - /dev/sr0:/dev/sr0       # tray status for the safe ARM restart
+      # - /dev/sr1:/dev/sr1     # second drive (also add it to ARM) - the app finds every /dev/srN mapped in
     volumes:
       - /mnt/scratch:/mnt/scratch
       - /mnt/media:/mnt/media
