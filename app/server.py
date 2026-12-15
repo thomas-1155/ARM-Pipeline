@@ -4422,6 +4422,41 @@ def _move_files(pairs, run, show, note):
     _verify_repath(pairs)
 
 
+def fix_all_wrong(show=None):
+    """✨ Fix all: every episode the check heard as a different one gets renamed (or moved to its season), show by
+    show, through the same loop-safe path as 💡 Suggested fixes. Everything lands in 🧾 Changes with Undo."""
+    con = verify_db()
+    paths = [r[0] for r in con.execute("SELECT path FROM verify WHERE verdict='wrong'")]
+    con.close()
+    shows = []
+    for pth in paths:
+        try:
+            sh = Path(pth).relative_to(TVSHOWS).parts[0]
+        except ValueError:
+            continue
+        if Path(pth).exists() and sh not in shows and (not show or letters(sh) == letters(show)):
+            shows.append(sh)
+    if not shows:
+        raise ValueError("nothing marked as mislabelled right now")
+
+    def job(task):
+        done, problems = [], []
+        for i, sh in enumerate(shows):
+            task["msg"] = f"fixing {sh}"
+            task["progress"] = int(100 * i / len(shows))
+            ids = [x["id"] for x in show_suggestions(sh)["suggestions"] if x["kind"] in ("rename", "season")]
+            if not ids:
+                continue
+            r = apply_suggestions(sh, ids)
+            done += r.get("done", [])
+            problems += [f"{sh}: {x}" for x in r.get("problems", [])]
+        task["msg"] = f"renamed {len(done)} episode(s)" + (f"; {len(problems)} couldn't be done: " + "; ".join(problems[:5]) if problems else "") \
+                      + " – undo any of it in 🧾 Changes"
+        if problems:
+            notify("error", "✨ Fix all: " + task["msg"])
+    return start_task("fixall", "fix all mislabelled episodes" + (f" in {show}" if show else ""), job)
+
+
 def apply_suggestions(show, ids):
     """Apply the ticked suggestions: folders first, then strays, then episode renames (loops renamed together),
     then extras, then (if asked) start the check. Every rename goes in 🧾 Changes with Undo."""
@@ -6354,6 +6389,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(revert_run(b["run"]) if b.get("run") else revert_changes(b.get("ids", [])))
             if p == "/api/verify/autofix":
                 return self.send_json({"task": autofix_start(float(b.get("threshold", 0.75)))})
+            if p == "/api/verify/fix-all":
+                return self.send_json({"task": fix_all_wrong(b.get("show"))})
             if p == "/api/shows/fix":
                 return self.send_json(apply_suggestions(b["show"], b.get("ids", [])))
             if p == "/api/verify/fix-season":

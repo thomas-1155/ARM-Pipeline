@@ -1559,7 +1559,10 @@ async function shows(v, force){
   v.innerHTML = `
     ${VR.running ? `<div class="alert info" style="cursor:default">🔎 <b>Checking episodes…</b> ${esc(vtask?.msg||"starting – the first run downloads the speech model (~150 MB)")}
         <div class="bar"><i style="width:${vtask?.progress||0}%"></i></div><div class="small muted" style="margin-top:4px">Listens to three 30-second bits of each episode and compares them with every episode's subtitles. Roughly 15–30 s per episode.</div></div>` : ""}
-    ${wrong.length ? `<div class="card" style="border-color:rgba(240,100,106,.45)"><h2 style="color:var(--err)">Probably mislabelled (${wrong.length})</h2>
+    ${wrong.length ? `<div class="card" style="border-color:rgba(240,100,106,.45)"><h2 style="color:var(--err);display:flex;align-items:center;gap:10px;flex-wrap:wrap">Probably mislabelled (${wrong.length})
+        <button class="btn sm primary" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="fixAllWrong(${wrong.length})">✨ Fix all ${wrong.length}</button></h2>
+      ${(()=>{ const per = {}; wrong.forEach(r=>{ const k = r.show.year?`${r.show.name} (${r.show.year})`:r.show.name; per[k]=(per[k]||0)+1; });
+        const ks = Object.keys(per); return ks.length>1 ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">${ks.map(k=>`<button class="btn sm" data-s="${esc(k)}" onclick="fixAllWrong(${per[k]}, this.dataset.s)">✨ Fix all ${per[k]} in ${esc(k)}</button>`).join("")}</div>` : ""; })()}
       ${wrong.map((r,i)=>`<div class="tile">${thumb({title:r.show.name, year:r.show.year, kind:"tv"})}
         <div class="main"><div class="t" style="white-space:normal">${esc(base(r.path))}</div><div class="d">${esc(r.detail)}</div></div>
         <div class="acts"><button class="btn sm danger" data-p="${esc(r.path)}" onclick="delEpisode(this.dataset.p, ()=>shows($('#view'), true))">🗑</button>
@@ -1652,6 +1655,11 @@ async function verifyFix(i){
   const to = (cross ? "S"+String(r.best_season).padStart(2,"0") : "") + "E"+String(r.best).padStart(2,"0");
   if (!confirm(cross ? `Move ${base(r.path)} to Season ${r.best_season} as ${to}?` : `Rename ${base(r.path)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
   try { const x = await api("/api/verify/fix",{body:{path:r.path, episode:r.best, season:r.best_season}}); toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:"")+`<br><span class="muted">Jellyfin rescans shortly.</span>`, 8000); shows($("#view"), true); }
+  catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
+async function fixAllWrong(n, show){
+  if (!confirm(`Rename all ${n} mislabelled episode(s)${show?` in ${show}`:""} to what the check heard?\n\nLoops (15→16→17→15) are renamed together, episodes in the wrong season move to the right one. Every change is listed in 🧾 Changes with Undo.`)) return;
+  try { const r = await api("/api/verify/fix-all",{body: show ? {show} : {}}); MINE.add(r.task); toast("✨ Fixing them – you'll see it finish in a minute"); setTimeout(()=>shows($("#view"), true), 4000); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function verifyFixSeason(dir, n){
