@@ -1203,8 +1203,7 @@ async function files(v, keep){
         <div class="small muted">💬 ${i.subs.map(a=>esc(`${a.lang} ${a.codec}`)).join(" · ") || "no subtitles"}</div>`}
       <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
         ${e.video ? `<button class="btn sm primary" onclick="fbPlay(FB.open)">▶ Play</button>` : ""}
-        ${e.working ? `<span class="pill run">in use</span>` : e.busy ? `<span class="pill">waiting in Tdarr</span>
-          <button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>` : `
+        ${e.working ? `<span class="pill run">in use</span>` : `${e.busy ? `<span class="pill">waiting in Tdarr</span>` : ""}
           <button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>
           <button class="btn sm" onclick="moveDialog([FB.open])">📦 Move</button>
           ${e.video && FB.root!=="trash" ? `<button class="btn sm" onclick="fbEpisode(FB.open)">📺 Name as episode</button>
@@ -1221,7 +1220,7 @@ async function files(v, keep){
         <input type="text" placeholder="Filter this folder…" value="${esc(FB.filter)}" oninput="FB.filter=this.value; files($('#view'), true)" style="flex:1;min-width:160px">
         <select onchange="FB.sort=this.value; files($('#view'), true)" style="width:auto">${[["name","Name"],["size","Biggest first"],["date","Newest first"]].map(([k,l])=>`<option value="${k}" ${FB.sort===k?"selected":""}>${l}</option>`).join("")}</select>
         <button class="btn sm" onclick="fbMkdir()">📁 New folder</button>
-        <button class="btn sm" onclick="fbSelAll()">${ents.length && ents.filter(e=>!e.busy).every(e=>FB.sel.has(e.path)) ? "☐ Select none" : "☑ Select all"}</button></div>
+        <button class="btn sm" onclick="fbSelAll()">${ents.filter(e=>!e.working).length && ents.filter(e=>!e.working).every(e=>FB.sel.has(e.path)) ? "☐ Select none" : "☑ Select all"}</button></div>
       ${d.unident_folder ? `<div class="alert info" style="cursor:default;margin-bottom:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <span style="flex:1;min-width:200px">ARM couldn't identify this disc, so Tdarr won't touch it. Give it a name and the biggest title goes off to be encoded like any movie.</span>
         <button class="btn sm primary" onclick="fbToMovie(-1)">🎬 Name it → Tdarr</button></div>` : ""}
@@ -1229,7 +1228,7 @@ async function files(v, keep){
       ${d.path ? `<div class="row fb-row" onclick="fbGo(FB.root, FB.data.path.split('/').slice(0,-1).join('/'))"><span class="fb-ic">↩</span><div class="main"><div class="t muted">Up one level</div></div></div>` : ""}
       ${ents.length ? ents.map((e,i)=>`
         <div class="row fb-row ${FB.open===e.path?"open":""}" onclick="fbRow(${i})">
-          <input type="checkbox" ${FB.sel.has(e.path)?"checked":""} ${e.busy?"disabled":""} onclick="event.stopPropagation(); fbSel(${i}, this.checked)">
+          <input type="checkbox" ${FB.sel.has(e.path)?"checked":""} ${e.working?"disabled":""} onclick="event.stopPropagation(); fbSel(${i}, this.checked)">
           <span class="fb-ic">${icon(e)}</span>
           <div class="main"><div class="t" style="white-space:normal;word-break:break-word">${esc(e.name)}</div>
             <div class="d">${gb(e.size)} · ${ago(e.mtime)}${e.working?` · <span style="color:var(--accent)">in use</span>`:e.busy?` · <span class="muted">waiting in Tdarr</span>`:""}</div>
@@ -1242,7 +1241,7 @@ async function files(v, keep){
       <button class="btn sm" onclick="FB.sel.clear(); files($('#view'), true)">Clear</button>
       <button class="btn sm" onclick="moveDialog([...FB.sel])">📦 Move</button>
       <button class="btn sm danger" onclick="fbTrash([...FB.sel])">🗑 ${FB.root==="trash"?"Delete for good":"Delete"}</button></div>` : ""}
-    <div class="small muted" style="margin:4px 2px 70px">Only the Ripper's own SSD is shown here – the NAS just holds finished encodes. Deleted items go to <b>Trash</b> for ${esc(window.SET?.trash_days ?? 7)} days (open Trash and move them back to restore) and are listed in Cleanup → Deletion record. Anything being ripped or encoded can't be touched. Moving into <b>TV for Tdarr</b> hands a file straight to Tdarr.</div>`;
+    <div class="small muted" style="margin:4px 2px 70px">Only the Ripper's own SSD is shown here – the NAS just holds finished encodes. Deleted items go to <b>Trash</b> for ${esc(window.SET?.trash_days ?? 7)} days (open Trash and move them back to restore) and are listed in Cleanup → Deletion record. Anything being ripped or encoded right now can't be touched; files only waiting in Tdarr's queue can – Tdarr is told. Moving into <b>TV for Tdarr</b> hands a file straight to Tdarr.</div>`;
 }
 function fbGo(root, path){ FB.root=root; FB.path=path; FB.sel.clear(); FB.open=null; FB.filter=""; files($("#view")); window.scrollTo(0,0); }
 function fbRow(i){ const e = FB.view[i]; if (e.dir) fbGo(FB.root, (FB.data.path ? FB.data.path+"/" : "") + e.name); else fbOpen(e.path); }
@@ -1309,7 +1308,7 @@ async function fbPlay(path){
   } catch(e){ $("#fpm").textContent = "Playback failed: "+e.message; }
 }
 function fbSelAll(){
-  const ok = FB.view.filter(e=>!e.busy);
+  const ok = FB.view.filter(e=>!e.working);
   if (ok.length && ok.every(e=>FB.sel.has(e.path))) FB.sel.clear(); else ok.forEach(e=>FB.sel.add(e.path));
   files($("#view"), true);
 }

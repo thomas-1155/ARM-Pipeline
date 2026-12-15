@@ -2632,6 +2632,21 @@ def _tdarr_follow_rename(moves):
     return done, notes
 
 
+def _tdarr_forget(paths):
+    """Take files out of Tdarr's queue before they're deleted (only queued ones - never one being encoded)."""
+    n = 0
+    for p in paths:
+        for old, _loc, _lib in _queued_under(p):
+            try:
+                tdarr("FileJSONDB", "removeOne", {"docID": old})
+                n += 1
+            except Exception:
+                pass
+    if n:
+        _tdarr_cache["t"] = 0
+    return n
+
+
 def browse(root_key, rel=""):
     if root_key not in FILE_ROOTS:
         raise ValueError("unknown place")
@@ -2739,7 +2754,8 @@ def rename_by_hand(path, new_name, with_folder=False):
 
 def trash_by_hand(paths, note=""):
     roots = [v[1] for v in FILE_ROOTS.values()]
-    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    tdarr_status()                      # fresh view of what Tdarr is doing
+    busy = active_paths()               # ripping or encoding right now; files only queued in Tdarr can go
     ok_paths, refused = [], []
     for p in paths:
         try:
@@ -2752,9 +2768,10 @@ def trash_by_hand(paths, note=""):
             refused.append(f"{rp.name}: that's one of the pipeline's own folders")
             continue
         if any(b == str(rp) or b.startswith(str(rp) + "/") for b in busy):
-            refused.append(f"{rp.name}: in use right now (ripping or in Tdarr)")
+            refused.append(f"{rp.name}: in use right now (ripping or being encoded)")
             continue
         ok_paths.append((str(rp), dir_size(rp) if rp.is_dir() else rp.stat().st_size))
+    _tdarr_forget([p for p, _ in ok_paths])
     trash_root = (SCRATCH_MEDIA / TRASH_NAME).resolve()
     purge = [(p, sz) for p, sz in ok_paths if Path(p).is_relative_to(trash_root)]
     ok_paths = [x for x in ok_paths if x not in purge]
@@ -2808,18 +2825,21 @@ def move_by_hand(paths, root_key, rel):
     """Move files/folders between places on the Ripper SSD. Never replaces anything already there."""
     dest = _dest_dir(root_key, rel)
     roots = [v[1] for v in FILE_ROOTS.values()]
-    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    tdarr_status()                      # fresh view of what Tdarr is doing
+    busy = active_paths()               # ripping or encoding right now; files only queued in Tdarr can move
     prot = _protected_dirs()
-    moved, errors = 0, []
+    watched = [r.resolve() for r in (READY, DONE_MOV)]
+    moved, errors, follow = 0, [], []
     for p in paths:
         try:
             src = safe_under(p, *roots)
             if src in prot:
                 raise PermissionError("that's one of the pipeline's own folders")
             if any(b == str(src) or b.startswith(str(src) + "/") for b in busy):
-                raise PermissionError("in use right now (ripping or in Tdarr)")
+                raise PermissionError("in use right now (ripping or being encoded)")
             if src.parent == dest:
                 continue
+            queued = _queued_under(src)
             if src.is_dir() and (dest == src or dest.is_relative_to(src)):
                 raise ValueError("can't move a folder into itself")
             dst = dest / src.name
@@ -2832,8 +2852,14 @@ def move_by_hand(paths, root_key, rel):
             chown_tree(dst) if dst.is_dir() else None
             record("moved", _ssd_label(dst), f"from {_ssd_label(src.parent)}")
             moved += 1
+            for old, loc, lib in queued:          # it was waiting in Tdarr: forget the old spot, queue the new one if Tdarr watches it
+                new_loc = str(dst) + loc[len(str(src)):]
+                keep = any(Path(new_loc).resolve().is_relative_to(w) for w in watched)
+                follow.append((old, new_loc, lib if keep else None))
         except (OSError, PermissionError, ValueError) as e:
             errors.append(f"{Path(p).name}: {getattr(e, 'strerror', None) or e}")
+    if follow:
+        _tdarr_follow_rename(follow)
     _dirsize.clear()
     return {"moved": moved, "errors": errors, "dest": _ssd_label(dest)}
 
