@@ -226,7 +226,7 @@ SKIP = '''        # ALREADY-HAVE: don't encode an episode Jellyfin already has
 PLAYALL_LEN_HELPER = '''
 def looks_playall(f, mkvs, folder):
     """PLAYALL-LEN: far longer than the other titles on the disc (or already set aside as a play-all)."""
-    if "play all" in folder.name.lower():
+    if folder.name.strip().lower().endswith("(play all)"):   # PLAYALL-LEN2: not the "from play all" cut-outs
         return True
     others = sorted(d for d in (video_seconds(o) for o in mkvs if o != f) if d > 0)
     if not others:
@@ -333,6 +333,10 @@ def main():
         i = s.index("\ndef safe_move(")
         s = s[:i] + "\n" + PLAYALL_LEN_HELPER.rstrip() + "\n" + s[i:]
         done.append("play-alls are spotted by length before matching (2-title discs too), so the matcher never tries them")
+    old_len = '    if "play all" in folder.name.lower():\n        return True\n    others = sorted'
+    if "PLAYALL-LEN2" not in s and old_len in s:
+        s = s.replace(old_len, '    if folder.name.strip().lower().endswith("(play all)"):   # PLAYALL-LEN2: not the "from play all" cut-outs\n        return True\n    others = sorted', 1)
+        done.append("episodes cut out of a play-all are matched, not set aside again")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:

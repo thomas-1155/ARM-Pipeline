@@ -1267,7 +1267,7 @@ def assign_episode(src, show_dir, show_name, season, episode):
 def is_playall(dur, others, name=""):
     """A disc's 'play all' title: far longer than the other titles next to it (or set aside as one by the matcher).
     It holds several episodes, so the matcher and the episode check can never line it up with one."""
-    if "play all" in str(name).lower():
+    if str(name).strip().lower().endswith("(play all)"):
         return True
     ds = sorted(d for d in others if d and d > 0)
     if len(ds) >= 1 and dur:
@@ -1278,7 +1278,7 @@ def is_playall(dur, others, name=""):
 
 def retry_unmatched_folder(folder, show, season, year):
     folder = safe_under(folder, UNMATCHED)
-    if "play all" in folder.name.lower():
+    if folder.name.strip().lower().endswith("(play all)"):
         raise ValueError("that's a disc's play-all - it holds several episodes, so the matcher can't name it. "
                          "Delete it, or keep it if the episodes inside it weren't ripped on their own.")
     show = clean_name(show)
@@ -3474,6 +3474,74 @@ def split_unmatched(path, show, year, season):
         task["msg"] = f"split at {hms_s(cut)}: " + ", ".join(sent)
         jlog("TWO-PARTER", src, task["msg"])
     return start_task("split", f"two-parter {src.name}", job)
+
+
+def chapter_starts(path):
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "chapter=start_time", "-of", "default=nw=1:nk=1",
+                              str(path)], capture_output=True, text=True, timeout=120).stdout.split()
+        return sorted(float(x) for x in out if float(x) > 0)
+    except Exception:
+        return []
+
+
+def split_playall(path, show, year, season):
+    """A disc whose episodes only come as one long play-all title: cut it into episodes at its chapter marks
+    (how many from TMDb's episode length) and send the parts to the matcher, which names them by their dialogue."""
+    src = safe_under(path, UNMATCHED, DONE_TV)
+    se = int(season)
+    show = clean_name(show)
+
+    def job(task):
+        task["msg"] = "working out the episodes"
+        dur = probe(str(src))["duration"] or 0
+        meta = _tv_meta(show, year) or {}
+        if not meta.get("id"):
+            raise RuntimeError(f"couldn't find {show} on TMDb")
+        rts = sorted(e.get("runtime") or 0 for e in tmdb(f"/tv/{meta['id']}/season/{se}").get("episodes", []))
+        rts = [r for r in rts if r > 0]
+        if not rts:
+            raise RuntimeError("TMDb doesn't list episode lengths for that season")
+        ep = rts[len(rts) // 2] * 60
+        n = round(dur / ep)
+        if n < 2:
+            raise RuntimeError(f"it's {hms_s(dur)} long and the episodes run ~{ep // 60:.0f} min – that's one episode, name it instead")
+        chaps = chapter_starts(src)
+        cuts, last = [], 0.0
+        for k in range(1, n):
+            want = k * dur / n
+            near = [c for c in chaps if abs(c - want) <= 0.15 * (dur / n) and c > last + 0.5 * (dur / n)]
+            if not near:
+                raise RuntimeError(f"no chapter mark near {hms_s(want)} where episode {k} should end – can't cut it safely")
+            last = min(near, key=lambda c: abs(c - want))
+            cuts.append(last)
+        bounds = [0.0] + cuts + [dur]
+        name = f"{show} S{se:02d}" + (f" ({year})" if year else "")
+        target = DONE_TV / name
+        if target.exists():
+            target = DONE_TV / f"{name} {time.strftime('%H%M%S')}"
+        stage = STAGING / uuid.uuid4().hex[:8] / target.name
+        stage.mkdir(parents=True, exist_ok=True)
+        for i in range(n):
+            task["msg"] = f"cutting episode {i + 1} of {n}"
+            task["progress"] = int(90 * i / n)
+            out = stage / f"part_{i + 1:02d}.mkv"
+            r = subprocess.run(["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-ss", str(bounds[i]), "-i", str(src), "-map", "0",
+                                "-c", "copy", "-t", str(bounds[i + 1] - bounds[i]), "-map_chapters", "-1", str(out)],
+                               capture_output=True, timeout=3600)
+            if r.returncode != 0:
+                shutil.rmtree(stage.parent, ignore_errors=True)
+                raise RuntimeError("ffmpeg couldn't cut it: " + r.stderr.decode("utf-8", "replace")[-200:])
+        chown_tree(stage)
+        os.rename(stage, target)              # lands in the matcher's inbox in one go
+        shutil.rmtree(stage.parent, ignore_errors=True)
+        move_to_trash([str(src)])
+        remove_if_empty(src.parent)
+        record("organised", f"{name}: play-all cut into {n} episodes",
+               f"{src.name} cut at " + ", ".join(hms_s(c) for c in cuts))
+        task["msg"] = f"cut into {n} episodes at " + ", ".join(hms_s(c) for c in cuts) + " – the matcher names them next"
+        jlog("PLAY-ALL SPLIT", src, task["msg"])
+    return start_task("split", f"play-all {src.name}", job)
 
 
 def split_two_parter(f, se, a, b, dur, show_name, show_dir):
@@ -6279,6 +6347,8 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/assign":
                 tid = assign_episode(b["path"], b["show_dir"], b["show_name"], b["season"], b["episode"])
                 return self.send_json({"ok": True, "task": tid})
+            if p == "/api/split/playall":
+                return self.send_json({"task": split_playall(b["path"], b["show"], b.get("year", ""), b["season"])})
             if p == "/api/split/unmatched":
                 return self.send_json({"task": split_unmatched(b["path"], b["show"], b.get("year", ""), b["season"])})
             if p == "/api/retry/unmatched":

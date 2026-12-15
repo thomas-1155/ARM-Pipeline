@@ -955,6 +955,12 @@ async function splitTwoParter(fi, xi){
   try { const r = await api("/api/split/unmatched",{body:{path:x.path, show:f.guess.show, year:f.guess.year, season:f.guess.season}}); MINE.add(r.task); toast("✂ Working out the two halves…"); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
+async function splitPlayall(fi, xi){
+  const f = UN.folders[fi], x = f.files[xi];
+  if (!confirm(`Split ${base(x.path)} into episodes?\n\nIt's ${hms(x.duration)} long. It's cut at the chapter marks where each episode of ${f.guess.show} season ${f.guess.season} should end (lengths from TMDb), and the parts go to the matcher, which names them by their dialogue. Nothing is re-encoded.`)) return;
+  try { const r = await api("/api/split/playall",{body:{path:x.path, show:f.guess.show, year:f.guess.year, season:f.guess.season}}); MINE.add(r.task); toast("✂ Cutting it into episodes…"); }
+  catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
 async function retryInbox(p){ try{ const r=await api("/api/retry/inbox",{body:{folder:decodeURIComponent(p)}}); toast(esc(r.msg)); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
 
 function tdarr(v){
@@ -1002,9 +1008,10 @@ async function unmatched(v){
     <div class="card"><div class="tile" style="padding-top:0">${thumb({title:f.guess.show, year:f.guess.year, kind:"tv"})}
       <div class="main"><div class="t" style="font-size:16px">${esc(f.guess.show)} ${f.guess.year?`<span class="muted" style="font-weight:500">(${esc(f.guess.year)})</span>`:""}</div>
         <div class="d">season ${f.guess.season} · ${f.files.length} title(s) · <span class="mono">${esc(f.name)}</span></div></div></div>
-      ${f.files.map((x,xi)=>`<div class="row"><span class="fb-ic">🎞</span><div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${x.duration?hms(x.duration)+" · ":""}${gb(x.size)} · ${ago(x.mtime)}${x.duration>=2100?` · <span style="color:var(--warn)">long – maybe a two-part episode</span>`:""}</div></div>
+      ${f.files.map((x,xi)=>`<div class="row"><span class="fb-ic">🎞</span><div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${x.duration?hms(x.duration)+" · ":""}${gb(x.size)} · ${ago(x.mtime)}${x.duration>=4800?` · <span style="color:var(--warn)">very long – probably several episodes in one (a play-all)</span>`:x.duration>=2100?` · <span style="color:var(--warn)">long – maybe a two-part episode</span>`:""}</div></div>
         ${(S?.tasks||[]).some(k=>k.state==="running" && k.label.startsWith(base(x.path))) ? `<span class="pill run">moving…</span>` : `
-          ${x.duration>=2100 ? `<button class="btn sm" onclick="splitTwoParter(${fi},${xi})">✂ Two-parter</button>` : ""}
+          ${x.duration>=4800 ? `<button class="btn sm primary" onclick="splitPlayall(${fi},${xi})">✂ Split into episodes</button>`
+            : x.duration>=2100 ? `<button class="btn sm" onclick="splitTwoParter(${fi},${xi})">✂ Two-parter</button>` : ""}
           <button class="btn sm" onclick="extraDialog(UN.folders[${fi}].files[${xi}].path, {kind:'tv', title:UN.folders[${fi}].guess.show, year:UN.folders[${fi}].guess.year, season:UN.folders[${fi}].guess.season})">🎁 Extra</button>
           <button class="btn sm danger" onclick="fbTrashPaths([UN.folders[${fi}].files[${xi}].path], ()=>unmatched($('#view')))">🗑</button>
           <button class="btn sm primary" onclick="openFixer(${fi},${xi})">Name it</button>`}</div>`).join("")}
