@@ -4,6 +4,8 @@
   2. set aside a disc's "play all" title (over 3x the median size) in unmatched before matching
   3. after matching, never name a title as an episode when it's over 2.5x the others' length
      (catches a play-all that slipped through, e.g. a disc with only 2-3 titles)
+  4. play-alls are caught by LENGTH before matching too (over 2.5x the other titles, even on a disc with
+     just 2 titles, or a folder that's already a "(play all)" one) - so they never go through the matcher
 Keeps a backup of the previous version as tvmatch.py.bak4 (then .bak5, ...)."""
 import shutil, sys
 from pathlib import Path
@@ -221,6 +223,19 @@ SKIP = '''        # ALREADY-HAVE: don't encode an episode Jellyfin already has
 '''
 
 
+PLAYALL_LEN_HELPER = '''
+def looks_playall(f, mkvs, folder):
+    """PLAYALL-LEN: far longer than the other titles on the disc (or already set aside as a play-all)."""
+    if "play all" in folder.name.lower():
+        return True
+    others = sorted(d for d in (video_seconds(o) for o in mkvs if o != f) if d > 0)
+    if not others:
+        return False
+    med = others[len(others) // 2] if len(others) >= 3 else others[0]
+    return video_seconds(f) > 2.5 * med
+
+'''
+
 RUN_ONE_PRE = '''    # RUN-ONE: the app's "Match this now" names one folder in .run-now – do just that one, straight away
     only = None
     trigger = Path("/mnt/scratch/tvmatch/.run-now")
@@ -306,6 +321,18 @@ def main():
         assert anchor in s, "main loop header not found"
         s = s.replace(anchor, RUN_ONE_PRE + anchor + RUN_ONE_IN, 1)
         done.append("'Match this now' runs the matcher on just that folder")
+    if "PLAYALL-LEN" not in s and "def safe_move(" in s:
+        old = "        if len(mkvs) >= 3 and f.stat().st_size > 3 * median:\n"
+        assert old in s, "play-all size check not found"
+        s = s.replace(old, "        if (len(mkvs) >= 3 and f.stat().st_size > 3 * median) or looks_playall(f, mkvs, folder):  # PLAYALL-LEN\n", 1)
+        old2 = '            aside = UNMATCHED / f"{folder.name} (play all)"\n'
+        if old2 in s:
+            s = s.replace(old2, '            aside = UNMATCHED / (folder.name if "play all" in folder.name.lower() else f"{folder.name} (play all)")\n', 1)
+        s = s.replace('log(f"PLAYALL  {f.name} is over 3x the other titles - set aside in unmatched, not matched")',
+                      'log(f"PLAYALL  {f.name} is a play-all (far longer than the other titles) - set aside in unmatched, not matched")')
+        i = s.index("\ndef safe_move(")
+        s = s[:i] + "\n" + PLAYALL_LEN_HELPER.rstrip() + "\n" + s[i:]
+        done.append("play-alls are spotted by length before matching (2-title discs too), so the matcher never tries them")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:

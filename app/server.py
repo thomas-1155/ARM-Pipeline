@@ -1264,8 +1264,23 @@ def assign_episode(src, show_dir, show_name, season, episode):
     return start_task("assign", f"{src.name} → {final.name}", job)
 
 
+def is_playall(dur, others, name=""):
+    """A disc's 'play all' title: far longer than the other titles next to it (or set aside as one by the matcher).
+    It holds several episodes, so the matcher and the episode check can never line it up with one."""
+    if "play all" in str(name).lower():
+        return True
+    ds = sorted(d for d in others if d and d > 0)
+    if len(ds) >= 1 and dur:
+        med = ds[len(ds) // 2] if len(ds) >= 3 else ds[0]
+        return dur > 2.5 * med
+    return False
+
+
 def retry_unmatched_folder(folder, show, season, year):
     folder = safe_under(folder, UNMATCHED)
+    if "play all" in folder.name.lower():
+        raise ValueError("that's a disc's play-all - it holds several episodes, so the matcher can't name it. "
+                         "Delete it, or keep it if the episodes inside it weren't ripped on their own.")
     show = clean_name(show)
     name = f"{show} S{int(season):02d}" + (f" ({year})" if year else "")
     target = DONE_TV / name
@@ -1276,6 +1291,11 @@ def retry_unmatched_folder(folder, show, season, year):
         stage = STAGING / uuid.uuid4().hex[:8] / target.name
         stage.mkdir(parents=True, exist_ok=True)
         vids = [Path(v["path"]) for v in list_videos(folder)]
+        durs = {v: probe(str(v))["duration"] or 0 for v in vids}
+        kept = [v for v in vids if is_playall(durs[v], [durs[o] for o in vids if o != v])]
+        vids = [v for v in vids if v not in kept]      # a play-all stays here - it can't be matched as one episode
+        if not vids:
+            raise RuntimeError("the only video here is a play-all - nothing the matcher can name")
         for i, v in enumerate(vids):
             task["msg"] = f"moving {v.name} ({i + 1}/{len(vids)})"
             move_file(str(v), str(stage / v.name), task, 100 * i / len(vids), 100 / len(vids))
@@ -1283,7 +1303,8 @@ def retry_unmatched_folder(folder, show, season, year):
         os.rename(stage, target)  # appears in the organiser inbox in one step
         shutil.rmtree(stage.parent, ignore_errors=True)
         remove_if_empty(folder)
-        task["msg"] = f"back in organiser inbox as '{target.name}' - it will retry within 5-10 min"
+        task["msg"] = f"back in organiser inbox as '{target.name}' - it will retry within 5-10 min" + (
+            f" ({len(kept)} play-all title(s) left in unmatched)" if kept else "")
     return start_task("retry", f"re-run matcher: {folder.name}", job)
 
 
@@ -3533,6 +3554,12 @@ def verify_show(show_dir, task, only_new=False, idx=0, n_shows=1, full=False):
         VERIFY["last_error"] = None
         dur = probe(str(f))["duration"] or 0
         med = season_len(se)
+        if med and dur > 2.8 * med:
+            # a play-all named as an episode: several episodes in one file, so listening can't settle it
+            key = "play-all (not checked)"
+            counts["why"][key] = counts["why"].get(key, 0) + 1
+            jlog("verify: skipping play-all", f.name, f"({dur / 60:.0f} min vs ~{med / 60:.0f} min episodes)")
+            continue
         if (not is_green or full) and len(label) == 1 and med and dur >= 1.6 * med:
             # twice as long as its season's episodes: maybe a two-part episode ripped as one title (e.g. S08E23 + E24)
             res = check_double(f, se, label, dur, refs, labelled, show_dir)
