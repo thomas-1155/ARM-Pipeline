@@ -1462,7 +1462,7 @@ async function history(v){
 }
 
 /* ---------------- shows (episode checklist) ---------------- */
-let SH = null, SHF = "", VR = {shows:{}}, VRT = null, CH = {changes:[], autofix:null};
+let SH = null, SHT = null, SHF = "", VR = {shows:{}}, VRT = null, CH = {changes:[], autofix:null};
 function changesCard(){
   const a = CH.autofix, ch = CH.changes || [];
   if (!a && !ch.length) return "";
@@ -1484,8 +1484,19 @@ function shToggle(k){ SHX.has(k) ? SHX.delete(k) : SHX.add(k); shows($("#view"))
 async function shows(v, force){
   if (!SH || force) {
     v.innerHTML = `<div class="card"><span class="spin"></span> Checking your TV library against TMDb…</div>`;
-    try { SH = await api("/api/library/shows" + (force?"?force=1":"")); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
+    let r;
+    try { r = await api("/api/library/shows" + (force===true?"?force=1":"")); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
     if (tab!=="shows") return;
+    if (r && !Array.isArray(r)) {
+      if (r.error) { v.innerHTML = `<div class="alert error">Library check failed: ${esc(r.error)}</div>`; return; }
+      if (r.stale) { SH = r.stale; }   // show the last result while the fresh one is worked out
+      else {
+        const secs = r.since ? Math.round(Date.now()/1000 - r.since) : 0;
+        v.innerHTML = `<div class="card"><span class="spin"></span> Checking your TV library against TMDb… ${secs>5?`(${hms(secs)} so far – big libraries take a few minutes)`:""}</div>`;
+      }
+      clearTimeout(SHT); SHT = setTimeout(()=>{ if (tab==="shows") shows($("#view"), "poll"); }, r.stale ? 10000 : 4000);
+      if (!r.stale) return;
+    } else { SH = r; }
   }
   try { VR = await api("/api/verify"); } catch(e){}
   try { CH = await api("/api/changes"); } catch(e){}

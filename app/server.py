@@ -3236,6 +3236,32 @@ def show_checklist(force=False):
     return out
 
 
+
+_shows_lock = threading.Lock()
+
+
+def show_checklist_bg(force=False):
+    """For the web page: never makes the browser wait on the scan (the proxy cuts requests off at 60 s).
+    Returns the list when it's ready, else {"pending": True} and keeps scanning in the background."""
+    if _shows["data"] is not None and not force and not _shows["busy"] and now() - _shows["t"] < 300:
+        return _shows["data"]
+    if _shows.get("error") and not _shows["busy"] and not force:
+        err, _shows["error"] = _shows["error"], None      # report it once; the next visit tries again
+        return {"pending": False, "error": err}
+    if not _shows["busy"]:
+        def work():
+            try:
+                with _shows_lock:
+                    show_checklist(True)
+            except Exception as e:
+                jlog("shows scan failed", repr(e))
+                _shows["error"] = str(e)
+            finally:
+                _shows["busy"] = False
+        _shows.update(busy=True, error=None, started=now())
+        threading.Thread(target=work, daemon=True).start()
+    return {"pending": True, "since": _shows.get("started"), "stale": _shows["data"] if not force else None}
+
 # ------------------------------------------------------------------ episode check (are library episodes labelled right?)
 # Listens to three 30-second bits of each episode (Whisper, on the Ripper's CPU) and compares what's said with the
 # subtitles of every episode in that season. Reference subtitles come from OpenSubtitles by TMDb episode number
@@ -6160,7 +6186,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/rip/titles":
                 return self.send_json({"titles": rip_titles(), "held": sorted(HOLD_JOBS)})
             if p == "/api/library/shows":
-                return self.send_json(show_checklist(q.get("force") == "1"))
+                return self.send_json(show_checklist_bg(q.get("force") == "1"))
             if p == "/api/shows/suggest":
                 return self.send_json(show_suggestions(q["show"]))
             if p == "/api/redo":
