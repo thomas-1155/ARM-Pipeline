@@ -85,7 +85,15 @@ SPLIT = '''    # PLAYALL-SPLIT2: an episode that's only inside a play-all (its o
             log(f"PLAYALL  {pa.name}: its chapters don't line up with the ripped episodes - left in unmatched for you")
             continue
         if not missing:
-            log(f"PLAYALL  {pa.name}: every episode in it was ripped on its own - nothing to cut")
+            # PLAYALL-BIN: a leftover - every episode came off the disc as its own title. Into the trash (kept a few days).
+            bin_dir = Path("/mnt/scratch/arm/media/_trash") / time.strftime("%Y%m%d-%H%M%S") / "play-alls"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            safe_move(pa, bin_dir)
+            try:
+                pa.parent.rmdir()
+            except OSError:
+                pass
+            log(f"PLAYALL  {pa.name}: every episode in it was ripped on its own - moved to the trash")
             continue
         y = re.search(r"\\((\\d{4})\\)", folder.name)
         stem = re.sub(r"\\s*\\(\\d{4}\\).*$", "", folder.name).strip()
@@ -337,6 +345,19 @@ def main():
     if "PLAYALL-LEN2" not in s and old_len in s:
         s = s.replace(old_len, '    if folder.name.strip().lower().endswith("(play all)"):   # PLAYALL-LEN2: not the "from play all" cut-outs\n        return True\n    others = sorted', 1)
         done.append("episodes cut out of a play-all are matched, not set aside again")
+    old_nc = '            log(f"PLAYALL  {pa.name}: every episode in it was ripped on its own - nothing to cut")\n            continue\n'
+    if "PLAYALL-BIN" not in s and old_nc in s:
+        new_nc = ('            # PLAYALL-BIN: a leftover - every episode came off the disc as its own title. Into the trash (kept a few days).\n'
+                  '            bin_dir = Path("/mnt/scratch/arm/media/_trash") / time.strftime("%Y%m%d-%H%M%S") / "play-alls"\n'
+                  '            bin_dir.mkdir(parents=True, exist_ok=True)\n'
+                  '            safe_move(pa, bin_dir)\n'
+                  '            try:\n                pa.parent.rmdir()\n            except OSError:\n                pass\n'
+                  '            log(f"PLAYALL  {pa.name}: every episode in it was ripped on its own - moved to the trash")\n'
+                  '            continue\n')
+        s = s.replace(old_nc, new_nc, 1)
+        if "import time" not in s:
+            s = "import time\n" + s
+        done.append("a play-all whose episodes were all ripped on their own goes to the trash")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:

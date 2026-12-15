@@ -1069,11 +1069,33 @@ def rip_titles():
     return out
 
 
+def inbox_tidy():
+    """Folders ARM left in the TV inbox with no video in them (a rip that failed, a refused duplicate, or one the
+    matcher already emptied): after 15 minutes they go to the trash so the inbox only lists real work."""
+    if not DONE_TV.exists():
+        return
+    for d in DONE_TV.iterdir():
+        try:
+            if not d.is_dir() or (d / ".hold").exists() or list_videos(d) or now() - d.stat().st_mtime < 900:
+                continue
+            if sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) > 50e6:
+                continue                      # something big that isn't a video - leave it for you to look at
+            if not any(d.iterdir()):
+                d.rmdir()
+            else:
+                move_to_trash([str(d)])
+            jlog("inbox: removed empty folder", d.name)
+        except Exception as e:
+            jlog("inbox tidy", d, e)
+
+
 def tv_inbox():
     out = []
     if DONE_TV.exists():
         for d in sorted(p for p in DONE_TV.iterdir() if p.is_dir()):
             vids = list_videos(d)
+            if not vids and not (d / ".hold").exists():
+                continue                      # nothing to match (inbox_tidy clears it away)
             marker = d / ".nosubs"
             out.append({"name": d.name, "path": str(d), "files": len(vids), "size": sum(v["size"] for v in vids),
                         "held": (d / ".hold").exists(),
@@ -1262,6 +1284,33 @@ def assign_episode(src, show_dir, show_name, season, episode):
         task["msg"] = f"sent to Tdarr: {show_dir}/Season {season:02d}/{final.name}"
         jlog("ASSIGNED", src, "->", final)
     return start_task("assign", f"{src.name} → {final.name}", job)
+
+
+def season_complete(g):
+    """True when the library + Tdarr's queue already hold every episode TMDb lists for that season."""
+    try:
+        show, year, se = g.get("show"), g.get("year"), g.get("season")
+        if not show or se is None:
+            return None
+        meta = _tv_meta(show, year) or {}
+        total = (meta.get("seasons") or {}).get(int(se))
+        if not total:
+            return None
+        want = letters(show)[:10]
+        have = set()
+        for root in (TVSHOWS, READY):
+            if not root.exists():
+                continue
+            for d in root.iterdir():
+                if d.is_dir() and letters(d.name).startswith(want):
+                    for v in d.rglob("*"):
+                        m = EP_RE.search(v.name)
+                        if m and int(m.group(1)) == int(se) and v.suffix.lower() in VIDEO_EXT:
+                            a = int(m.group(2)); b = int(m.group(3)) if m.group(3) else a
+                            have.update(range(a, b + 1))
+        return len(have) >= total
+    except Exception:
+        return None
 
 
 def is_playall(dur, others, name=""):
@@ -5942,6 +5991,7 @@ def watch_loop():
             subs_prefetch_watch()
             hold_watch()
             match_soon_watch()
+            inbox_tidy()
             subs_to_library()
             check_makemkv()
             migrate_off_nas()
@@ -6129,7 +6179,9 @@ class H(BaseHTTPRequestHandler):
                             continue
                         for v in vids:
                             v["duration"] = _dur_cached(v["path"])
-                        out.append({"folder": str(d), "name": d.name, "guess": parse_folder_guess(d.name), "files": vids})
+                        g = parse_folder_guess(d.name)
+                        out.append({"folder": str(d), "name": d.name, "guess": g, "files": vids,
+                                    "season_complete": season_complete(g) if any((v["duration"] or 0) >= 4800 for v in vids) else None})
                 return self.send_json({"folders": out})
             if p == "/api/probe":
                 return self.send_json(probe(str(safe_under(q["path"], UNMATCHED, DONE_TV, UNIDENT, READY, DONE_MOV, WORK, RAW, MOVIES, TVSHOWS))))
