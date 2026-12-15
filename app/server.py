@@ -2114,11 +2114,89 @@ def tv_disc_title(show, season, disc):
     return f"{show} season {season}" + (f" disc {disc}" if disc else "")
 
 
+_label_tries = {}
+_label_first_title = {}
+
+
+def read_disc_label(devpath):
+    """The disc's volume label, read now (ARM reads it the instant the drive reports a disc - a slow drive
+    hasn't got it yet, and the job ends up 'not identified')."""
+    dn = dev_name(devpath)
+    if not dn:
+        return ""
+    out = ARM_LOGS / f".label-{dn}.txt"
+    try:
+        arm_exec(f"blkid -o value -s LABEL /dev/{dn} > /home/arm/logs/.label-{dn}.txt 2>/dev/null", timeout=20)
+        return out.read_text(errors="replace").strip() if out.exists() else ""
+    except Exception:
+        return ""
+    finally:
+        try:
+            out.unlink()
+        except OSError:
+            pass
+
+
+def _no_label(v):
+    return not v or str(v).strip().lower() in ("not identified", "none", "unknown", "no_label", "")
+
+
+def label_late(j):
+    """ARM got no label: read it again during the countdown and name the job from it."""
+    jid = j.get("job_id")
+    n = _label_tries.get(jid, 0)
+    if n >= 12:
+        return False
+    _label_first_title.setdefault(jid, letters(j.get("title") or ""))
+    _label_tries[jid] = n + 1
+    lab = read_disc_label(j.get("devpath"))
+    if _no_label(lab):
+        return False
+    con = arm_db(write=True)
+    try:
+        if "label" in table_cols(con, "job"):
+            con.execute("UPDATE job SET label=? WHERE job_id=?", (lab, int(jid)))
+            con.commit()
+    finally:
+        con.close()
+    j["label"] = lab
+    _label_tries[jid] = 99
+    tidy_note(f"ARM job #{jid}: the drive was slow – read the disc label afterwards: '{lab}'")
+    if letters(j.get("title") or "") != _label_first_title.get(jid):
+        _tv_seen.add(jid)                 # you've already fixed the title yourself - leave it
+        return True
+    if parse_tv_label(lab):
+        return True                       # auto_tv_ident names it from here
+    # a film: name it from the label when TMDb has an exact match
+    name = re.sub(r"[\s_.\-]+", " ", lab).strip()
+    try:
+        res = tmdb("/search/movie", query=name).get("results", [])
+    except Exception:
+        res = []
+    hit = next((r for r in res[:8] if letters(r.get("title") or "") == letters(name)), None)
+    if hit:
+        title, year = clean_name(hit.get("title") or name), (hit.get("release_date") or "")[:4]
+        try:
+            arm_set_title(jid, title, year, "movie")
+            j.update({"title": title, "year": year, "video_type": "movie"})
+            tidy_note(f"ARM job #{jid}: named from its late label → '{title}' ({year})")
+            notify("info", f"📀 Got the disc label late ('{lab}') – renamed the rip to {title} ({year}).")
+        except Exception as e:
+            jlog("late label rename failed", e)
+    else:
+        notify("info", f"📀 The drive was slow to read the disc – its label is '{lab}'. "
+                       f"Check the title in the app before the countdown ends.")
+    return True
+
+
 def auto_tv_ident(j):
     """Called for each job in ARM's countdown. Returns True when it switched the job to a TV rip."""
     jid = j.get("job_id")
     if not setting("auto_tv_ident") or jid in _tv_seen:
         return False
+    if _no_label(j.get("label")):
+        if not label_late(j) and _label_tries.get(jid, 0) < 12:
+            return False                  # try again on the next pass, the drive may still be spinning up
     _tv_seen.add(jid)
     parsed = parse_tv_label(j.get("label")) or parse_tv_label(j.get("title"))
     if not parsed:
