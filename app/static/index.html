@@ -1676,9 +1676,19 @@ async function verifyFix(i){
   try { const x = await api("/api/verify/fix",{body:{path:r.path, episode:r.best, season:r.best_season}}); toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:"")+`<br><span class="muted">Jellyfin rescans shortly.</span>`, 8000); shows($("#view"), true); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
-async function resortShow(show){
-  if (!confirm(`Re-sort ${show} from scratch?\n\nEvery episode is listened to and compared with the subtitles of every episode of the show – its current season and number are ignored. Then each one is moved to where it clearly belongs.\n\nOnes it can't place stay put (or go to an 'Unsorted' folder if their spot is needed). Nothing moves until all of them have been heard, and one Undo in 🧾 Changes puts everything back.\n\nTakes a while – roughly 15–30 s per episode.`)) return;
-  try { const r = await api("/api/shows/resort",{body:{show}}); MINE.add(r.task); toast("🔀 Re-sorting – follow it in the task list; it'll ping you when it's done", 7000); }
+function resortShow(show){
+  openModal(`<h2 style="margin-top:0">🔀 Re-sort ${esc(show)} from scratch</h2>
+    <p>Every episode is listened to and compared with the subtitles of every episode of the show – its current season and number are ignored. Then each one is moved to where it clearly belongs. Ones it can't place stay put (or go to an <i>Unsorted</i> folder if their spot is needed). Nothing moves until all of them have been heard, and one Undo in 🧾 Changes puts everything back. Takes roughly 15–30 s per episode.</p>
+    <p style="margin-bottom:6px"><b>Subtitles to compare with</b></p>
+    <label class="row" style="cursor:pointer"><input type="radio" name="rsubs" value="0" checked> <div class="main"><div class="t">Use the saved ones</div><div class="d">Fastest. Fine unless you think some saved subtitles are wrong.</div></div></label>
+    <label class="row" style="cursor:pointer"><input type="radio" name="rsubs" value="1"> <div class="main"><div class="t">Download brand-new subtitles</div><div class="d">Fetches every episode's subtitles again before listening – use it when the saved ones look off. OpenSubtitles has a daily download limit; if it runs out, the rest use the saved ones and it tells you how many were new.</div></div></label>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button class="btn" onclick="closeModal()">Cancel</button>
+      <button class="btn primary" data-show="${esc(show)}" onclick="resortGo(this.dataset.show)">🔀 Start</button></div>`);
+}
+async function resortGo(show){
+  const fresh = (document.querySelector('input[name="rsubs"]:checked')||{}).value === "1";
+  closeModal();
+  try { const r = await api("/api/shows/resort",{body:{show, fresh_subs: fresh}}); MINE.add(r.task); toast(`🔀 Re-sorting${fresh?" with brand-new subtitles":""} – follow it in the task list; it'll ping you when it's done`, 7000); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function fixAllWrong(n, show){

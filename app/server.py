@@ -3552,6 +3552,8 @@ class ShowRefs:
         if download and self.fresh and key not in self.fresh_done:
             self.fresh_done.add(key)
             src = self._download(se, n)
+            if src:
+                self.fresh_ok = getattr(self, "fresh_ok", 0) + 1
         src = src or find_cached_sub(self.name, se, n)
         if not src and download:
             src = self._download(se, n)
@@ -4421,7 +4423,7 @@ def autofix_start(threshold=0.75):
     return VERIFY["task"]
 
 
-def resort_show(show):
+def resort_show(show, fresh_subs=False):
     """🔀 Re-sort a whole show from scratch: ignore every file's current season/episode, listen to each one, compare
     it with the subtitles of EVERY episode of the show, and put each file where it clearly belongs. Files it can't
     place confidently stay where they are – unless a placed file needs their spot; then they go to the show's
@@ -4454,9 +4456,15 @@ def resort_show(show):
             files.sort(key=lambda f: (_ep_of(f), f.name))
             if not files:
                 raise ValueError("no episode files in that show")
-            task["msg"] = "getting subtitles for every episode"
-            refs = ShowRefs(name, year, meta, {}, task)
+            task["msg"] = "downloading brand-new subtitles for every episode" if fresh_subs else "getting subtitles for every episode"
+            refs = ShowRefs(name, year, meta, {}, task, fresh=fresh_subs)
             allref = refs.everything()
+            subs_note = ""
+            if fresh_subs:
+                got = getattr(refs, "fresh_ok", 0)
+                subs_note = f" · {got} of {len(refs.fresh_done)} subtitles freshly downloaded" + (
+                    " (OpenSubtitles' daily limit hit – the rest were the saved ones)" if VERIFY.get("quota_hit") else "")
+                jlog("re-sort", name, subs_note)
             expected = sum(len(refs.season_eps(se)) for se in refs.all_seasons)
             if len(allref) < 0.7 * expected:
                 raise RuntimeError(f"only have subtitles for {len(allref)} of {expected} episodes"
@@ -4550,7 +4558,7 @@ def resort_show(show):
             _jf["pending"] = True
             _shows["t"] = 0
             task["msg"] = (f"{name}: {len(movers)} moved, {len(stay)} were already right, {len(skipped)} left for you"
-                           + (f", {len(blockers)} parked in 'Unsorted'" if blockers else "") + " – one Undo in 🧾 Changes reverses it")
+                           + (f", {len(blockers)} parked in 'Unsorted'" if blockers else "") + " – one Undo in 🧾 Changes reverses it" + subs_note)
             RESORT[sd.name] = {"finished": now(), "msg": task["msg"], "left": skipped[:300],
                                "unsorted": [next(b for a, b in steps[g] if a == g).name for g in blockers]}
             record("renamed", f"{sd.name}: re-sorted", task["msg"])
@@ -6961,7 +6969,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/verify/autofix":
                 return self.send_json({"task": autofix_start(float(b.get("threshold", 0.75)))})
             if p == "/api/shows/resort":
-                return self.send_json({"task": resort_show(b["show"])})
+                return self.send_json({"task": resort_show(b["show"], bool(b.get("fresh_subs")))})
             if p == "/api/verify/fix-all":
                 return self.send_json({"task": fix_all_wrong(b.get("show"))})
             if p == "/api/shows/fix":
