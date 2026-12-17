@@ -1133,6 +1133,25 @@ def busy_flag():
         pass
 
 
+def arm_clear_placeholder_labels():
+    """ARM reuses the title of an earlier successful rip 'with the same label'. A slow drive gives a disc the
+    placeholder label 'not identified', so every slow disc matched the one old rip that also had it (job #105,
+    'Adventure Time season 6 disc 2') and was refused as a duplicate. Placeholder labels on finished jobs are
+    cleared, so a placeholder never matches anything."""
+    try:
+        con = arm_db(write=True)
+        try:
+            n = con.execute("UPDATE job SET label=NULL WHERE status='success' AND (label='' OR lower(label) IN "
+                            "('not identified','no_label','none','unknown'))").rowcount
+            con.commit()
+        finally:
+            con.close()
+        if n:
+            tidy_note(f"cleared the placeholder label on {n} finished ARM job(s) so new discs aren't matched to them")
+    except Exception as e:
+        jlog("placeholder label tidy failed", repr(e))
+
+
 def inbox_tidy():
     """Folders ARM left in the TV inbox with no video in them (a rip that failed, a refused duplicate, or one the
     matcher already emptied): after 15 minutes they go to the trash so the inbox only lists real work."""
@@ -6587,6 +6606,7 @@ def watch_loop():
                 last_trash = now()
                 purge_extras_trash()
                 migrate_trash()
+                arm_clear_placeholder_labels()
                 n = empty_trash(setting("trash_days"))
                 if n:
                     tidy_note(f"Emptied {n} trash folder(s) older than {setting('trash_days')} days")
