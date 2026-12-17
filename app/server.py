@@ -3465,8 +3465,215 @@ def _wav_samples(wav):
     return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+# ------------------------------------------------------------------ the file's own subtitles (instead of listening)
+# A ripped MKV usually carries the disc's subtitles. Reading them is faster and more exact than listening: text tracks
+# (SRT/ASS/mov_text) are read as they are; DVD/Blu-ray tracks are pictures, so they're drawn onto a blank frame by
+# ffmpeg and read with Tesseract OCR. No usable track (an .mp4 from Tdarr, a disc without subtitles) = listen as before.
+SUB_TEXT = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+SUB_BITMAP = {"dvd_subtitle", "hdmv_pgs_subtitle", "dvb_subtitle", "xsub"}
+SUBOCR_DIR = Path("/tmp/subocr")
+_subcache = {}            # (path, size, mtime) -> {"kind", "lines" | "events", ...}
+_sublock = threading.Lock()
+
+
+def sub_track(path):
+    """The subtitle track to read: English (or unlabelled), not 'forced'; a text track beats a picture track."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                              "stream=index,codec_type,codec_name,width,height:stream_tags=language,title:stream_disposition=forced",
+                              "-of", "json", str(path)], capture_output=True, text=True, timeout=60).stdout
+        streams = json.loads(out or "{}").get("streams", [])
+    except Exception:
+        return None
+    vid = next((x for x in streams if x.get("codec_type") == "video" and x.get("width")), {})
+    subs = [x for x in streams if x.get("codec_type") == "subtitle"]
+    best = None
+    for n, x in enumerate(subs):
+        codec = x.get("codec_name") or ""
+        kind = "text" if codec in SUB_TEXT else "bitmap" if codec in SUB_BITMAP else None
+        if not kind:
+            continue
+        tags = {k.lower(): str(v).lower() for k, v in (x.get("tags") or {}).items()}
+        if (x.get("disposition") or {}).get("forced") or "forced" in tags.get("title", ""):
+            continue
+        lang = tags.get("language", "und")
+        if lang not in ("eng", "en", "und", ""):
+            continue
+        rank = (0 if lang in ("eng", "en") else 1, 0 if kind == "text" else 1, n)
+        if best is None or rank < best[0]:
+            best = (rank, {"n": n, "codec": codec, "kind": kind, "w": vid.get("width") or 720, "h": vid.get("height") or 480})
+    return best[1] if best else None
+
+
+def _pgm_read(f):
+    import numpy as np
+    data = Path(f).read_bytes()
+    parts, i = [], 0
+    while len(parts) < 4:                       # P5 <w> <h> <max> then one whitespace byte
+        while data[i:i + 1].isspace():
+            i += 1
+        j = i
+        while not data[j:j + 1].isspace():
+            j += 1
+        parts.append(data[i:j]); i = j
+    w, h = int(parts[1]), int(parts[2])
+    return np.frombuffer(data, dtype=np.uint8, count=w * h, offset=i + 1).reshape(h, w)
+
+
+def _pgm_write(f, img):
+    Path(f).write_bytes(b"P5\n%d %d\n255\n" % (img.shape[1], img.shape[0]) + img.tobytes())
+
+
+def _sub_events(path, trk, dur, render=None):
+    """Picture subtitles -> [(start, end, cropped image)], from one ffmpeg pass over the whole file."""
+    import numpy as np
+    d = SUBOCR_DIR / uuid.uuid4().hex[:10]
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        canvas = f"color=c=black:s={trk['w']}x{trk['h']}:r=4"
+        flt = render or f"[0:v][1:s:{trk['n']}]overlay=eof_action=pass"
+        # the blank canvas is what ends the pass (its own length); only the subtitle track is decoded (the
+        # file's video and audio aren't used by the filter, so ffmpeg never decodes them)
+        cmd = ["nice", "-n", "15", "ffmpeg", "-v", "info", "-nostats", "-t", str(dur + 2), "-f", "lavfi", "-i", canvas,
+               "-i", str(path),
+               "-filter_complex", f"{flt},format=gray,mpdecimate=hi=256:lo=128:frac=0.05,showinfo",
+               "-fps_mode", "vfr", str(d / "f%06d.pgm")]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=max(600, dur))
+        times = [float(m) for m in re.findall(r"pts_time:([\d.]+)", r.stderr)]
+        frames = sorted(d.glob("f*.pgm"))
+        ev = []
+        for k, (f, t) in enumerate(zip(frames, times)):
+            img = _pgm_read(f)
+            f.unlink()
+            if img.max() < 100:
+                continue                                         # blank: a line just ended
+            rows = np.where((img > 128).any(axis=1))[0]
+            cols = np.where((img > 128).any(axis=0))[0]
+            if len(rows) < 4:
+                continue
+            crop = img[max(0, rows[0] - 6):rows[-1] + 7, max(0, cols[0] - 6):cols[-1] + 7]
+            end = times[k + 1] if k + 1 < len(times) else t + 3
+            ev.append([t, min(end, t + 10), crop])
+        return ev
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _ocr_crops(crops):
+    """Read many subtitle pictures with ONE Tesseract run: stacked into a page, words mapped back by position."""
+    import numpy as np
+    if not crops:
+        return []
+    out = [""] * len(crops)
+    for b0 in range(0, len(crops), 40):
+        batch = crops[b0:b0 + 40]
+        tiles = []
+        for c in batch:
+            t = 255 - c                                          # dark text on white, as OCR likes it
+            ink = (c > 128).any(axis=1)                          # how many text lines: runs of inked rows
+            lines = max(1, int(np.sum(ink[1:] & ~ink[:-1])) + int(ink[0]))
+            f = max(1, min(4, round(48 / max(1, c.shape[0] / lines))))   # every line ~48 px tall, whatever the disc
+            if f > 1:
+                t = np.repeat(np.repeat(t, f, axis=0), f, axis=1)
+            tiles.append(t)
+        W = max(t.shape[1] for t in tiles) + 20
+        rows, spans, y = [], [], 0
+        for t in tiles:
+            pad = np.full((t.shape[0] + 30, W), 255, np.uint8)
+            pad[15:15 + t.shape[0], 10:10 + t.shape[1]] = t
+            rows.append(pad); spans.append((y, y + pad.shape[0])); y += pad.shape[0]
+        page = SUBOCR_DIR / f"page-{uuid.uuid4().hex[:8]}.pgm"
+        _pgm_write(page, np.vstack(rows))
+        try:
+            tsv = subprocess.run(["tesseract", str(page), "stdout", "--psm", "6", "-l", "eng", "tsv"],
+                                 capture_output=True, text=True, timeout=300).stdout
+        finally:
+            page.unlink(missing_ok=True)
+        words = {}
+        for line in tsv.splitlines()[1:]:
+            c = line.split("\t")
+            if len(c) < 12 or c[0] != "5" or not c[11].strip() or float(c[10]) < 30:
+                continue
+            mid = int(c[7]) + int(c[9]) // 2
+            k = next((i for i, (a, b) in enumerate(spans) if a <= mid < b), None)
+            if k is not None:
+                words.setdefault(k, []).append((int(c[2]), int(c[3]), int(c[4]), int(c[5]), c[11]))   # reading order
+        for k, ws in words.items():
+            out[b0 + k] = " ".join(w[-1] for w in sorted(ws))
+    return out
+
+
+def _sane(text):
+    """Does OCR output look like real dialogue (not garbage)?"""
+    toks = re.findall(r"\S+", text)
+    good = [t for t in toks if re.fullmatch(r"[A-Za-z][A-Za-z'’\-]*[.,!?]*", t)]
+    return len(toks) >= 8 and len(good) >= 0.6 * len(toks)
+
+
+def embedded_lines(path, t0=0.0, t1=None, render=None):
+    """The file's own subtitle lines [{s, e, t}] between t0 and t1 - None when it has no usable track."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (str(path), st.st_size, st.st_mtime)
+    with _sublock:
+        ent = _subcache.get(key)
+    if ent is None:
+        trk = sub_track(path)
+        ent = {"kind": None}
+        if trk and trk["kind"] == "text":
+            try:
+                srt = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", f"0:s:{trk['n']}", "-f", "srt", "-"],
+                                     capture_output=True, text=True, timeout=300).stdout
+                ent = {"kind": "text", "lines": srt_parse(srt)}
+            except Exception as e:
+                jlog("subtitles: couldn't read the text track", path, repr(e))
+        elif trk and shutil.which("tesseract"):
+            dur = probe(str(path))["duration"] or 0
+            try:
+                ent = {"kind": "bitmap", "events": _sub_events(path, trk, dur, render), "ocr": {}}
+            except Exception as e:
+                jlog("subtitles: couldn't draw the picture track", path, repr(e))
+        with _sublock:
+            _subcache[key] = ent
+            while len(_subcache) > 6:
+                _subcache.pop(next(iter(_subcache)))
+    if not ent["kind"]:
+        return None
+    t1 = float("inf") if t1 is None else t1
+    if ent["kind"] == "text":
+        return [l for l in ent["lines"] if l["e"] >= t0 and l["s"] <= t1]
+    idx = [i for i, e in enumerate(ent["events"]) if e[1] >= t0 and e[0] <= t1]
+    todo = [i for i in idx if i not in ent["ocr"]]
+    if todo:
+        for i, txt in zip(todo, _ocr_crops([ent["events"][i][2] for i in todo])):
+            ent["ocr"][i] = txt
+    return [{"s": ent["events"][i][0], "e": ent["events"][i][1], "t": ent["ocr"][i]} for i in idx if ent["ocr"][i]]
+
+
+def subtitle_bits(path, duration, spots, length):
+    """What transcribe_bits would hear, read from the file's own subtitles instead (None = listen)."""
+    if not duration:
+        return None
+    first = embedded_lines(path, 0, 0)
+    if first is None:
+        return None
+    win = max(length, 60)                       # reading is cheap: take more than the 30 s it would listen to
+    bits = [" ".join(l["t"] for l in embedded_lines(path, duration * f, duration * f + win) or []) for f in spots]
+    return bits if _sane(" ".join(bits)) else None
+
+
 def transcribe_bits(path, duration, spots=(0.22, 0.48, 0.74), length=30):
-    """Text heard in a few 30 s bits of the file."""
+    """Text heard in a few 30 s bits of the file - read from its own subtitles when it has them."""
+    try:
+        sb = subtitle_bits(path, duration, spots, length)
+    except Exception as e:
+        jlog("subtitles: falling back to listening", path, repr(e))
+        sb = None
+    if sb is not None:
+        jlog("verify: read the file's own subtitles", Path(path).name)
+        return sb
     model = whisper_model()
     out = []
     for frac in spots:
@@ -3731,7 +3938,19 @@ def _have_eps(show, se):
 
 
 def transcribe_words(path, start, length=25):
-    """[(time in the file, word)] heard in one window, with Whisper's word timings."""
+    """[(time in the file, word)] in one window - from the file's own subtitles (exact timings) when it has them,
+    else heard with Whisper's word timings."""
+    try:
+        lines = embedded_lines(path, start, start + length)
+    except Exception:
+        lines = None
+    if lines is not None and _sane(" ".join(l["t"] for l in embedded_lines(path, 0, start + 600) or [])):
+        out = []
+        for l in lines:
+            lw = _words(l["t"])
+            for k, w in enumerate(lw):
+                out.append((l["s"] + (l["e"] - l["s"]) * k / max(1, len(lw)), w))
+        return out
     model = whisper_model()
     wav = HLS_ROOT / f"cut-{uuid.uuid4().hex[:8]}.wav"
     HLS_ROOT.mkdir(parents=True, exist_ok=True)
