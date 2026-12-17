@@ -1653,20 +1653,33 @@ def opensubs_fetch(tmdb_id, show, season, episode, dir_name=None, rank=0):
     q = urllib.parse.urlencode({"episode_number": int(episode), "languages": "en",
                                 "parent_tmdb_id": tmdb_id, "season_number": int(season)})   # API wants sorted params
     res = _os_step("search", lambda: http_json(f"https://api.opensubtitles.com/api/v1/subtitles?{q}", headers=h))
+    by_id = False
+    if not res.get("data"):
+        # OpenSubtitles numbers seasons the IMDb way, TMDb sometimes differently (Futurama...): ask for the exact
+        # episode by its own IMDb id instead, which doesn't depend on numbering
+        try:
+            imdb = (tmdb(f"/tv/{tmdb_id}/season/{int(season)}/episode/{int(episode)}/external_ids").get("imdb_id") or "")
+        except Exception:
+            imdb = ""
+        if imdb.startswith("tt"):
+            q2 = urllib.parse.urlencode({"imdb_id": int(imdb[2:]), "languages": "en"})
+            res = _os_step("search", lambda: http_json(f"https://api.opensubtitles.com/api/v1/subtitles?{q2}", headers=h))
+            by_id = True
     cands = []
     for d in res.get("data", []):
         a = d.get("attributes", {})
         fd = a.get("feature_details") or {}
-        if fd.get("episode_number") not in (None, int(episode)) or fd.get("season_number") not in (None, int(season)):
-            continue        # uploaded under the wrong episode
-        names = " ".join([str(a.get("release") or "")] + [str(f.get("file_name") or "") for f in a.get("files", [])])
-        tags = {(int(x), int(y)) for x, y in re.findall(r"S(\d{1,2})E(\d{1,3})", names, re.I)}
-        if tags and (int(season), int(episode)) not in tags:
-            continue        # its own name says it's a different episode
+        if not by_id:   # found by IMDb id = the right episode, even if OpenSubtitles numbers it differently
+            if fd.get("episode_number") not in (None, int(episode)) or fd.get("season_number") not in (None, int(season)):
+                continue        # uploaded under the wrong episode
+            names = " ".join([str(a.get("release") or "")] + [str(f.get("file_name") or "") for f in a.get("files", [])])
+            tags = {(int(x), int(y)) for x, y in re.findall(r"S(\d{1,2})E(\d{1,3})", names, re.I)}
+            if tags and (int(season), int(episode)) not in tags:
+                continue        # its own name says it's a different episode
         for f in a.get("files", []):
             cands.append((a.get("download_count", 0), f.get("file_id"), a.get("release")))
     if not cands:
-        raise RuntimeError("OpenSubtitles has no English subtitles for this episode")
+        raise RuntimeError("OpenSubtitles has no English subtitles for this episode (searched by number and by IMDb id)")
     cands.sort(reverse=True)
     if rank >= len(cands):
         raise RuntimeError("no other subtitle to try for this episode")
@@ -3652,6 +3665,72 @@ def embedded_lines(path, t0=0.0, t1=None, render=None):
     return [{"s": ent["events"][i][0], "e": ent["events"][i][1], "t": ent["ocr"][i]} for i in idx if ent["ocr"][i]]
 
 
+_own_subs_q = []
+
+
+def queue_own_subs(path, show_dir_name, season, episode):
+    """A confirmed episode with no saved reference subtitle: save its own (embedded) subtitles as the reference."""
+    m = FOLDER_RE.match(show_dir_name)
+    show = clean_name(m.group("name") if m else show_dir_name)
+    # cheap check here (this runs for every confirmed episode); the thorough one happens when it's processed
+    if not (SUB_CACHE / show / f"{show} - S{int(season):02d}E{int(episode):02d}.srt").exists() and len(_own_subs_q) < 500:
+        _own_subs_q.append((str(path), show, int(season), int(episode)))
+
+
+def _listen_whole(path):
+    """Whole-episode transcript with timings (for an episode with no subtitles anywhere)."""
+    model = whisper_model()
+    wav = HLS_ROOT / f"whole-{uuid.uuid4().hex[:8]}.wav"
+    HLS_ROOT.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar",
+                        "16000", "-c:a", "pcm_s16le", str(wav)], check=True, timeout=1800)
+        segs, _ = model.transcribe(_wav_samples(wav), language="en", beam_size=1, vad_filter=True, condition_on_previous_text=False)
+        return [{"s": x.start, "e": x.end, "t": x.text.strip()} for x in segs if x.text.strip()]
+    finally:
+        wav.unlink(missing_ok=True)
+
+
+def own_subs_watch():
+    """Works through the queue in the background, one episode at a time (never blocks the app's main loop)."""
+    if not _own_subs_q or VERIFY["running"] or any(t["state"] == "running" and t["kind"] == "ownsubs" for t in TASKS.values()):
+        return
+    for _ in range(20):                       # skip ones that have a reference by now (cheap look-ups only)
+        if not _own_subs_q:
+            return
+        path, show, se, ep = _own_subs_q[0]
+        if find_cached_sub(show, se, ep) or not os.path.exists(path):
+            _own_subs_q.pop(0)
+            continue
+        break
+    else:
+        return
+    path, show, se, ep = _own_subs_q.pop(0)
+
+    def job(task):
+        task["msg"] = "reading its own subtitles"
+        lines = embedded_lines(path)
+        src = "its own subtitles"
+        if not lines or not _sane(" ".join(l["t"] for l in lines)):
+            task["msg"] = "no subtitle track – listening to the whole episode once"
+            lines, src = _listen_whole(path), "a full listen"
+        if not lines or len(lines) < 20:
+            task["msg"] = "couldn't get enough dialogue from it"
+            return
+        def ts(t):
+            return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{int(t % 60):02d},{int(t * 1000) % 1000:03d}"
+        d = SUB_CACHE / show
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"{show} - S{se:02d}E{ep:02d}.srt"
+        if find_cached_sub(show, se, ep):
+            return                              # one turned up meanwhile
+        f.write_text("\n".join(f"{i}\n{ts(l['s'])} --> {ts(l['e'])}\n{l['t']}\n" for i, l in enumerate(lines, 1)))
+        chown_tree(d)
+        task["msg"] = f"saved ({len(lines)} lines, from {src})"
+        tidy_note(f"{show} S{se:02d}E{ep:02d}: no subtitles online – saved a reference from {src}")
+    start_task("ownsubs", f"{show} S{se:02d}E{ep:02d} – making a reference subtitle", job)
+
+
 def subtitle_bits(path, duration, spots, length):
     """What transcribe_bits would hear, read from the file's own subtitles instead (None = listen)."""
     if not duration:
@@ -4347,6 +4426,8 @@ def check_double(f, se, label, dur, refs, labelled, show_dir):
 
 
 def _save_verify(con, f, show, se, label, verdict, best, ls, bs, detail):
+    if verdict == "ok" and len(label) == 1:
+        queue_own_subs(f, show, se, label[0][1])
     con.execute("INSERT OR REPLACE INTO verify(path, show, season, episode, verdict, best, best_season, score, best_score, detail, ts, mtime) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (str(f), show, se, "-".join(str(n) for _, n in label), verdict, best[1] if best else None,
@@ -5382,6 +5463,8 @@ def verify_mark_ok(path):
                  "checked by you", now(), p.stat().st_mtime))
     con.commit()
     con.close()
+    if a == b:
+        queue_own_subs(p, p.parent.parent.name, int(e.group(1)), a)
     return {"ok": True}
 
 
@@ -6837,6 +6920,7 @@ def watch_loop():
             match_soon_watch()
             inbox_tidy()
             drive_kick()
+            own_subs_watch()
             playall_cut_watch()
             if not _shows["busy"] and now() - _shows["t"] > 600:
                 show_checklist_bg()      # keeps the Shows page ready to open instantly
