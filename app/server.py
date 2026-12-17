@@ -3625,6 +3625,264 @@ def chapter_starts(path):
         return []
 
 
+def _have_eps(show, se):
+    """Episode numbers of one season already in Jellyfin or waiting in Tdarr's queue."""
+    want, have = letters(show)[:10], set()
+    for root in (TVSHOWS, READY):
+        if not root.exists():
+            continue
+        for d in root.iterdir():
+            if d.is_dir() and letters(d.name).startswith(want):
+                for v in d.rglob("*"):
+                    m = EP_RE.search(v.name)
+                    if m and int(m.group(1)) == int(se) and v.suffix.lower() in VIDEO_EXT and "/_trash/" not in str(v):
+                        a = int(m.group(2)); b = int(m.group(3)) if m.group(3) else a
+                        have.update(range(a, b + 1))
+    return have
+
+
+def transcribe_words(path, start, length=25):
+    """[(time in the file, word)] heard in one window, with Whisper's word timings."""
+    model = whisper_model()
+    wav = HLS_ROOT / f"cut-{uuid.uuid4().hex[:8]}.wav"
+    HLS_ROOT.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(length), "-i", str(path),
+                        "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], check=True, timeout=180)
+        segs, _ = model.transcribe(_wav_samples(wav), language="en", beam_size=1, vad_filter=True,
+                                   condition_on_previous_text=False, word_timestamps=True)
+        out = []
+        for sg in segs:
+            for w in (sg.words or []):
+                for ww in _words(w.word):
+                    out.append((start + w.start, ww))
+        return out
+    except Exception as e:
+        jlog("cut: couldn't listen", path, start, repr(e))
+        return []
+    finally:
+        wav.unlink(missing_ok=True)
+
+
+_SUB_JUNK = re.compile(r"subtitle|synced|sync by|corrected by|opensubtitles|www\.|\.com|\.org|addic7ed|caption", re.I)
+
+
+def _sub_index(show, se, eps):
+    """For each episode: its dialogue as (time, word), and a trigram -> [(episode, time)] index over all of them."""
+    words, idx, span = {}, {}, {}
+    for n in eps:
+        f = find_cached_sub(show, se, n)
+        if not f:
+            continue
+        try:
+            lines = [l for l in srt_parse(Path(f).read_text("utf-8", "replace")) if not _SUB_JUNK.search(l["t"])]
+        except OSError:
+            continue
+        if len(lines) < 20:
+            continue
+        ws = []
+        for l in lines:
+            lw = _words(l["t"])
+            for k, w in enumerate(lw):
+                ws.append((l["s"] + (l["e"] - l["s"]) * k / max(1, len(lw)), w))
+        words[n] = ws
+        span[n] = (lines[0]["s"], lines[-1]["e"])
+        for k in range(len(ws) - 2):
+            idx.setdefault(" ".join(w for _, w in ws[k:k + 3]), []).append((n, ws[k][0]))
+    return words, idx, span
+
+
+def find_episodes_in_playall(src, show, year, se, task):
+    """Where each episode sits inside a play-all, worked out from dialogue: windows are heard every 75 s, every
+    phrase is looked up in the episodes' subtitles, and per episode a line is fitted (play-all time = start +
+    rate x subtitle time; rate 1, or the PAL/NTSC speed-up). Returns {episode: {start, rate, first, last, windows, resid}}."""
+    meta = _tv_meta(show, year) or {}
+    refs = ShowRefs(show, year, meta, {}, task)
+    eps = refs.season_eps(se)
+    for n in eps:
+        refs.get(se, n)              # downloads any subtitles not saved yet
+    words, idx, span = _sub_index(show, se, eps)
+    if len(words) < max(2, 0.6 * len(eps)):
+        raise RuntimeError(f"only have subtitles for {len(words)} of {len(eps)} episodes of season {se} – can't line them up")
+    dur = probe(str(src))["duration"] or 0
+    starts = [t for t in range(5, int(dur) - 10, 75)]
+    hits = {}         # episode -> [(play time, subtitle time, window)]
+    for i, w0 in enumerate(starts):
+        task["progress"] = int(70 * i / max(1, len(starts)))
+        task["msg"] = f"listening through the play-all ({hms_s(w0)} of {hms_s(dur)})"
+        heard = transcribe_words(src, w0)
+        votes = {}
+        for k in range(len(heard) - 2):
+            key = " ".join(w for _, w in heard[k:k + 3])
+            for n, ts in idx.get(key, [])[:20]:
+                off = heard[k][0] - ts
+                votes.setdefault((n, round(off / 4)), []).append((heard[k][0], ts))
+        if not votes:
+            continue
+        ranked = sorted(votes.items(), key=lambda kv: -len(kv[1]))
+        (n, _), pairs = ranked[0]
+        rival = next((len(v) for (m, _), v in ranked[1:] if m != n), 0)
+        if len(pairs) >= 4 and len(pairs) >= 2 * rival:
+            hits.setdefault(n, []).extend((a, b, w0) for a, b in pairs)
+    found = {}
+    for n, pairs in hits.items():
+        wins = sorted({w for _, _, w in pairs})
+        if len(wins) < 2 or wins[-1] - wins[0] < 60:
+            continue
+        best = None
+        for rate in (1.0, 25 / 23.976, 23.976 / 25):
+            offs = sorted(a - rate * b for a, b, _ in pairs)
+            med = offs[len(offs) // 2]
+            resid = sorted(abs(o - med) for o in offs)[len(offs) // 2]
+            if best is None or resid < best[2]:
+                best = (rate, med, resid)
+        rate, start, resid = best
+        if resid > 2.5:
+            continue
+        f, l = span[n]
+        found[n] = {"start": start, "rate": rate, "first": start + rate * f, "last": start + rate * l,
+                    "windows": len(wins), "resid": round(resid, 2)}
+    return found, dur, eps
+
+
+def _boundary(chaps, lo, hi, want):
+    """Where one episode hands over to the next: inside the dialogue gap [lo, hi], at a chapter mark if one sits
+    within 15 s of where the next episode's own timeline starts (want), else at that point itself.
+    (A chapter at the end credits is NOT taken - that's what made the old cuts start with the last episode's credits.)"""
+    near = [c for c in chaps if lo <= c <= hi and abs(c - want) <= 15]
+    if near:
+        return min(near, key=lambda c: abs(c - want))
+    return min(max(want, lo), hi)
+
+
+def cut_playall_checked(path, show, year, season, auto=False):
+    """✂ Cut the episodes you don't have yet out of a play-all - only where the dialogue proves the cut is right:
+    every line of the episode inside its piece, none of its neighbours' lines, a cut between the two, and the
+    piece then heard again and matched to that episode. Pieces are named '<show> SxxEyy - from play-all' and go
+    to Tdarr. The play-all itself stays in Unmatched, with a note of what was cut and what wasn't."""
+    src = safe_under(path, UNMATCHED, DONE_TV)
+    se = int(season)
+    show = clean_name(show)
+    show_dir = f"{show} ({year})" if year else show
+    note = src.parent / ".playall-cut.json"
+    with _verify_lock:
+        if VERIFY["running"]:
+            raise RuntimeError("an episode check is running – try again when it's done")
+        VERIFY["running"] = True
+
+    def job(task):
+        try:
+            found, dur, eps = find_episodes_in_playall(src, show, year, se, task)
+            have = _have_eps(show, se)
+            order = sorted(found, key=lambda n: found[n]["start"])
+            chaps = chapter_starts(src)
+            lens = sorted(found[n]["last"] - found[n]["first"] for n in order)
+            typical = lens[len(lens) // 2] if lens else 0
+            cut, unsure, skipped = [], [], []
+            for i, n in enumerate(order):
+                x = found[n]
+                prev_end = found[order[i - 1]]["last"] if i else 0.0
+                nxt = found[order[i + 1]] if i + 1 < len(order) else None
+                tag = f"E{n:02d}"
+                if n in have:
+                    skipped.append(f"{tag}: already have it")
+                    continue
+                # where it starts: a chapter between the previous episode's last line and this one's first line,
+                # nearest to where this episode's own timeline begins; no chapter there = the dialogue gap itself
+                lo, hi = prev_end + 1, x["first"] - 0.5
+                if hi <= lo:
+                    unsure.append(f"{tag}: no gap between it and the episode before")
+                    continue
+                a = _boundary(chaps, lo, hi, x["start"])
+                if nxt:
+                    lo2, hi2 = x["last"] + 0.5, nxt["first"] - 1
+                    if hi2 <= lo2:
+                        unsure.append(f"{tag}: no gap between it and the next episode")
+                        continue
+                    b = _boundary(chaps, lo2, hi2, nxt["start"])
+                elif i == len(order) - 1 and x["last"] < dur - 2:
+                    b = dur
+                else:
+                    unsure.append(f"{tag}: can't tell where it ends")
+                    continue
+                if typical and not (0.8 * typical <= b - a <= 1.6 * typical + 120):
+                    unsure.append(f"{tag}: piece would be {hms_s(b - a)} – doesn't look like one episode")
+                    continue
+                cut.append((n, a, b))
+            # cut, then listen to each piece again before it's named
+            stage = STAGING / uuid.uuid4().hex[:8]
+            stage.mkdir(parents=True, exist_ok=True)
+            refs = ShowRefs(show, year, _tv_meta(show, year) or {}, {}, task).season(se)
+            final_dir = READY / show_dir / f"Season {se:02d}"
+            done = []
+            for k, (n, a, b) in enumerate(cut):
+                task["progress"] = 75 + int(25 * k / max(1, len(cut)))
+                task["msg"] = f"cutting and checking E{n:02d}"
+                out = stage / f"{show} S{se:02d}E{n:02d} - from play-all.mkv"
+                r = subprocess.run(["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-ss", str(a), "-i", str(src), "-map", "0",
+                                    "-c", "copy", "-t", str(b - a), "-map_chapters", "-1", str(out)], capture_output=True, timeout=3600)
+                if r.returncode != 0 or not out.exists():
+                    unsure.append(f"E{n:02d}: ffmpeg couldn't cut it")
+                    continue
+                d2 = probe(str(out))["duration"] or 0
+                sc, heard_n = score_bits(transcribe_bits(out, d2, spots=(0.03, 0.5, 0.9), length=25), refs)
+                best = max(sc, key=sc.get) if sc else None
+                runner = sorted(sc.values())[-2] if len(sc) > 1 else 0
+                if heard_n < 12 or best != (se, n) or sc[best] < 0.15 or sc[best] < runner + 0.05:
+                    out.unlink(missing_ok=True)
+                    unsure.append(f"E{n:02d}: the cut piece didn't check out when heard again")
+                    continue
+                final_dir.mkdir(parents=True, exist_ok=True)
+                dst = final_dir / out.name
+                if dst.exists():
+                    out.unlink(missing_ok=True)
+                    skipped.append(f"E{n:02d}: already waiting in Tdarr's queue")
+                    continue
+                shutil.move(str(out), dst)
+                done.append({"episode": n, "from": hms_s(a), "to": hms_s(b), "match": round(sc[best] * 100)})
+            shutil.rmtree(stage, ignore_errors=True)
+            if done:
+                chown_tree(READY / show_dir)
+            missing_here = [n for n in eps if n not in found and n not in have]
+            res = {"t": now(), "file": src.name, "cut": done, "unsure": unsure, "skipped": skipped,
+                   "not_found": missing_here if len(found) else [], "found": sorted(found)}
+            note.write_text(json.dumps(res))
+            (src.parent / ".cutme.json").unlink(missing_ok=True)
+            msg = (f"cut out and checked {', '.join('E%02d' % d['episode'] for d in done) or 'nothing'}"
+                   + (f"; not sure about {len(unsure)}" if unsure else "") + " – the play-all stays in Unmatched")
+            task["msg"] = msg
+            record("organised", f"{show_dir} S{se:02d}: play-all", msg)
+            if done or unsure:
+                notify("info", f"✂ {show} S{se:02d} play-all: {msg}")
+            _shows["t"] = 0
+        except Exception as e:
+            note.write_text(json.dumps({"t": now(), "file": src.name, "error": str(e), "cut": [], "unsure": [], "skipped": []}))
+            (src.parent / ".cutme.json").unlink(missing_ok=True)      # don't retry by itself; the ✂ button can
+            raise
+        finally:
+            VERIFY["running"] = False
+    return start_task("split", f"{src.name} – cutting checked episodes", job)
+
+
+def playall_cut_watch():
+    """The organiser leaves a .cutme.json next to a play-all that holds episodes the disc didn't have on their own."""
+    if VERIFY["running"] or not UNMATCHED.exists() or any(t["state"] == "running" and t["kind"] == "split" for t in TASKS.values()):
+        return
+    for req in UNMATCHED.glob("*/.cutme.json"):
+        try:
+            r = json.loads(req.read_text())
+            pa = req.parent / r["file"]
+            if not pa.exists():
+                req.unlink(missing_ok=True)
+                continue
+            g = parse_folder_guess(r.get("show_dir") or req.parent.name)
+            cut_playall_checked(str(pa), g["show"], g["year"], r.get("season", g["season"]), auto=True)
+            return
+        except Exception as e:
+            jlog("play-all cut request failed", req, repr(e))
+            req.rename(req.with_name(".cutme.failed.json"))
+
+
 def split_playall(path, show, year, season):
     """A disc whose episodes only come as one long play-all title: cut it into episodes at its chapter marks
     (how many from TMDb's episode length) and send the parts to the matcher, which names them by their dialogue."""
@@ -6262,6 +6520,7 @@ def watch_loop():
             match_soon_watch()
             inbox_tidy()
             drive_kick()
+            playall_cut_watch()
             if not _shows["busy"] and now() - _shows["t"] > 600:
                 show_checklist_bg()      # keeps the Shows page ready to open instantly
             subs_to_library()
@@ -6452,7 +6711,12 @@ class H(BaseHTTPRequestHandler):
                         for v in vids:
                             v["duration"] = _dur_cached(v["path"])
                         g = parse_folder_guess(d.name)
-                        out.append({"folder": str(d), "name": d.name, "guess": g, "files": vids,
+                        try:
+                            cutnote = json.loads((d / ".playall-cut.json").read_text())
+                        except Exception:
+                            cutnote = None
+                        out.append({"folder": str(d), "name": d.name, "guess": g, "files": vids, "cut": cutnote,
+                                    "cut_queued": (d / ".cutme.json").exists(),
                                     "season_complete": season_complete(g) if any((v["duration"] or 0) >= 4800 for v in vids) else None})
                 return self.send_json({"folders": out})
             if p == "/api/probe":
@@ -6676,7 +6940,7 @@ class H(BaseHTTPRequestHandler):
                 tid = assign_episode(b["path"], b["show_dir"], b["show_name"], b["season"], b["episode"])
                 return self.send_json({"ok": True, "task": tid})
             if p == "/api/split/playall":
-                return self.send_json({"task": split_playall(b["path"], b["show"], b.get("year", ""), b["season"])})
+                return self.send_json({"task": cut_playall_checked(b["path"], b["show"], b.get("year", ""), b["season"])})
             if p == "/api/split/unmatched":
                 return self.send_json({"task": split_unmatched(b["path"], b["show"], b.get("year", ""), b["season"])})
             if p == "/api/retry/unmatched":

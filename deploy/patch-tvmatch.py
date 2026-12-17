@@ -269,6 +269,16 @@ RUN_ONE_IN = '''        if only and str(folder) != only:
 '''
 
 
+HANDOFF = '''        # PLAYALL-SPLIT3: don't cut here (chapter marks alone got it wrong - e.g. cuts at the end credits).
+        # The play-all stays in unmatched; the pipeline app listens to it, lines the dialogue up with each episode's
+        # subtitles and cuts out only the episodes you don't have, only where that proves the cut is right.
+        import json as _json
+        (pa.parent / ".cutme.json").write_text(_json.dumps({"file": pa.name, "show_dir": show_dir, "season": int(season),
+                                                            "missing": len(missing)}))
+        log(f"PLAYALL  {pa.name}: {len(missing)} episode(s) may only be inside it - left in unmatched; the app will cut and check them")
+'''
+
+
 def main():
     p = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / "scripts/tvmatch.py")
     s = orig = p.read_text()
@@ -358,6 +368,17 @@ def main():
         if "import time" not in s:
             s = "import time\n" + s
         done.append("a play-all whose episodes were all ripped on their own goes to the trash")
+    if "PLAYALL-SPLIT2" in s and "PLAYALL-SPLIT3" not in s:
+        a = s.index("        y = re.search(", s.index("# PLAYALL-SPLIT2"))
+        end_mark = "for matching\")\n"
+        b = s.index(end_mark, a) + len(end_mark)
+        s = s[:a] + HANDOFF + s[b:]
+        nosegs = "        if not segs:\n"
+        if nosegs in s:      # chapters don't fit the ripped episodes (or none were ripped): the app can still work it out by ear
+            i = s.index(nosegs)
+            j = s.index("            continue\n", i) + len("            continue\n")
+            s = s[:i] + "        if not segs:\n            missing = [None]\n" + s[j:]
+        done.append("play-alls are no longer cut here - the app cuts them, only where the dialogue proves the cut is right")
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:

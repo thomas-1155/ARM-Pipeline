@@ -957,8 +957,8 @@ async function splitTwoParter(fi, xi){
 }
 async function splitPlayall(fi, xi){
   const f = UN.folders[fi], x = f.files[xi];
-  if (!confirm(`Split ${base(x.path)} into episodes?\n\nOnly do this if the episodes weren't ripped on their own – otherwise just delete it.\n\nIt's ${hms(x.duration)} long. It's cut at the chapter marks where each episode of ${f.guess.show} season ${f.guess.season} should end (lengths from TMDb), and the parts go to the matcher, which names them by their dialogue. Nothing is re-encoded.`)) return;
-  try { const r = await api("/api/split/playall",{body:{path:x.path, show:f.guess.show, year:f.guess.year, season:f.guess.season}}); MINE.add(r.task); toast("✂ Cutting it into episodes…"); }
+  if (!confirm(`Cut the episodes you don't have out of ${base(x.path)}?\n\nIt listens all the way through (${hms(x.duration)}), lines the dialogue up with each episode of ${f.guess.show} season ${f.guess.season}, and only cuts where that proves the cut is right – each piece is heard again before it's kept. Pieces are named "… SxxEyy - from play-all" and go to Tdarr. The play-all stays here. Takes 10–20 minutes.`)) return;
+  try { const r = await api("/api/split/playall",{body:{path:x.path, show:f.guess.show, year:f.guess.year, season:f.guess.season}}); MINE.add(r.task); toast("✂ Listening through the play-all – you'll get a note when it's done", 7000); setTimeout(()=>unmatched($("#view")), 3000); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function retryInbox(p){ try{ const r=await api("/api/retry/inbox",{body:{folder:decodeURIComponent(p)}}); toast(esc(r.msg)); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
@@ -1008,9 +1008,16 @@ async function unmatched(v){
     <div class="card"><div class="tile" style="padding-top:0">${thumb({title:f.guess.show, year:f.guess.year, kind:"tv"})}
       <div class="main"><div class="t" style="font-size:16px">${esc(f.guess.show)} ${f.guess.year?`<span class="muted" style="font-weight:500">(${esc(f.guess.year)})</span>`:""}</div>
         <div class="d">season ${f.guess.season} · ${f.files.length} title(s) · <span class="mono">${esc(f.name)}</span></div></div></div>
+      ${f.cut_queued ? `<div class="alert info" style="margin:8px 0">📼 Play-all – the app will listen through it and cut out the episodes you don't have (only where it can prove the cut). It stays here afterwards.</div>` : ""}
+      ${f.cut ? `<div class="alert info" style="margin:8px 0">📼 <b>Play-all – kept here so you can cut episodes from it yourself.</b><br>
+        ${f.cut.error ? `<span style="color:var(--err)">Couldn't work it out: ${esc(f.cut.error)}</span><br>` : ""}
+        ${f.cut.cut.length ? `✂ Cut out, checked and sent to Tdarr as "<i>… - from play-all</i>": ${f.cut.cut.map(c=>`E${String(c.episode).padStart(2,"0")} (${c.from}–${c.to}, ${c.match}% match)`).join(", ")}<br>` : "Nothing was cut.<br>"}
+        ${f.cut.unsure.length ? `<span style="color:var(--warn)">⚠ Not cut – couldn't prove where: ${f.cut.unsure.map(esc).join("; ")}</span><br>` : ""}
+        ${(f.cut.not_found||[]).length ? `<span class="muted">Not heard in it: E${f.cut.not_found.map(n=>String(n).padStart(2,"0")).join(", E")}</span><br>` : ""}
+        ${f.cut.skipped.length ? `<span class="muted">${f.cut.skipped.map(esc).join("; ")}</span>` : ""}</div>` : ""}
       ${f.files.map((x,xi)=>`<div class="row"><span class="fb-ic">🎞</span><div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${x.duration?hms(x.duration)+" · ":""}${gb(x.size)} · ${ago(x.mtime)}${x.duration>=4800?(f.season_complete ? ` · <span style="color:var(--ok)">play-all – every episode of this season is already in your library, safe to delete</span>` : ` · <span style="color:var(--warn)">very long – a play-all (several episodes in one)</span>`):x.duration>=2100?` · <span style="color:var(--warn)">long – maybe a two-part episode</span>`:""}</div></div>
         ${(S?.tasks||[]).some(k=>k.state==="running" && k.label.startsWith(base(x.path))) ? `<span class="pill run">moving…</span>` : `
-          ${x.duration>=4800 ? (f.season_complete ? "" : `<button class="btn sm" onclick="splitPlayall(${fi},${xi})" title="Only if the episodes weren't ripped on their own">✂ Split into episodes</button>`)
+          ${x.duration>=4800 ? (f.season_complete ? "" : `<button class="btn sm" onclick="splitPlayall(${fi},${xi})" title="Cuts out only the episodes you don't have, only where the dialogue proves the cut">✂ ${f.cut?"Cut again":"Cut out missing episodes"}</button>`)
             : x.duration>=2100 ? `<button class="btn sm" onclick="splitTwoParter(${fi},${xi})">✂ Two-parter</button>` : ""}
           <button class="btn sm" onclick="extraDialog(UN.folders[${fi}].files[${xi}].path, {kind:'tv', title:UN.folders[${fi}].guess.show, year:UN.folders[${fi}].guess.year, season:UN.folders[${fi}].guess.season})">🎁 Extra</button>
           <button class="btn sm danger" onclick="fbTrashPaths([UN.folders[${fi}].files[${xi}].path], ()=>unmatched($('#view')))">🗑</button>
