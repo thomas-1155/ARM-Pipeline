@@ -81,10 +81,13 @@ nav button.on .ni{filter:none;opacity:1}
 .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin:0 2px 10px}
 .legend span{display:inline-flex;align-items:center;gap:5px}
 /* modal */
-.modal{position:fixed;inset:0;z-index:70;background:rgba(0,0,0,.6);display:none;align-items:flex-end;justify-content:center}
-.modal.on{display:flex}
-.modal .box{background:var(--panel);border:1px solid var(--line);border-radius:18px 18px 0 0;width:min(560px,100%);max-height:88vh;overflow:auto;padding:16px 16px calc(env(safe-area-inset-bottom) + 16px)}
-@media(min-width:761px){.modal{align-items:center}.modal .box{border-radius:18px}}
+.modal{position:fixed;inset:0;z-index:70;background:rgba(0,0,0,.6);display:none}
+.modal.on{display:block}
+/* the box pops out from where you clicked; placeModal() keeps it fully on screen (phone and computer) */
+.modal .box{position:fixed;left:8px;top:8px;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);border-radius:18px;width:min(560px,calc(100vw - 16px));max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px);overflow:auto;padding:16px 16px calc(env(safe-area-inset-bottom) + 16px);box-shadow:0 18px 50px rgba(0,0,0,.45)}
+.modal .box.pop{animation:mpop .16s ease-out}
+@keyframes mpop{from{opacity:0;transform:scale(.85)}to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:reduce){.modal .box.pop{animation:none}}
 .modal h3{margin:0 0 12px;font-size:17px}
 .mrow{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap}
 .mrow>*{flex:1;min-width:120px}
@@ -1348,7 +1351,41 @@ function fbEpisode(path){
 }
 
 /* ---------------- modal: move + make extra ---------------- */
-function openModal(html){ $("#mbox").innerHTML = html; $("#modal").classList.add("on"); }
+let LASTPT = null;    // where the last tap/click was, so a menu can pop out from there
+document.addEventListener("pointerdown", e => {
+  if (e.target.closest && e.target.closest("#mbox")) return;      // clicks inside an open menu keep its spot
+  const el = (e.target.closest && e.target.closest("button,a,label,.row,.tile,[onclick]")) || e.target;
+  LASTPT = {x: e.clientX, y: e.clientY, r: el.getBoundingClientRect(), t: Date.now()};
+}, true);
+function placeModal(){
+  const m = $("#modal"), b = $("#mbox");
+  if (!m.classList.contains("on")) return;
+  const vw = document.documentElement.clientWidth, vh = window.innerHeight, pad = 8, a = m._anchor;
+  const w = b.offsetWidth, h = Math.min(b.scrollHeight, vh - 2 * pad);
+  let x, y;
+  if (!a) { x = (vw - w) / 2; y = (vh - h) / 2; }
+  else {
+    x = a.x - w / 2;                                   // centred on the tap, then pushed back on screen
+    const below = a.r.bottom + 6, above = a.r.top - 6 - h;
+    y = below + h <= vh - pad ? below : above >= pad ? above : (vh - h) / 2;
+  }
+  x = Math.max(pad, Math.min(x, vw - pad - w));
+  y = Math.max(pad, Math.min(y, vh - pad - h));
+  b.style.left = x + "px"; b.style.top = y + "px";
+  if (a) b.style.transformOrigin = `${a.x - x}px ${a.y - y}px`;
+}
+function openModal(html){
+  const m = $("#modal"), b = $("#mbox"), wasOpen = m.classList.contains("on");
+  b.innerHTML = html;
+  if (!wasOpen) {
+    m._anchor = LASTPT && Date.now() - LASTPT.t < 3000 ? LASTPT : null;
+    m.classList.add("on");
+    b.classList.remove("pop"); void b.offsetWidth; b.classList.add("pop");
+  }
+  placeModal();
+}
+if (window.ResizeObserver) new ResizeObserver(() => placeModal()).observe(document.getElementById("mbox") || document.body);
+window.addEventListener("resize", placeModal);
 function closeModal(){ $("#modal").classList.remove("on"); if (window.MHLS){ MHLS.destroy(); MHLS=null; } $("#mbox").innerHTML = ""; }
 const MV = {paths:[], root:"ssd", path:"", data:null};
 async function moveDialog(paths){
