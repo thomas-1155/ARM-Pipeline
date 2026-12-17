@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Pull the latest pipeline app from GitHub and restart it if anything changed.
-# Run by pipeline-autoupdate.timer every 15 minutes, and right away when the app's
-# "Check for updates" button drops app/.update-request (pipeline-autoupdate.path).
+# Pull the app from GitHub, restart it if changed (timer: 15 min; also app/.update-request).
+# Waits while the app's app/.busy is fresh (a long job is running).
 set -uo pipefail
 REPO="${REPO:-$HOME/arm/pipeline-app}"
 COMPOSE_DIR="${COMPOSE_DIR:-$HOME/arm}"
@@ -26,7 +25,7 @@ if [ "$OLD" = "$NEW" ]; then
   exit 0
 fi
 
-# check the new version compiles before switching to it
+# compiles?         
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 git show "$NEW:app/server.py" > "$TMP/server.py"
@@ -36,7 +35,8 @@ if ! python3 -m py_compile "$TMP/server.py"; then
   exit 1
 fi
 
-# GitHub is the source of truth: drop any local edits (e.g. from an old upload-update)
+# GitHub wins: drop local edits
+[ -f app/.busy ] && [ $(( $(date +%s) - $(stat -c %Y app/.busy) )) -lt 120 ] && { status waiting "v$REMOTE_VER waits for: $(head -c 90 app/.busy | tr -d '"\\\n')"; exit 0; }
 git reset --quiet --hard "$NEW"
 status updated "updated to v$REMOTE_VER"
 

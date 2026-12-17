@@ -6,3 +6,4 @@ app/static/icon-180.png
 app/.update-request
 app/.update-status.json
 app/.update-status.json.tmp
+app/.busy

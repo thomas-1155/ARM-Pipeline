@@ -1118,6 +1118,21 @@ def drive_kick():
             jlog("drive kick failed", dn, repr(e))
 
 
+def busy_flag():
+    """app/.busy tells the auto-updater a long job is running (episode check, re-sort, play-all cut, moves...), so it
+    waits instead of restarting the app in the middle of it. Rewritten every 10 s; the updater ignores a stale one.
+    A job that has run for over 6 hours doesn't count (so a stuck one can't block updates for ever)."""
+    f = APP_DIR / ".busy"
+    running = [t for t in TASKS.values() if t["state"] == "running" and now() - t.get("started", now()) < 6 * 3600]
+    try:
+        if running:
+            f.write_text(", ".join(t["label"] for t in running)[:200])
+        elif f.exists():
+            f.unlink()
+    except OSError:
+        pass
+
+
 def inbox_tidy():
     """Folders ARM left in the TV inbox with no video in them (a rip that failed, a refused duplicate, or one the
     matcher already emptied): after 15 minutes they go to the trash so the inbox only lists real work."""
@@ -6499,6 +6514,7 @@ def watch_loop():
     note_version()
     last_lib = last_trash = 0
     while True:
+        busy_flag()          # first, so a failing step below can't let the updater restart mid-job
         try:
             auto_mainfeature()
             if setting("tidy_arm_titles"):
