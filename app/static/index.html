@@ -1561,7 +1561,7 @@ async function shows(v, force){
               const r = vm[`${se.season}|${n}`], isX = (se.extra||[]).some(e=>e.episode===n), vc = isX ? " xtra" : r ? (r.verdict==="wrong"?" bad":r.verdict==="ok"?" chk":"") : "";
               const click = c==="lib" && se.paths?.[n] ? ` style="cursor:pointer" onclick="reviewEp(this.dataset.p)" data-p="${esc(se.paths[n])}"` : "";
               return `<span class="epc ${c}${vc}"${click} title="E${n}: ${isX?"doesn't exist – season has "+se.total+" episodes · ":""}${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
-        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm primary" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="fixDialog(this.dataset.show)">💡 Suggested fixes</button>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm primary" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="fixDialog(this.dataset.show)">💡 Suggested fixes</button><button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="resortShow(this.dataset.show)">🔀 Re-sort from scratch</button>
           <button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button></div>
         ${x.not_started.length ? `<div class="small muted" style="margin-top:8px">Not ripped yet: season${x.not_started.length>1?"s":""} ${x.not_started.join(", ")}</div>` : ""}
         ${(x.unreadable||[]).length ? `<details style="margin-top:8px"><summary class="small" style="color:var(--warn)">${x.unreadable.length} video file(s) without an SxxEyy in the name – not counted, so they can show up as “missing”</summary>
@@ -1666,6 +1666,11 @@ async function verifyFix(i){
   const to = (cross ? "S"+String(r.best_season).padStart(2,"0") : "") + "E"+String(r.best).padStart(2,"0");
   if (!confirm(cross ? `Move ${base(r.path)} to Season ${r.best_season} as ${to}?` : `Rename ${base(r.path)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
   try { const x = await api("/api/verify/fix",{body:{path:r.path, episode:r.best, season:r.best_season}}); toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:"")+`<br><span class="muted">Jellyfin rescans shortly.</span>`, 8000); shows($("#view"), true); }
+  catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
+async function resortShow(show){
+  if (!confirm(`Re-sort ${show} from scratch?\n\nEvery episode is listened to and compared with the subtitles of every episode of the show – its current season and number are ignored. Then each one is moved to where it clearly belongs.\n\nOnes it can't place stay put (or go to an 'Unsorted' folder if their spot is needed). Nothing moves until all of them have been heard, and one Undo in 🧾 Changes puts everything back.\n\nTakes a while – roughly 15–30 s per episode.`)) return;
+  try { const r = await api("/api/shows/resort",{body:{show}}); MINE.add(r.task); toast("🔀 Re-sorting – follow it in the task list; it'll ping you when it's done", 7000); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function fixAllWrong(n, show){

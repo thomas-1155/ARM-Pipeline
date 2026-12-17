@@ -4079,6 +4079,149 @@ def autofix_start(threshold=0.75):
     return VERIFY["task"]
 
 
+def resort_show(show):
+    """🔀 Re-sort a whole show from scratch: ignore every file's current season/episode, listen to each one, compare
+    it with the subtitles of EVERY episode of the show, and put each file where it clearly belongs. Files it can't
+    place confidently stay where they are – unless a placed file needs their spot; then they go to the show's
+    'Unsorted' folder (hidden from Jellyfin) for you. Nothing moves until every file has been listened to, and the
+    whole re-sort is one entry in 🧾 Changes, so one Undo puts everything back."""
+    sd = _show_dir(show)
+    m = FOLDER_RE.match(sd.name)
+    name, year = (m.group("name"), m.group("year")) if m else (sd.name, "")
+    meta = _tv_meta(name, year) or {}
+    if not meta.get("id"):
+        raise ValueError(f"couldn't find {name} on TMDb")
+    with _verify_lock:
+        if VERIFY["running"]:
+            raise RuntimeError("an episode check is running – try again when it's done")
+        VERIFY["running"] = True
+        VERIFY["last_error"] = VERIFY["subs_error"] = None
+        VERIFY["quota_hit"] = False
+    run = time.strftime("resort-%Y%m%d-%H%M")
+
+    def job(task):
+        try:
+            whisper_model()
+            files = []
+            for f in sd.rglob("*"):
+                if f.suffix.lower() not in VIDEO_EXT or "/_trash/" in str(f) or not EP_RE.search(f.name):
+                    continue
+                if any(_is_extras_dir(x) or x == "Unsorted" for x in f.relative_to(sd).parts[:-1]):
+                    continue
+                files.append(f)
+            files.sort(key=lambda f: (_ep_of(f), f.name))
+            if not files:
+                raise ValueError("no episode files in that show")
+            task["msg"] = "getting subtitles for every episode"
+            refs = ShowRefs(name, year, meta, {}, task)
+            allref = refs.everything()
+            expected = sum(len(refs.season_eps(se)) for se in refs.all_seasons)
+            if len(allref) < 0.7 * expected:
+                raise RuntimeError(f"only have subtitles for {len(allref)} of {expected} episodes"
+                                   + (f" ({VERIFY['subs_error']})" if VERIFY.get("subs_error") else "")
+                                   + " – nothing was moved. The subtitle download limit resets daily; run it again then.")
+            lens = sorted(d for f in files if (d := probe(str(f))["duration"] or 0) > 0)
+            med = lens[len(lens) // 2] if lens else 0
+            claims, skipped = {}, []
+            for i, f in enumerate(files):
+                task["progress"] = int(85 * i / len(files))
+                task["msg"] = f"listening to {i + 1} of {len(files)}: {f.name}"
+                e = EP_RE.search(f.name)
+                dur = probe(str(f))["duration"] or 0
+                if e.group(3) or (med and dur >= 1.6 * med):
+                    skipped.append(f"{f.name}: holds more than one episode – left as it is")
+                    continue
+                bits = transcribe_bits(f, dur)
+                sc, heard_n = score_bits(bits, allref)
+                ranked = sorted(sc.items(), key=lambda kv: -kv[1])
+                if heard_n < 12 or not ranked:
+                    skipped.append(f"{f.name}: hardly any speech heard")
+                    continue
+                (best, bs), sec = ranked[0], (ranked[1][1] if len(ranked) > 1 else 0)
+                if bs < 0.15 or bs < sec + 0.05:
+                    skipped.append(f"{f.name}: no clear match (best {_tag(best, None)} {round(bs * 100)}%)")
+                    continue
+                if best not in claims or bs > claims[best][1]:
+                    if best in claims:
+                        skipped.append(f"{claims[best][0].name}: sounds like {_tag(best, None)}, but another file matches it better – a duplicate?")
+                    claims[best] = (f, bs)
+                else:
+                    skipped.append(f"{f.name}: sounds like {_tag(best, None)}, but another file matches it better – a duplicate?")
+            # where every file is now, and where the placed ones go
+            slot = {f: _ep_of(f) for f in files}
+            placed = {f: tgt for tgt, (f, _) in claims.items()}
+            movers = {f: t for f, t in placed.items() if slot[f] != t or f.parent.name != f"Season {t[0]:02d}"}
+            stay = [f for f in placed if f not in movers]
+            busy = {_tdarr_to_local(b) for b in busy_paths()}
+            for f in [f for f in movers if str(f) in busy]:
+                skipped.append(f"{f.name}: Tdarr is working on it – left as it is")
+                movers.pop(f)
+            leaving = set(movers)
+            blockers = [g for g in files if g not in placed and slot[g] in set(movers.values())]
+            for g in blockers:
+                leaving.add(g)
+            unsorted = sd / "Unsorted"
+
+            def plan_for(f):
+                tag = EP_RE.search(f.name).group(0)
+                if f in movers:
+                    se, ep = movers[f]
+                    dest, new = sd / f"Season {se:02d}", f"S{se:02d}E{ep:02d}"
+                else:
+                    se, ep = slot[f]
+                    dest, new = unsorted, f"was {se}x{ep:02d}"
+                return [(a, dest / a.name.replace(tag, new, 1)) for a in f.parent.iterdir() if a.name.startswith(f.stem)]
+            steps = {f: plan_for(f) for f in leaving}
+            targets = [b for st in steps.values() for _, b in st]
+            moving_now = {a for st in steps.values() for a, _ in st}
+            clash = [b.name for b in targets if b.exists() and b not in moving_now]
+            if len(set(targets)) != len(targets) or clash:
+                raise RuntimeError("two files would end up with the same name" + (f" ({', '.join(clash[:3])})" if clash else "")
+                                   + " – nothing was moved")
+            task["msg"] = f"moving {len(movers)} file(s)"
+            task["progress"] = 90
+            parked = []
+            for f, st in steps.items():          # 1) all out of the way, 2) all to their new place
+                for a, b in st:
+                    t = a.with_name(".resort-" + a.name)
+                    os.rename(a, t)
+                    parked.append((t, b))
+            for t, b in parked:
+                b.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(t, b)
+            if blockers:
+                (unsorted / ".ignore").touch()   # Jellyfin skips this folder
+            chown_tree(sd)
+            for d in sorted({a.parent for st in steps.values() for a, _ in st}, reverse=True):
+                remove_if_empty(d)
+            journal_change(run, sd.name, f"re-sorted the whole show: {len(movers)} moved, {len(blockers)} to Unsorted",
+                           [(str(a), str(b)) for st in steps.values() for a, b in st])
+            con = verify_db()
+            for f in leaving:
+                con.execute("DELETE FROM verify WHERE path=?", (str(f),))
+            for f, (se, ep) in placed.items():
+                newp = next(b for a, b in steps[f] if a == f) if f in steps else f
+                _save_verify(con, newp, sd.name, se, [(se, ep)], "ok", (se, ep), claims[(se, ep)][1], claims[(se, ep)][1],
+                             f"re-sorted: {round(claims[(se, ep)][1] * 100)}% of the words heard match its subtitles")
+            con.commit()
+            con.close()
+            _jf["pending"] = True
+            _shows["t"] = 0
+            task["msg"] = (f"{name}: {len(movers)} moved, {len(stay)} were already right, {len(skipped)} left for you"
+                           + (f", {len(blockers)} parked in 'Unsorted'" if blockers else "") + " – one Undo in 🧾 Changes reverses it")
+            RESORT[sd.name] = {"finished": now(), "msg": task["msg"], "left": skipped[:300],
+                               "unsorted": [next(b for a, b in steps[g] if a == g).name for g in blockers]}
+            record("renamed", f"{sd.name}: re-sorted", task["msg"])
+            notify("info", f"🔀 {task['msg']}")
+        finally:
+            VERIFY["running"] = False
+    VERIFY["task"] = start_task("verify", f"re-sort {name} from scratch", job)
+    return VERIFY["task"]
+
+
+RESORT = {}
+
+
 def maybe_autofix_tonight():
     """One-off: run the auto-fix once, early on 7 Dec 2026, if it hasn't been run yet."""
     if VERIFY["running"] or AUTOFIX_FILE.exists() or AUTOFIX.get("started"):
@@ -6465,6 +6608,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(revert_run(b["run"]) if b.get("run") else revert_changes(b.get("ids", [])))
             if p == "/api/verify/autofix":
                 return self.send_json({"task": autofix_start(float(b.get("threshold", 0.75)))})
+            if p == "/api/shows/resort":
+                return self.send_json({"task": resort_show(b["show"])})
             if p == "/api/verify/fix-all":
                 return self.send_json({"task": fix_all_wrong(b.get("show"))})
             if p == "/api/shows/fix":
