@@ -1490,7 +1490,8 @@ const SHX = new Set();   // shows opened up
 function shToggle(k){ SHX.has(k) ? SHX.delete(k) : SHX.add(k); shows($("#view")); }
 async function shows(v, force){
   if (!SH || force) {
-    v.innerHTML = `<div class="card"><span class="spin"></span> Checking your TV library against TMDb…</div>`;
+    const quiet = force === "poll" && SH;     // background re-check: keep showing the library, no spinner
+    if (!quiet) v.innerHTML = `<div class="card"><span class="spin"></span> Checking your TV library against TMDb…</div>`;
     let r;
     try { r = await api("/api/library/shows" + (force===true?"?force=1":"")); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
     if (tab!=="shows") return;
@@ -1502,7 +1503,7 @@ async function shows(v, force){
         v.innerHTML = `<div class="card"><span class="spin"></span> Checking your TV library against TMDb… ${secs>5?`(${hms(secs)} so far – big libraries take a few minutes)`:""}</div>`;
       }
       clearTimeout(SHT); SHT = setTimeout(()=>{ if (tab==="shows") shows($("#view"), "poll"); }, r.stale ? 10000 : 4000);
-      if (!r.stale) return;
+      if (!r.stale || quiet) return;     // still working: leave the page as it is until the fresh list is in
     } else { SH = r; }
   }
   try { VR = await api("/api/verify"); } catch(e){}
