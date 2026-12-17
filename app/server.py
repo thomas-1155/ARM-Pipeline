@@ -1069,6 +1069,55 @@ def rip_titles():
     return out
 
 
+_kick = {}      # drive -> {"since": when "disc ok" started, "handled": ARM took it / we already kicked}
+
+
+def _recent_job_on(dn, hours=12):
+    """Did ARM start a job on this drive in the last `hours` (ARM's clock may be off by an hour, so be generous)?"""
+    import datetime as _dt
+    for j in arm_jobs(10).get("jobs", []):
+        if j.get("drive") != dn:
+            continue
+        if j.get("active"):
+            return True
+        try:
+            st = _dt.datetime.fromisoformat(str(j.get("start_time"))[:19]).timestamp()
+            if abs(now() - st) < hours * 3600:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def drive_kick():
+    """USB drives (and slow ones) leave ARM in the dark: the 'disc inserted' signal gets dropped, or arrives while the
+    drive is still spinning up and ARM gives up after 10 s. When a drive says 'disc ok' and nothing has touched it for
+    90 s, start ARM on it the same way ARM's own udev rule does. Once per disc: it resets when the disc comes out."""
+    if not setting("kick_drives"):
+        return
+    run = running_now()
+    busy = set(run.get("armdrives") or []) | {r.get("drive") for r in run.get("rips") or []}
+    for dev in drives():
+        dn = dev_name(dev)
+        st = _kick.get(dn)
+        if tray_status(dev) != 4:
+            _kick.pop(dn, None)
+            continue
+        if st is None:      # first time we see this disc; after an app restart check ARM hasn't had it already
+            st = _kick[dn] = {"since": now(), "handled": _recent_job_on(dn)}
+        if dn in busy:
+            st["handled"] = True
+        if st["handled"] or now() - st["since"] < 90:
+            continue
+        st["handled"] = True
+        try:
+            arm_exec(f"nohup /sbin/setuser arm /opt/arm/scripts/docker/docker_arm_wrapper.sh {dn} >/dev/null 2>&1 &", timeout=10)
+            tidy_note(f"Disc in {dn} was sitting unnoticed – started ARM on it")
+            notify("info", f"💿 The disc in {dn} wasn't picked up by ARM – started the rip for it.")
+        except Exception as e:
+            jlog("drive kick failed", dn, repr(e))
+
+
 def inbox_tidy():
     """Folders ARM left in the TV inbox with no video in them (a rip that failed, a refused duplicate, or one the
     matcher already emptied): after 15 minutes they go to the trash so the inbox only lists real work."""
@@ -1925,7 +1974,7 @@ DEFAULTS = {
     "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
-    "auto_tv_ident": True, "match_when_ripped": True, "copy_subs_to_library": True, "split_two_parters": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
+    "auto_tv_ident": True, "kick_drives": True, "match_when_ripped": True, "copy_subs_to_library": True, "split_two_parters": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
     "disk_scratch_warn_gb": 100, "disk_nas_warn_pct": 90, "notify_disk": True,
     "cpu_temp_warn_c": 90, "notify_temp": True,
     "trash_days": 7,
@@ -6053,6 +6102,7 @@ def watch_loop():
             hold_watch()
             match_soon_watch()
             inbox_tidy()
+            drive_kick()
             subs_to_library()
             check_makemkv()
             migrate_off_nas()

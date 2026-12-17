@@ -1752,6 +1752,7 @@ async function settingsView(v){
       ${tog("auto_mainfeature_off","Auto Main Feature OFF for TV discs","During ARM's wait, a disc identified as a series gets Main Feature switched off")}
       ${tog("match_when_ripped","Match TV discs as soon as they finish ripping","Starts the matcher on a disc the moment ARM finishes it (e.g. disc 1 while disc 2 rips) instead of waiting for the next 5-minute run")}
       ${tog("hold_tv","Hold every TV rip for me","New TV rips wait in TV matching until you name the episodes or tap “Let the matcher do the rest”")}
+      ${tog("kick_drives","Start rips ARM missed","If a drive has a readable disc but ARM hasn't started on it after 90 s (USB drives drop the signal, slow drives spin up too late), start it – once per disc")}
       ${tog("auto_tv_ident","Recognise TV discs from their label","A label like FRIENDS_S1_D2 switches the job to TV, named 'Friends season 1 disc 2' – no typing")}
       ${tog("notify_auto_mainfeature","Message me when it does that (needs “Chatty extras”)")}
       ${tog("tidy_arm_titles","Fix dashed titles during ARM's wait","'The-Monuments-Men' → 'The Monuments Men' using TMDb")}
