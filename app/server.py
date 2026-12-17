@@ -3135,7 +3135,12 @@ def extra_by_hand(path, kind, title, year, season, cat, name):
 
 # ------------------------------------------------------------------ library: episode checklist per show
 _tvmeta = {}
-_shows = {"t": 0, "data": None, "busy": False}
+_shows = {"t": 0, "data": None, "busy": False, "disk": None}
+SHOWS_CACHE = Path("/mnt/scratch/pipeline-app/shows-cache.json")
+try:     # the last scan, so the page opens instantly after a restart (a fresh scan starts in the background)
+    _shows["disk"] = json.loads(SHOWS_CACHE.read_text())
+except Exception:
+    pass
 EP_RE = re.compile(r"S(\d{1,2})E(\d{1,3})(?:-?E(\d{1,3}))?", re.I)
 
 
@@ -3282,6 +3287,13 @@ def show_checklist(force=False):
                     "gaps": sum(len(x["missing"]) for x in seasons), "extras": sum(len(x["extra"]) for x in seasons), "unreadable": sh.get("unreadable", [])[:30]})
     out.sort(key=lambda x: re.sub(r"^(the|a|an)\s+", "", x["name"].lower()))
     _shows.update(t=now(), data=out)
+    try:
+        tmp = SHOWS_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out, default=str))
+        os.replace(tmp, SHOWS_CACHE)
+        _shows["disk"] = None
+    except Exception as e:
+        jlog("shows cache save failed", repr(e))
     return out
 
 
@@ -3292,8 +3304,11 @@ _shows_lock = threading.Lock()
 def show_checklist_bg(force=False):
     """For the web page: never makes the browser wait on the scan (the proxy cuts requests off at 60 s).
     Returns the list when it's ready, else {"pending": True} and keeps scanning in the background."""
-    if _shows["data"] is not None and not force and not _shows["busy"] and now() - _shows["t"] < 300:
-        return _shows["data"]
+    if _shows["data"] is not None and not force:
+        if not _shows["busy"] and now() - _shows["t"] < 900:
+            return _shows["data"]
+        if _shows["busy"] and not _shows.get("forced") and _shows["t"]:
+            return _shows["data"]      # a routine background refresh: just show what we have
     if _shows.get("error") and not _shows["busy"] and not force:
         err, _shows["error"] = _shows["error"], None      # report it once; the next visit tries again
         return {"pending": False, "error": err}
@@ -3307,9 +3322,10 @@ def show_checklist_bg(force=False):
                 _shows["error"] = str(e)
             finally:
                 _shows["busy"] = False
-        _shows.update(busy=True, error=None, started=now())
+        _shows.update(busy=True, error=None, started=now(), forced=force or not _shows["t"])
         threading.Thread(target=work, daemon=True).start()
-    return {"pending": True, "since": _shows.get("started"), "stale": _shows["data"] if not force else None}
+    stale = _shows["data"] if _shows["data"] is not None else _shows.get("disk")
+    return {"pending": True, "since": _shows.get("started"), "stale": stale if not force else None}
 
 # ------------------------------------------------------------------ episode check (are library episodes labelled right?)
 # Listens to three 30-second bits of each episode (Whisper, on the Ripper's CPU) and compares what's said with the
@@ -6246,6 +6262,8 @@ def watch_loop():
             match_soon_watch()
             inbox_tidy()
             drive_kick()
+            if not _shows["busy"] and now() - _shows["t"] > 600:
+                show_checklist_bg()      # keeps the Shows page ready to open instantly
             subs_to_library()
             check_makemkv()
             migrate_off_nas()
