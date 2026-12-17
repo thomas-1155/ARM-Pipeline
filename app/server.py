@@ -2660,28 +2660,53 @@ SCRATCH_MEDIA = Path("/mnt/scratch/arm/media")
 TRASH_NAME = "_trash"
 
 
+NAS_TRASH = MEDIA_ROOT / TRASH_NAME      # one trash for the whole media share (you asked for it at the top)
+
+
 def trash_root_for(src):
-    """Trash lives inside the same top-level folder (= same NAS dataset), so moves stay instant."""
+    """Where something deleted goes: the Ripper SSD keeps its own trash (raw rips stay on the Ripper); everything on
+    the NAS goes to /_trash at the top of the media share, under the folder it came from (TV Shows/..., Movies/...)."""
     if str(src).startswith("/mnt/scratch/"):
         # on the Ripper SSD keep trash beside raw/ and completed/ so neither ARM nor Tdarr ever looks in it
         root = SCRATCH_MEDIA / TRASH_NAME
         root.mkdir(parents=True, exist_ok=True)
         return root, Path("/mnt/scratch")
-    base = MEDIA_ROOT
-    top = Path(src).relative_to(base).parts[0]
-    root = base / top / TRASH_NAME
-    root.mkdir(parents=True, exist_ok=True)
-    ign = root / ".ignore"  # Jellyfin skips folders containing .ignore
+    Path(src).relative_to(MEDIA_ROOT)
+    NAS_TRASH.mkdir(parents=True, exist_ok=True)
+    ign = NAS_TRASH / ".ignore"  # Jellyfin skips folders containing .ignore
     if not ign.exists():
         ign.write_text("Ripper Pipeline trash - ignored by Jellyfin\n")
-    return root, base / top
+    return NAS_TRASH, MEDIA_ROOT
 
 
 def trash_roots():
-    roots = [d for d in MEDIA_ROOT.glob(f"*/{TRASH_NAME}") if d.is_dir()]
+    roots = [NAS_TRASH] if NAS_TRASH.is_dir() else []
+    roots += [d for d in MEDIA_ROOT.glob(f"*/{TRASH_NAME}") if d.is_dir()]     # old per-folder trash, until it's empty
     if (SCRATCH_MEDIA / TRASH_NAME).is_dir():
         roots.append(SCRATCH_MEDIA / TRASH_NAME)
     return roots
+
+
+def _move_slow(src, dst):
+    """Movies is its own TrueNAS dataset, so moving out of it is a copy. Copy under a temporary name, check the size,
+    then rename and delete the original - in the background, so the page never waits on a 50 GB copy."""
+    def job(task):
+        tmp = dst.with_name(".copying-" + dst.name)
+        total = _size(src)
+        task["msg"] = f"copying {src.name} to the trash ({total / 1e9:.1f} GB)"
+        if src.is_dir():
+            shutil.copytree(src, tmp, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, tmp)
+        if _size(tmp) != total:
+            shutil.rmtree(tmp, ignore_errors=True) if tmp.is_dir() else tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"the copy of {src.name} came out a different size – the original was left where it was")
+        os.rename(tmp, dst)
+        shutil.rmtree(src) if src.is_dir() else src.unlink()
+        if src.parent.parent != MEDIA_ROOT and src.parent != MEDIA_ROOT:     # never a library's own top folder
+            remove_if_empty(src.parent)
+        task["msg"] = f"{src.name} is in the trash"
+    return start_task("trash", f"{src.name} – moving to trash", job)
 
 
 def move_to_trash(paths):
@@ -2694,21 +2719,49 @@ def move_to_trash(paths):
             root, area = trash_root_for(src)
             dst = root / stamp / src.relative_to(area)
             dst.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(src, dst)
+            try:
+                os.rename(src, dst)
+            except OSError as e:
+                if e.errno != 18:          # EXDEV: another dataset (Movies) - copy it over in the background
+                    raise
+                _move_slow(src, dst)
             moved += 1
         except (OSError, PermissionError, ValueError) as e:
             errors.append(f"{name}: {getattr(e, 'strerror', None) or e}")
     for root in trash_roots():  # drop empty stamp folders left by failures
         sd = root / stamp
-        if sd.exists() and not any(f.is_file() for f in sd.rglob("*")):
+        if sd.exists() and not any(f.is_file() for f in sd.rglob("*")) and not any(
+                t["state"] == "running" and t["kind"] == "trash" for t in TASKS.values()):
             shutil.rmtree(sd, ignore_errors=True)
     return moved, errors
+
+
+def migrate_trash():
+    """Once: the old TV Shows/_trash (and any other per-folder trash on the same dataset) moves into /_trash."""
+    for old in [d for d in MEDIA_ROOT.glob(f"*/{TRASH_NAME}") if d.is_dir()]:
+        top = old.parent.name
+        for d in [x for x in old.iterdir() if x.is_dir()]:
+            dst = NAS_TRASH / d.name / top
+            if dst.exists():
+                continue
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(d, dst)
+            except OSError as e:
+                if e.errno == 18:      # Movies/_trash: another dataset - leave it; it's still listed and emptied
+                    break
+                jlog("trash move failed", d, repr(e))
+        if not any(x for x in old.iterdir() if x.name != ".ignore"):
+            (old / ".ignore").unlink(missing_ok=True)
+            remove_if_empty(old)
+    if NAS_TRASH.is_dir() and not (NAS_TRASH / ".ignore").exists():
+        (NAS_TRASH / ".ignore").write_text("Ripper Pipeline trash - ignored by Jellyfin\n")
 
 
 def trash_list():
     out = []
     for root in trash_roots():
-        area = "Ripper SSD" if str(root).startswith(str(SCRATCH_MEDIA)) else root.parent.name
+        area = "Ripper SSD" if str(root).startswith(str(SCRATCH_MEDIA)) else ("NAS" if root == NAS_TRASH else root.parent.name)
         for d in sorted((x for x in root.iterdir() if x.is_dir()), reverse=True):
             out.append({"name": f"{area} · {d.name}", "size": _size(d),
                         "items": [f"{area}/{x.relative_to(d)}" for x in d.glob("*")][:20]})
@@ -2732,7 +2785,7 @@ def empty_trash(older_than_days=None):
                 continue
             if older_than_days is not None:
                 try:
-                    t = time.mktime(time.strptime(d.name, "%Y%m%d-%H%M%S"))
+                    t = time.mktime(time.strptime(d.name[:15], "%Y%m%d-%H%M%S"))
                 except ValueError:
                     continue
                 if now() - t < older_than_days * 86400:
@@ -2741,7 +2794,7 @@ def empty_trash(older_than_days=None):
             shutil.rmtree(d, ignore_errors=True)
             n += 1
             try:
-                record("purged", f"{root.parent.name}/_trash/{d.name}", json.dumps({"files": items[:50]}))
+                record("purged", f"{'NAS' if root == NAS_TRASH else root.parent.name}/_trash/{d.name}", json.dumps({"files": items[:50]}))
             except Exception:
                 pass
     return n
@@ -6525,6 +6578,7 @@ def watch_loop():
             if now() - last_trash > 3600:
                 last_trash = now()
                 purge_extras_trash()
+                migrate_trash()
                 n = empty_trash(setting("trash_days"))
                 if n:
                     tidy_note(f"Emptied {n} trash folder(s) older than {setting('trash_days')} days")

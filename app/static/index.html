@@ -1070,7 +1070,7 @@ async function cleanup(v){
   const tot = ids => CL.candidates.filter(c=>ids.has(c.id)).reduce((a,c)=>a+c.size,0);
   v.innerHTML = `
     <div class="card"><h2>Cleanup</h2>
-      ${CL.candidates.length ? `<div class="small muted" style="margin-bottom:8px">Before anything moves, the app checks the copy you're keeping exists, opens, has video and audio, and is the same length as the old one. Items that fail stay unticked and are refused. Ticked items go to a <b>_trash</b> folder inside Movies / TV Shows / _rips on the NAS (instant, undoable, hidden from Jellyfin) and are deleted for good after ${CL.trash_days} days.</div>
+      ${CL.candidates.length ? `<div class="small muted" style="margin-bottom:8px">Before anything moves, the app checks the copy you're keeping exists, opens, has video and audio, and is the same length as the old one. Items that fail stay unticked and are refused. Ticked items go to the <b>_trash</b> folder at the top of the NAS media share, under the folder they came from (undoable, hidden from Jellyfin; TV is instant, Movies copies over in the background) and are deleted for good after ${CL.trash_days} days.</div>
       ${Object.entries(groups).map(([k,label])=>{ const items=CL.candidates.filter(c=>c.kind===k); return items.length?`
         <div style="margin-top:10px" class="small muted">${label}</div>
         ${items.map(c=>`<label class="row" style="cursor:pointer"><input type="checkbox" ${c.check?.ok?"checked":""} onchange="this.checked?clSel.add('${c.id}'):clSel.delete('${c.id}');$('#clTot').textContent=gb(${"tot"}(clSel))">
@@ -1090,7 +1090,7 @@ async function cleanup(v){
       ${CL.trash.length?`<button class="btn sm danger" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="emptyTrash()">Empty trash now</button>`:""}</h2>
       ${CL.trash.length ? CL.trash.map(d=>`<div class="row"><div class="main"><div class="t">${esc(d.name)}</div><div class="d">${d.items.map(esc).join(" · ")}</div></div><span class="pill">${gb(d.size)}</span></div>`).join("")
         : `<div class="empty">Trash is empty.</div>`}
-      <div class="small muted" style="margin-top:6px">To undo, move things back out of the <span class="mono">_trash</span> folder in Movies, TV Shows or _rips.</div>
+      <div class="small muted" style="margin-top:6px">To undo, move things back out of <span class="mono">_trash</span> at the top of the NAS media share (each item sits under the folder it came from).</div>
     </div>
     <div class="card"><h2>Deletion record</h2><div id="dellog"><span class="spin"></span></div>
       <div class="small muted" style="margin-top:6px">Every item ever sent to trash, with the file that replaced it. "still there" re-checks the replacement right now.</div></div>`;
