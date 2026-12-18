@@ -2880,6 +2880,7 @@ def trash_root_for(src):
         # on the Ripper SSD keep trash beside raw/ and completed/ so neither ARM nor Tdarr ever looks in it
         root = SCRATCH_MEDIA / TRASH_NAME
         root.mkdir(parents=True, exist_ok=True)
+        ssd_trash_owner()
         return root, Path("/mnt/scratch")
     Path(src).relative_to(MEDIA_ROOT)
     NAS_TRASH.mkdir(parents=True, exist_ok=True)
@@ -2887,6 +2888,19 @@ def trash_root_for(src):
     if not ign.exists():
         ign.write_text("Ripper Pipeline trash - ignored by Jellyfin\n")
     return NAS_TRASH, MEDIA_ROOT
+
+
+def ssd_trash_owner():
+    """The Ripper's trash must belong to you (like the folders around it), not to root: the TV organiser runs as
+    you and bins play-alls there - a root-owned trash gave it 'Permission denied'."""
+    root = SCRATCH_MEDIA / TRASH_NAME
+    try:
+        own = SCRATCH_MEDIA.stat()
+        if root.is_dir() and (root.stat().st_uid, root.stat().st_gid) != (own.st_uid, own.st_gid):
+            os.chown(root, own.st_uid, own.st_gid)
+            tidy_note("the Ripper's trash folder belonged to root – gave it back to you so the organiser can bin play-alls")
+    except OSError as e:
+        jlog("ssd trash owner", repr(e))
 
 
 def trash_roots():
@@ -7093,6 +7107,7 @@ def watch_loop():
                 last_trash = now()
                 purge_extras_trash()
                 migrate_trash()
+                ssd_trash_owner()
                 arm_clear_placeholder_labels()
                 jobhealth_backfill()
                 n = empty_trash(setting("trash_days"))
