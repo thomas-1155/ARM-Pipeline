@@ -1089,31 +1089,81 @@ def _recent_job_on(dn, hours=12):
     return False
 
 
+_kick_boot = {"done": False}
+
+
+def _last_job_id():
+    try:
+        con = arm_db()
+        try:
+            return con.execute("SELECT COALESCE(MAX(job_id), 0) FROM job").fetchone()[0]
+        finally:
+            con.close()
+    except Exception:
+        return None
+
+
+def _job_since(dn, base):
+    """Has ARM created a job for this drive since the disc went in (job numbers only go up)?"""
+    if base is None:
+        return False
+    return any(j.get("drive") == dn and int(j.get("job_id") or 0) > base for j in arm_jobs(10).get("jobs", []))
+
+
 def drive_kick():
-    """USB drives (and slow ones) leave ARM in the dark: the 'disc inserted' signal gets dropped, or arrives while the
-    drive is still spinning up and ARM gives up after 10 s. When a drive says 'disc ok' and nothing has touched it for
-    90 s, start ARM on it the same way ARM's own udev rule does. Once per disc: it resets when the disc comes out."""
+    """Make every disc get ripped, even when ARM never hears about it. USB drives drop the 'disc inserted' signal, and
+    slow drives are still spinning up when ARM looks (it gives up after 10 s). For each drive with a disc in it:
+      - done when ARM has created a job for that drive since the disc went in (rip, refusal, failure - ARM had it);
+      - otherwise, 90 s after the disc appears, start ARM on it the way ARM's own trigger does, and if still no job
+        3 minutes later, try again - 3 tries, then a notification to take the disc out and put it back.
+    A drive that wrongly says 'tray open' with a disc in it (some USB bridges do) is checked by reading the disc label.
+    Only straight after the app (re)starts does 'ARM ran a job on this drive in the last 2 hours' count as done -
+    that's the disc that was already in it."""
     if not setting("kick_drives"):
         return
+    boot = not _kick_boot["done"]
+    _kick_boot["done"] = True
     run = running_now()
     busy = set(run.get("armdrives") or []) | {r.get("drive") for r in run.get("rips") or []}
     for dev in drives():
         dn = dev_name(dev)
         st = _kick.get(dn)
-        if tray_status(dev) != 4:
+        ts = tray_status(dev)
+        if ts in (2, 3):                     # 'tray open' / 'not ready': confirm by reading the label, once a minute
+            if st and st.get("label_check", 0) > now() - 60:
+                ts = 4 if st.get("label_ok") else 9      # 9: recently checked, unreadable - keep waiting
+            else:
+                ok = bool(read_disc_label(dev))
+                st = _kick.setdefault(dn, {"since": now(), "tries": 0, "last": 0, "base": _last_job_id(), "handled": False})
+                st.update(label_check=now(), label_ok=ok)
+                ts = 4 if ok else ts
+        if ts == 9:
+            continue
+        if ts != 4:                          # no disc (or tray open with nothing readable): start afresh next time
             _kick.pop(dn, None)
             continue
-        if st is None:      # first time we see this disc; after an app restart check ARM hasn't had it already
-            st = _kick[dn] = {"since": now(), "handled": _recent_job_on(dn)}
-        if dn in busy:
-            st["handled"] = True
-        if st["handled"] or now() - st["since"] < 90:
+        if st is None or "base" not in st:
+            st = _kick[dn] = {"since": now(), "tries": 0, "last": 0, "base": _last_job_id(),
+                              "handled": boot and _recent_job_on(dn, hours=2)}
+        if st["handled"] or dn in busy:
             continue
-        st["handled"] = True
+        if _job_since(dn, st["base"]):
+            st["handled"] = True             # ARM has it (whatever it decides)
+            continue
+        if now() - st["since"] < 90 or now() - st["last"] < 180:
+            continue
+        if st["tries"] >= 3:
+            st["handled"] = True
+            notify("error", f"💿 The disc in {dn} still hasn't started after 3 tries – take it out, wipe it and put it back in.")
+            tidy_note(f"{dn}: ARM didn't take the disc after 3 tries – gave up on it")
+            continue
+        st["tries"] += 1
+        st["last"] = now()
         try:
             arm_exec(f"nohup /sbin/setuser arm /opt/arm/scripts/docker/docker_arm_wrapper.sh {dn} >/dev/null 2>&1 &", timeout=10)
-            tidy_note(f"Disc in {dn} was sitting unnoticed – started ARM on it")
-            notify("info", f"💿 The disc in {dn} wasn't picked up by ARM – started the rip for it.")
+            tidy_note(f"Disc in {dn} was sitting unnoticed – started ARM on it (try {st['tries']})")
+            if st["tries"] == 1:
+                notify("info", f"💿 The disc in {dn} wasn't picked up by ARM – started the rip for it.")
         except Exception as e:
             jlog("drive kick failed", dn, repr(e))
 
