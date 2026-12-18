@@ -743,7 +743,9 @@ function arm(v){
               ${cell("Min length", j.minlength!=null?esc(j.minlength)+" s":"")}${cell("Max length", j.maxlength!=null?esc(j.maxlength)+" s":"")}
               ${cell("Titles", esc(j.no_of_titles))}
             </div>` : `<div class="d">${esc(j.video_type||"?")} · ${esc(j.disctype||"")} · ${esc(String(j.start_time||"").slice(0,16))}${j.job_length?" · "+esc(j.job_length):""}</div>`}
-            ${j.errors?`<div class="small" style="color:var(--err);margin-top:6px">${esc(j.errors)}</div>`:""}
+            ${j.diag && j.diag.tag ? `<div style="margin-top:6px"><span class="pill err">${esc(j.diag.tag)}</span> <span class="small muted">${esc(j.diag.hint||"")}</span></div>`
+              : j.errors?`<div class="small" style="color:var(--err);margin-top:6px">${esc(j.errors)}</div>`:""}
+            ${j.diag && !j.diag.tag && (j.diag.medium+j.diag.hardware+j.diag.io) ? `<div class="small" style="color:var(--warn);margin-top:6px">⚠ The drive hit ${j.diag.medium+j.diag.hardware+j.diag.io} read error(s) on this rip but got through – keep an eye on it</div>` : ""}
             ${j.redo ? `<div class="alert info" style="margin-top:10px;cursor:default">🔁 Re-rip from your Redo list: <b>${esc(j.redo.title)}</b>${j.redo.note?` – ${esc(j.redo.note)}`:""}. Once the new encode is in, run Cleanup to bin the old copy.</div>` : ""}
             ${j.duplicate ? `<div class="alert warn" style="margin-top:10px;cursor:default">📀 Already in your library: <b>${esc(j.duplicate.folder)}</b> (${esc(j.duplicate.quality.join(", "))}). Abandon below if you don't need another copy – or use Extras mode to grab just the bonus features.</div>` : ""}
             ${j.extras ? `<div class="alert info" style="margin-top:10px;cursor:default">🎞 <b>Extras mode</b> – ${{armed:"every title on the disc will be ripped and parked for your review (nothing goes to Tdarr)",ripping:"ripping every title for review",review:"ready for review in the Extras tab",moving:"moving approved extras",done:"done",failed:"something went wrong – see the Extras tab",discarded:"discarded"}[j.extras]||esc(j.extras)}
@@ -778,13 +780,22 @@ function arm(v){
     <div class="card"><h2>Drive & ARM</h2>
       ${(S.drives||[]).length>1 ? S.drives.map(d=>{ const j=active.find(x=>x.drive===d.name);
         return `<div class="row"><div class="main"><div class="d">💿 ${esc(d.name)}${d.model?` · ${esc(d.model)}`:""}</div>
-          <div class="t">${j ? `${esc(j.title||j.label||"disc")} – ${esc(j.status||"working")}` : ({1:"closed, no disc",2:"open",3:"not ready",4:"disc loaded"}[d.tray]||"unknown")}</div></div></div>`; }).join("")
-        : `<div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div></div></div>`}
+          <div class="t">${j ? `${esc(j.title||j.label||"disc")} – ${esc(j.status||"working")}` : ({1:"closed, no disc",2:"open",3:"not ready",4:"disc loaded"}[d.tray]||"unknown")}</div>${driveHealthHtml(d.name)}</div></div>`; }).join("")
+        : `<div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div>${(S.drives||[])[0]?driveHealthHtml(S.drives[0].name):""}</div></div>`}
       <div class="row"><div class="main"><div class="small muted">Restart only goes ahead when no rip is running on any drive. Tray open or closed doesn't matter.</div></div>
         <button class="btn sm" onclick="armRestart()">Restart ARM safely</button></div>
     </div>
     <div class="card"><h2>Previous jobs</h2>${past.length ? past.map(j=>jobCard(j,false)).join("") : `<div class="empty">None yet.</div>`}</div>`;
   tickCountdowns();
+}
+function driveHealthHtml(name){
+  const h = (S.drive_health||{})[name];
+  if (!h) return "";
+  const col = {good:"var(--ok)", watch:"var(--warn)", failing:"var(--err)"}[h.state];
+  const txt = h.state==="good" ? `✓ Healthy – no read errors in its last ${h.jobs} rip(s)`
+    : h.state==="watch" ? `⚠ Read errors on ${h.with_errors} of its last ${h.jobs} rips${h.last_problem?` (last: ${h.last_problem})`:""} – clean discs, check its cooling`
+    : `✖ Dropping out mid-rip – ${h.with_errors} of its last ${h.jobs} rips hit errors, ${h.lost} lost. Check its cable/adapter and cooling; if it carries on, it's wearing out.`;
+  return `<div class="small" style="color:${col};margin-top:4px">${esc(txt)}</div>`;
 }
 function tickCountdowns(){
   document.querySelectorAll(".countdown").forEach(el=>{
@@ -1501,7 +1512,7 @@ async function history(v){
     ${Object.keys(days).length ? Object.entries(days).map(([d,evs])=>`<div class="sec-title">${esc(d)}</div><div class="card">${evs.map(e=>`
       <div class="act"><span class="ai">${H_ICON[e.kind]||"•"}</span><div class="main">
         <div class="t" style="white-space:normal">${esc(H_VERB[e.kind]||e.kind)} <span class="muted">·</span> ${esc(String(e.title).replace(/ - (1080p|2160p)\.mkv$/,""))}</div>
-        <div class="d">${new Date(e.ts*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}${e.before&&e.after?` · ${e.before} → ${e.after} GB`:""}${e.detail&&!e.detail.startsWith("{")&&!e.detail.startsWith("/")?" · "+esc(e.detail.slice(0,140)):""}</div></div></div>`).join("")}</div>`).join("")
+        <div class="d">${new Date(e.ts*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}${e.before&&e.after?` · ${e.before} → ${e.after} GB`:""}${e.kind==="rip_failed"&&/^[^–]{3,30} – /.test(e.detail||"") ? ` · <span class="pill err">${esc(e.detail.split(" – ")[0])}</span> ${esc(e.detail.split(" – ").slice(1).join(" – ").slice(0,140))}` : e.detail&&!e.detail.startsWith("{")&&!e.detail.startsWith("/")?" · "+esc(e.detail.slice(0,140)):""}</div></div></div>`).join("")}</div>`).join("")
       : `<div class="card"><div class="empty">Nothing in the last 7 days.</div></div>`}`;
 }
 

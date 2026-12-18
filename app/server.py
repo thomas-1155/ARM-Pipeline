@@ -267,6 +267,127 @@ def dev_name(dev):
     return m.group(1) if m else ""
 
 
+# ------------------------------------------------------------------ why rips fail + how each drive is holding up
+_FAIL_RULES = [   # (tag, what it means for you, pattern) - first match wins
+    ("Already ripped", "ARM found this title ripped before and duplicates are off", r"Duplicate rips are disabled"),
+    ("Can't decrypt", "the disc couldn't be unlocked – a 4K disc needs a LibreDrive-flashed drive",
+     r"(?:AACS|BD\+|bus encryption|VUK|processing key|volume key)[^\n]{0,80}(?:fail|not found|unable|missing|invalid|error)"),
+    ("Disc read error", "a spot on the disc couldn't be read – clean it, or try it in another drive", r"MEDIUM ERROR"),
+    ("Drive stopped responding", "the drive dropped out mid-read – heat, its cable/adapter, or the drive wearing out",
+     r"HARDWARE ERROR|TIMEOUT ON LOGICAL UNIT|Remote I/O error"),
+    ("No disc / not ready", "ARM found the drive empty or still spinning up", r"No disc in drive|appears to be empty|Nothing to rip"),
+    ("Disk full", "the Ripper ran out of space while ripping", r"No space left|not enough (?:free )?space"),
+    ("MakeMKV failed", "MakeMKV gave up – the ARM log has the details", r"Call to MakeMKV failed|titles saved, \d+ failed|Error while running MakeMKV"),
+]
+
+
+def diagnose_log(logfile):
+    """Read one ARM job log: why it failed (if it did) and how many read errors the drive hit along the way."""
+    f = ARM_LOGS / str(logfile or "")
+    out = {"tag": None, "hint": None, "medium": 0, "hardware": 0, "io": 0, "log": f.is_file()}
+    if not logfile or not f.is_file():
+        return out
+    try:
+        text = f.read_text(errors="replace")[-4_000_000:]
+    except OSError:
+        return out
+    out["medium"] = len(re.findall(r"MEDIUM ERROR", text))
+    out["hardware"] = len(re.findall(r"HARDWARE ERROR|TIMEOUT ON LOGICAL UNIT", text))
+    out["io"] = len(re.findall(r"Remote I/O error|Input/output error", text))
+    for tag, hint, pat in _FAIL_RULES:
+        if re.search(pat, text, re.I):
+            out["tag"], out["hint"] = tag, hint
+            break
+    if out["tag"] == "Disc read error" and out["hardware"] + out["io"]:
+        out["hint"] += " (the drive also stopped responding while retrying)"
+    if not out["tag"]:
+        crit = [l for l in text.splitlines() if "CRITICAL" in l or "ERROR:" in l]
+        if crit:
+            out["tag"], out["hint"] = "Other", re.sub(r"^.*?(CRITICAL|ERROR):\s*", "", crit[-1])[:160]
+    return out
+
+
+def _jobhealth_db():
+    con = hist_db()
+    con.execute("""CREATE TABLE IF NOT EXISTS jobhealth(job_id INTEGER PRIMARY KEY, drive TEXT, model TEXT, status TEXT,
+                   tag TEXT, hint TEXT, medium INTEGER, hardware INTEGER, io INTEGER, ts REAL)""")
+    return con
+
+
+def jobhealth_note(j):
+    """Record a finished job's diagnosis (once). Returns it."""
+    d = diagnose_log(j.get("logfile"))
+    dn = j.get("drive") or dev_name(j.get("devpath"))
+    model = next((x["model"] for x in drive_info() if x["name"] == dn), "")
+    st = (j.get("status") or "").lower()
+    if st == "success" and d["tag"] not in ("Already ripped",):
+        d["tag"], d["hint"] = None, None                       # a finished rip keeps its error counts, no fail tag
+    con = _jobhealth_db()
+    try:
+        con.execute("INSERT OR REPLACE INTO jobhealth VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (j["job_id"], dn, model, st, d["tag"], d["hint"], d["medium"], d["hardware"], d["io"], now()))
+        con.commit()
+    finally:
+        con.close()
+    _dh_cache["t"] = 0
+    return d
+
+
+def jobhealth_all(ids):
+    if not ids:
+        return {}
+    con = _jobhealth_db()
+    try:
+        q = f"SELECT job_id, tag, hint, medium, hardware, io FROM jobhealth WHERE job_id IN ({','.join('?' * len(ids))})"
+        return {r[0]: {"tag": r[1], "hint": r[2], "medium": r[3], "hardware": r[4], "io": r[5]} for r in con.execute(q, ids)}
+    finally:
+        con.close()
+
+
+_dh_cache = {"t": 0, "data": {}}
+
+
+def drive_health():
+    """Per drive (this drive model in this slot): its last 8 jobs - how many hit read errors, how many it lost.
+    'watch' = errors on 2+ of them; 'failing' = it dropped out (drive stopped responding) on 2 of its last 5."""
+    if now() - _dh_cache["t"] < 60:
+        return _dh_cache["data"]
+    out = {}
+    try:
+        con = _jobhealth_db()
+        try:
+            for d in drive_info():
+                rows = con.execute("SELECT job_id, status, tag, medium, hardware, io FROM jobhealth WHERE drive=? AND model=? "
+                                   "ORDER BY job_id DESC LIMIT 8", (d["name"], d["model"])).fetchall()
+                if not rows:
+                    continue
+                with_err = [r for r in rows if (r[3] or 0) + (r[4] or 0) + (r[5] or 0) > 0]
+                dropped = [r for r in rows[:5] if (r[4] or 0) + (r[5] or 0) > 0]
+                lost = [r for r in rows if r[2] in ("Drive stopped responding", "Disc read error")]
+                state = "failing" if len(dropped) >= 2 else "watch" if len(with_err) >= 2 else "good"
+                out[d["name"]] = {"state": state, "jobs": len(rows), "with_errors": len(with_err), "lost": len(lost),
+                                  "last_problem": next((r[2] for r in rows if r[2] and r[2] != "Already ripped"), None)}
+        finally:
+            con.close()
+    except Exception as e:
+        jlog("drive health failed", repr(e))
+    _dh_cache.update(t=now(), data=out)
+    for dn, h in out.items():
+        notify_once(f"drive-failing-{dn}", f"💿 {dn} keeps dropping out mid-rip ({h['with_errors']} of its last {h['jobs']} rips hit "
+                    f"read errors). Check its cable/adapter and cooling – if it carries on, the drive is wearing out.",
+                    active=h["state"] == "failing")
+    return out
+
+
+def jobhealth_backfill():
+    """Diagnose finished jobs from before this existed (while ARM still has their logs - it keeps a day or so)."""
+    jobs = [j for j in arm_jobs(30).get("jobs", []) if not j.get("active")]
+    have = jobhealth_all([j["job_id"] for j in jobs])
+    for j in jobs:
+        if j["job_id"] not in have and (ARM_LOGS / str(j.get("logfile") or "")).is_file():
+            jobhealth_note(j)
+
+
 def drive_info():
     out = []
     for d in drives():
@@ -415,6 +536,13 @@ def arm_jobs(limit=15):
             if r["active"] and "wait" not in st:
                 r["progress"] = rip_progress(r["job_id"], r.get("devpath"))
             r["drive"] = dev_name(r.get("devpath"))
+        try:
+            jh = jobhealth_all([r["job_id"] for r in rows if not r["active"]])
+            for r in rows:
+                if r["job_id"] in jh:
+                    r["diag"] = jh[r["job_id"]]
+        except Exception:
+            pass
         return {"jobs": rows}
     except Exception as e:
         return {"error": f"ARM DB read failed: {e}", "jobs": []}
@@ -1327,7 +1455,7 @@ def status():
     alerts = health_alerts(h) + alerts
     return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr), "redo_open": _redo_open(),
             "organiser": {"runs": organiser_runs(6), "inbox": tv_inbox()}, "alerts": alerts,
-            "tray": tray_status(), "drives": drive_info(), "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
+            "tray": tray_status(), "drives": drive_info(), "drive_health": drive_health(), "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
 
 
 # ------------------------------------------------------------------ background tasks (copies/moves)
@@ -5886,9 +6014,16 @@ def watch_events():
         if first or prev == st:
             continue
         title = f"{j.get('title') or j.get('label')}" + (f" ({j['year']})" if j.get("year") else "")
+        diag = None
+        if st in ("fail", "failed", "success"):
+            try:
+                diag = jobhealth_note(j)
+            except Exception as e:
+                jlog("job diagnosis failed", jid, repr(e))
         if st in ("fail", "failed") and "pipeline app" not in str(j.get("errors") or ""):
-            record("rip_failed", title, str(j.get("errors") or ""))
-            notify("error", f"❌ Rip failed: {title}\n{(j.get('errors') or 'see ARM log')[:200]}")
+            why = f"{diag['tag']} – {diag['hint']}" if diag and diag.get("tag") else str(j.get("errors") or "")
+            record("rip_failed", title, why)
+            notify("error", f"❌ Rip failed: {title}\n{why[:220] or 'see ARM log'}")
         elif st == "success":
             record("ripped", title, j.get("video_type") or "")
             if j.get("video_type") == "series" and setting("match_when_ripped"):
@@ -6959,6 +7094,7 @@ def watch_loop():
                 purge_extras_trash()
                 migrate_trash()
                 arm_clear_placeholder_labels()
+                jobhealth_backfill()
                 n = empty_trash(setting("trash_days"))
                 if n:
                     tidy_note(f"Emptied {n} trash folder(s) older than {setting('trash_days')} days")
