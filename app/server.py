@@ -628,6 +628,59 @@ def eject_drive(dev=None):
         return False
 
 
+def drive_tray(name, action):
+    """⏏ Open or close a drive's tray from the app. Never opens a drive that's mid-rip; a slim drive can't close its
+    own tray (you push it in), which is reported rather than pretended."""
+    dev = next((d for d in drives() if dev_name(d) == name), None)
+    if not dev:
+        raise ValueError(f"no drive called {name}")
+    run = running_now()
+    busy = set(run.get("armdrives") or []) | {r.get("drive") for r in run.get("rips") or []}
+    if action == "open":
+        if name in busy:
+            raise RuntimeError(f"{name} is ripping – abandon that job first (opening the tray mid-rip ruins the rip)")
+        ok = False
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                try:
+                    fcntl.ioctl(fd, 0x5329, 0)       # CDROM_LOCKDOOR off: MakeMKV can leave the door locked
+                except OSError:
+                    pass
+                fcntl.ioctl(fd, 0x5309)              # CDROMEJECT
+                ok = True
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        if not ok:
+            arm_exec(f"eject /dev/{name}", timeout=20)
+        time.sleep(2)
+        return {"ok": True, "tray": tray_status(dev)}
+    if action == "close":
+        ok = False
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                fcntl.ioctl(fd, 0x5319)              # CDROMCLOSETRAY
+                ok = True
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        if not ok:
+            try:
+                arm_exec(f"eject -t /dev/{name}", timeout=20)
+            except Exception:
+                pass
+        time.sleep(4)
+        ts = tray_status(dev)
+        if ts == 2:
+            return {"ok": False, "tray": ts, "msg": f"{name}'s tray didn't move – slim drives can't close themselves; push it in by hand"}
+        return {"ok": True, "tray": ts}
+    raise ValueError("action must be open or close")
+
+
 def arm_abandon(job_id):
     """Stop the rip for a job, mark it failed in ARM's database and eject the disc.
 
@@ -7657,6 +7710,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(arm_set_title(b["job_id"], b["title"], b.get("year", ""), b["video_type"]))
             if p == "/api/arm/start":
                 return self.send_json(arm_start_now(b["job_id"]))
+            if p == "/api/drive/tray":
+                return self.send_json(drive_tray(str(b["drive"]), str(b["action"])))
             if p == "/api/arm/abandon":
                 return self.send_json(arm_abandon(b["job_id"]))
             return self.send_json({"error": "not found"}, 404)

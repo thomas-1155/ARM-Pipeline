@@ -780,13 +780,27 @@ function arm(v){
     <div class="card"><h2>Drive & ARM</h2>
       ${(S.drives||[]).length>1 ? S.drives.map(d=>{ const j=active.find(x=>x.drive===d.name);
         return `<div class="row"><div class="main"><div class="d">💿 ${esc(d.name)}${d.model?` · ${esc(d.model)}`:""}</div>
-          <div class="t">${j ? `${esc(j.title||j.label||"disc")} – ${esc(j.status||"working")}` : ({1:"closed, no disc",2:"open",3:"not ready",4:"disc loaded"}[d.tray]||"unknown")}</div>${driveHealthHtml(d.name)}</div></div>`; }).join("")
-        : `<div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div>${(S.drives||[])[0]?driveHealthHtml(S.drives[0].name):""}</div></div>`}
+          <div class="t">${j ? `${esc(j.title||j.label||"disc")} – ${esc(j.status||"working")}` : ({1:"closed, no disc",2:"open",3:"not ready",4:"disc loaded"}[d.tray]||"unknown")}</div>${driveHealthHtml(d.name)}</div>${trayBtns(d, j)}</div>`; }).join("")
+        : `<div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div>${(S.drives||[])[0]?driveHealthHtml(S.drives[0].name):""}</div>${(S.drives||[])[0]?trayBtns(S.drives[0], active[0]):""}</div>`}
       <div class="row"><div class="main"><div class="small muted">Restart only goes ahead when no rip is running on any drive. Tray open or closed doesn't matter.</div></div>
         <button class="btn sm" onclick="armRestart()">Restart ARM safely</button></div>
     </div>
     <div class="card"><h2>Previous jobs</h2>${past.length ? past.map(j=>jobCard(j,false)).join("") : `<div class="empty">None yet.</div>`}</div>`;
   tickCountdowns();
+}
+function trayBtns(d, job){
+  if (job) return `<button class="btn sm" disabled title="Ripping – abandon the job first">⏏ Open</button>`;
+  return d.tray===2
+    ? `<button class="btn sm" onclick="trayDo('${esc(d.name)}','close',this)">Close</button>`
+    : `<button class="btn sm" onclick="trayDo('${esc(d.name)}','open',this)">⏏ Open</button>`;
+}
+async function trayDo(name, action, btn){
+  if (btn) { btn.disabled = true; btn.textContent = action==="open" ? "Opening…" : "Closing…"; }
+  try {
+    const r = await api("/api/drive/tray", {body:{drive:name, action}});
+    toast(r.ok ? (action==="open" ? `⏏ ${esc(name)} is open` : `${esc(name)} is closed – ARM picks the disc up from here`) : "⚠️ "+esc(r.msg), r.ok?4000:9000);
+  } catch(e){ toast("❌ "+esc(e.message), 9000); }
+  setTimeout(poll, 800);
 }
 function driveHealthHtml(name){
   const h = (S.drive_health||{})[name];
