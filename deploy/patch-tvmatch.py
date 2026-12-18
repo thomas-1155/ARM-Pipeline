@@ -269,6 +269,16 @@ RUN_ONE_IN = '''        if only and str(folder) != only:
 '''
 
 
+KEEP = '''            # PLAYALL-KEEP: every episode came off the disc as its own title - but keep the play-all in unmatched
+            # anyway, in case one of them turns out wrong: the app bins it once the whole season is in your library.
+            import json as _json
+            (pa.parent / ".playall.json").write_text(_json.dumps({"file": pa.name, "show_dir": show_dir,
+                                                                  "season": int(season), "missing": 0}))
+            log(f"PLAYALL  {pa.name}: every episode in it was ripped on its own - kept in unmatched until the season is complete")
+            continue
+'''
+
+
 HANDOFF = '''        # PLAYALL-SPLIT3: don't cut here (chapter marks alone got it wrong - e.g. cuts at the end credits).
         # The play-all stays in unmatched; the pipeline app listens to it, lines the dialogue up with each episode's
         # subtitles and cuts out only the episodes you don't have, only where that proves the cut is right.
@@ -391,6 +401,11 @@ def main():
         if "import time" not in s:
             s = _add_import(s, "import time")
         done.append("a play-all whose episodes were all ripped on their own goes to the trash")
+    if "PLAYALL-BIN" in s and "PLAYALL-KEEP" not in s:
+        a = s.index("            # PLAYALL-BIN:")
+        b = s.index("            continue\n", a) + len("            continue\n")
+        s = s[:a] + KEEP + s[b:]
+        done.append("play-alls are no longer binned after the rip - they stay in unmatched until the app sees the whole season in your library")
     if "PLAYALL-SPLIT2" in s and "PLAYALL-SPLIT3" not in s:
         a = s.index("        y = re.search(", s.index("# PLAYALL-SPLIT2"))
         end_mark = "for matching\")\n"

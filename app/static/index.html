@@ -1022,6 +1022,10 @@ async function unmatched(v){
     <div class="card"><div class="tile" style="padding-top:0">${thumb({title:f.guess.show, year:f.guess.year, kind:"tv"})}
       <div class="main"><div class="t" style="font-size:16px">${esc(f.guess.show)} ${f.guess.year?`<span class="muted" style="font-weight:500">(${esc(f.guess.year)})</span>`:""}</div>
         <div class="d">season ${f.guess.season} · ${f.files.length} title(s) · <span class="mono">${esc(f.name)}</span></div></div></div>
+      ${f.keep && !f.cut ? `<div class="alert info" style="margin:8px 0">📼 <b>Play-all – kept here until season ${f.keep.season} is complete in your library</b>, in case you need to cut an episode out of it.<br>
+        ${f.keep.missing.length ? `Still not in the library: E${f.keep.missing.map(n=>String(n).padStart(2,"0")).join(", E")}` : "Every episode is in the library"}${f.keep.wrong.length ? ` · flagged as mislabelled: E${f.keep.wrong.join(", E")}` : ""}.
+        ${!f.keep.missing.length && !f.keep.wrong.length ? " It goes to the trash at the next hourly check." : " Once they're all in (and none flagged), it goes to the trash – restorable there for a while."}</div>` : ""}
+      ${f.cut && f.keep ? `<div class="small muted" style="margin:-2px 0 8px">Kept until season ${f.keep.season} is complete${f.keep.missing.length ? ` – still missing E${f.keep.missing.map(n=>String(n).padStart(2,"0")).join(", E")}` : ""}.</div>` : ""}
       ${f.cut_queued ? `<div class="alert info" style="margin:8px 0">📼 Play-all – the app will listen through it and cut out the episodes you don't have (only where it can prove the cut). It stays here afterwards.</div>` : ""}
       ${f.cut ? `<div class="alert info" style="margin:8px 0">📼 <b>Play-all – kept here so you can cut episodes from it yourself.</b><br>
         ${f.cut.error ? `<span style="color:var(--err)">Couldn't work it out: ${esc(f.cut.error)}</span><br>` : ""}

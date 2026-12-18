@@ -4443,6 +4443,75 @@ def cut_playall_checked(path, show, year, season, auto=False):
     return start_task("split", f"{src.name} – cutting checked episodes", job)
 
 
+def season_status(show, year, se):
+    """Which episodes of a season (per TMDb, aired ones) are NOT in your Jellyfin library yet, and which ones there
+    the episode check flagged as mislabelled. Episodes still in Tdarr's queue don't count - not 'in the library' yet."""
+    meta = _tv_meta(show, year) or {}
+    if not meta.get("id"):
+        return None
+    try:
+        sd = tmdb(f"/tv/{meta['id']}/season/{int(se)}")
+    except Exception:
+        return None
+    today = time.strftime("%Y-%m-%d")
+    eps = [e["episode_number"] for e in sd.get("episodes", []) if (e.get("air_date") or "0") <= today]
+    want, have = letters(show)[:10], set()
+    dirs = [d for d in TVSHOWS.iterdir() if d.is_dir() and letters(d.name).startswith(want)] if TVSHOWS.exists() else []
+    for d in dirs:
+        for v in d.rglob("*"):
+            m = EP_RE.search(v.name)
+            if m and int(m.group(1)) == int(se) and v.suffix.lower() in VIDEO_EXT and "/_trash/" not in str(v):
+                a = int(m.group(2)); b = int(m.group(3)) if m.group(3) else a
+                have.update(range(a, b + 1))
+    wrong = []
+    try:
+        con = verify_db()
+        for d in dirs:
+            wrong += [r[0] for r in con.execute("SELECT episode FROM verify WHERE show=? AND season=? AND verdict='wrong'", (d.name, int(se)))]
+        con.close()
+    except Exception:
+        pass
+    return {"episodes": eps, "missing": [n for n in eps if n not in have], "wrong": wrong}
+
+
+def playall_keep_watch():
+    """Play-alls stay in Unmatched (so you can cut an episode out of one later) until their whole season is in your
+    library with nothing flagged as mislabelled - then they go to the trash (restorable there for your trash days)."""
+    if not UNMATCHED.exists() or any(t["state"] == "running" and t["kind"] == "split" for t in TASKS.values()):
+        return
+    for d in [x for x in UNMATCHED.iterdir() if x.is_dir()]:
+        notes = [d / n for n in (".playall.json", ".playall-cut.json") if (d / n).exists()]
+        if not notes and not d.name.lower().endswith("(play all)"):
+            continue
+        if (d / ".cutme.json").exists():
+            continue                                  # the cutter hasn't had it yet
+        info = {}
+        for n in notes:
+            try:
+                info.update(json.loads(n.read_text()))
+            except Exception:
+                pass
+        g = parse_folder_guess(info.get("show_dir") or d.name)
+        se = info.get("season") or g.get("season")
+        if not se:
+            continue
+        st = season_status(g["show"], g["year"], se)
+        if not st or not st["episodes"]:
+            continue
+        keep = {"show": g["show"], "season": int(se), "missing": st["missing"], "wrong": st["wrong"], "checked": now()}
+        try:
+            (d / ".playall.json").write_text(json.dumps({**info, "keep": keep}))
+        except OSError:
+            pass
+        if st["missing"] or st["wrong"]:
+            continue
+        moved, errs = move_to_trash([str(d)])
+        if moved:
+            tidy_note(f"{g['show']} season {se} is complete in your library – binned its play-all ({d.name}); "
+                      f"it can be restored from Cleanup → Trash for {setting('trash_days')} days")
+            record("trashed", f"{d.name}: play-all", f"season {se} complete in the library")
+
+
 def playall_cut_watch():
     """The organiser leaves a .cutme.json next to a play-all that holds episodes the disc didn't have on their own."""
     if VERIFY["running"] or not UNMATCHED.exists() or any(t["state"] == "running" and t["kind"] == "split" for t in TASKS.values()):
@@ -7108,6 +7177,7 @@ def watch_loop():
                 purge_extras_trash()
                 migrate_trash()
                 ssd_trash_owner()
+                playall_keep_watch()
                 arm_clear_placeholder_labels()
                 jobhealth_backfill()
                 n = empty_trash(setting("trash_days"))
@@ -7317,7 +7387,11 @@ class H(BaseHTTPRequestHandler):
                             cutnote = json.loads((d / ".playall-cut.json").read_text())
                         except Exception:
                             cutnote = None
-                        out.append({"folder": str(d), "name": d.name, "guess": g, "files": vids, "cut": cutnote,
+                        try:
+                            keepnote = json.loads((d / ".playall.json").read_text()).get("keep")
+                        except Exception:
+                            keepnote = None
+                        out.append({"folder": str(d), "name": d.name, "guess": g, "files": vids, "cut": cutnote, "keep": keepnote,
                                     "cut_queued": (d / ".cutme.json").exists(),
                                     "season_complete": season_complete(g) if any((v["duration"] or 0) >= 4800 for v in vids) else None})
                 return self.send_json({"folders": out})
