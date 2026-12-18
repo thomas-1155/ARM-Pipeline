@@ -681,6 +681,47 @@ def drive_tray(name, action):
     raise ValueError("action must be open or close")
 
 
+_info_seen = {}
+
+
+def stuck_info_watch():
+    """A job stuck in ARM's 'info' step (MakeMKV reading the disc's title list) for 8+ minutes never recovers on its
+    own: MakeMKV can't open the disc and keeps the drive. Stop it, eject the disc and say so - instead of the drive
+    sitting blocked until you notice."""
+    seen_now = set()
+    for j in arm_jobs(6).get("jobs", []):
+        if not j.get("active") or (j.get("status") or "").lower() != "info":
+            continue
+        jid = j["job_id"]
+        seen_now.add(jid)
+        first = _info_seen.setdefault(jid, now())
+        if now() - first < 480:
+            continue
+        _info_seen.pop(jid, None)
+        title = j.get("title") or j.get("label") or f"job #{jid}"
+        try:
+            arm_abandon(jid)
+        except Exception as e:
+            jlog("stuck info: couldn't stop", jid, repr(e))
+            continue
+        why = ("Can't open disc – MakeMKV couldn't read this disc's title list in 8 minutes (stopped and ejected). "
+               "Clean it, or try it in the other drive")
+        record("rip_failed", title, why)
+        try:
+            con = _jobhealth_db()
+            con.execute("INSERT OR REPLACE INTO jobhealth VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (jid, j.get("drive"), next((x["model"] for x in drive_info() if x["name"] == j.get("drive")), ""),
+                         "fail", "Can't open disc", why.split(" – ", 1)[1], 0, 0, 0, now()))
+            con.commit()
+            con.close()
+        except Exception:
+            pass
+        notify("error", f"💿 {title} ({j.get('drive')}): MakeMKV couldn't open the disc – stopped the stuck job and "
+                        f"ejected it. Clean it or try the other drive.")
+    for k in [k for k in _info_seen if k not in seen_now]:
+        _info_seen.pop(k, None)
+
+
 def arm_abandon(job_id):
     """Stop the rip for a job, mark it failed in ARM's database and eject the disc.
 
@@ -719,7 +760,10 @@ def arm_abandon(job_id):
             rp = f"'[r]ipper/main\\.py.*(/dev/)?{dn}( |$)'"
         else:
             mk, rp = "'[m]akemkvcon'", "'[r]ipper/main.py'"
-        arm_exec(f"pkill -TERM -f {mk}; pkill -TERM -f {rp}; sleep 3; pkill -KILL -f {mk}; pkill -KILL -f {rp}; true")
+        # children of this drive's ripper first: its MakeMKV 'info' step names the drive by number (disc:0), not
+        # by path, so the patterns below miss it - and a stuck one keeps the drive to itself
+        kids = f"for pp in $(pgrep -f {rp}); do pkill -TERM -P $pp; done; " if dn else ""
+        arm_exec(f"{kids}pkill -TERM -f {mk}; pkill -TERM -f {rp}; sleep 3; pkill -KILL -f {mk}; pkill -KILL -f {rp}; true")
         time.sleep(1)
         left = sum(1 for p in processes() if mine(p))
         targets = range(max(0, before - left))
@@ -7244,6 +7288,7 @@ def watch_loop():
             match_soon_watch()
             inbox_tidy()
             drive_kick()
+            stuck_info_watch()
             own_subs_watch()
             playall_cut_watch()
             if not _shows["busy"] and now() - _shows["t"] > 600:
