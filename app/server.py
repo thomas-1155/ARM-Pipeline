@@ -7359,6 +7359,61 @@ LOGIN_FAILS = {}
 
 
 # ------------------------------------------------------------------ HTTP
+class _NotJson(BaseException):
+    """Raised (past 'except Exception') when a route answers with something other than JSON while being captured."""
+
+
+_SWR = {}                 # "path?query" -> {"obj", "t", "used", "dirty", "busy", "done"}
+_SWR_NO = set()           # paths that answer with files etc.
+_SWR_LIVE = re.compile(r"/api/(status|tasks?\b|task/|arm/progress|eta|login|logout|updates?|events|log)", re.I)
+
+
+def _swr_ok(path, query):
+    """Pages that may be served from their last answer: JSON reads that aren't live progress or one-off actions."""
+    return path not in _SWR_NO and not _SWR_LIVE.match(path) and "force=1" not in query and not path.startswith("/api/library/shows")
+
+
+def _swr_capture(u, p, q):
+    """Run a GET route without a browser on the other end and keep its JSON answer (None = not plain JSON)."""
+    h = object.__new__(H)
+    h.path = u.path + ("?" + u.query if u.query else "")
+    h.headers = {}
+    h.client_address = ("127.0.0.1", 0)
+    h._cap = {}
+    try:
+        h._get_routes(u, p, q)
+    except _NotJson:
+        return None
+    if "obj" not in h._cap:
+        return None
+    return h._cap["obj"], h._cap["code"]
+
+
+def _swr_refresh(key, u, p, q):
+    ent = _SWR.get(key)
+    if not ent or ent["busy"]:
+        return
+    ent["busy"] = True
+    ent["done"].clear()
+    was_dirty = ent["dirty"]
+
+    def run():
+        try:
+            cap = _swr_capture(u, p, q)
+            if cap and cap[1] == 200:
+                ent.update(obj=cap[0], t=now())
+                if was_dirty:
+                    ent["dirty"] = False
+            elif cap is None:
+                _SWR.pop(key, None)
+        except Exception as e:
+            jlog("page refresh failed", key, repr(e))
+        finally:
+            ent["busy"] = False
+            ent["done"].set()
+    threading.Thread(target=run, daemon=True, name="swr").start()
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "RipperPipeline/1"
 
@@ -7367,7 +7422,15 @@ class H(BaseHTTPRequestHandler):
             jlog(self.address_string(), fmt % a)
 
     # -- plumbing
+    def send_response(self, *a, **k):
+        if getattr(self, "_cap", None) is not None:
+            raise _NotJson()                 # something other than send_json tried to answer: not cacheable
+        return super().send_response(*a, **k)
+
     def send_json(self, obj, code=200):
+        if getattr(self, "_cap", None) is not None:
+            self._cap.update(obj=json.loads(json.dumps(obj, default=str)), code=code)
+            return
         body = json.dumps(obj, default=str).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -7425,6 +7488,40 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Location", "/login")
             self.end_headers()
             return
+        if p.startswith("/api/") and _swr_ok(p, u.query):
+            return self._swr(u, p, q)
+        return self._get_routes(u, p, q)
+
+    def _swr(self, u, p, q):
+        """Pages open instantly: a slow page's last answer is sent at once and refreshed in the background.
+        After you change something (any POST), the next load waits for fresh data (up to 15 s), so an action
+        never shows you the old state."""
+        key = u.path + "?" + u.query
+        ent = _SWR.get(key)
+        if ent:
+            ent["used"] = now()
+            if ent["dirty"]:
+                end = now() + 15
+                while ent["dirty"] and now() < end:     # a refresh already running may predate your action: go again
+                    _swr_refresh(key, u, p, q)
+                    ent["done"].wait(max(0.1, end - now()))
+            elif now() - ent["t"] > 2:
+                _swr_refresh(key, u, p, q)
+            return self.send_json(ent["obj"])
+        t0 = now()
+        cap = _swr_capture(u, p, q)
+        if cap is None:                      # not plain JSON (a file, a redirect): handle it the normal way
+            _SWR_NO.add(u.path)
+            return self._get_routes(u, p, q)
+        obj, code = cap
+        if code == 200 and now() - t0 > 0.3:
+            _SWR[key] = {"obj": obj, "t": now(), "used": now(), "dirty": False, "busy": False, "done": threading.Event()}
+            _SWR[key]["done"].set()
+            while len(_SWR) > 150:
+                _SWR.pop(min(_SWR, key=lambda k: _SWR[k]["used"]))
+        return self.send_json(obj, code)
+
+    def _get_routes(self, u, p, q):
         try:
             if p in ("/", "/index.html"):
                 return self.send_file(STATIC / "index.html", "text/html; charset=utf-8")
@@ -7620,6 +7717,9 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = urllib.parse.urlparse(self.path).path
+        if p != "/login":
+            for ent in list(_SWR.values()):
+                ent["dirty"] = True
         if p == "/login":
             b = self.body()
             ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()

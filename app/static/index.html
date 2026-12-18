@@ -86,6 +86,10 @@ nav button.on .ni{filter:none;opacity:1}
 /* the box pops out from where you clicked; placeModal() keeps it fully on screen (phone and computer) */
 .modal .box{position:fixed;left:8px;top:8px;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);border-radius:18px;width:min(560px,calc(100vw - 16px));max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px);overflow:auto;padding:16px 16px calc(env(safe-area-inset-bottom) + 16px);box-shadow:0 18px 50px rgba(0,0,0,.45)}
 .modal .box.pop{animation:mpop .16s ease-out}
+.modal.ask{z-index:80;background:rgba(0,0,0,.45)}
+.modal.ask .box{width:min(420px,calc(100vw - 16px))}
+.modal.ask .msg{white-space:pre-wrap;line-height:1.45;margin:0 0 12px}
+.modal.ask input{width:100%;box-sizing:border-box;margin-bottom:12px}
 @keyframes mpop{from{opacity:0;transform:scale(.85)}to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){.modal .box.pop{animation:none}}
 .modal h3{margin:0 0 12px;font-size:17px}
@@ -247,6 +251,7 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
 </header>
 <main id="main"><div id="sub"></div><div id="view"></div></main>
 <div class="modal" id="modal" onclick="if(event.target===this)closeModal()"><div class="box" id="mbox"></div></div>
+<div class="modal ask" id="askm" onclick="if(event.target===this)askDone(null)"><div class="box" id="askbox"></div></div>
 
 <!-- Unmatched fixer -->
 <div id="fixer">
@@ -884,21 +889,21 @@ function precheckHtml(j){
   return "";
 }
 async function xArm(id, title){
-  if (!confirm(`Extras mode for "${title}"?\n\nARM will rip EVERY title on the disc (takes longer) and park them for you to review. Nothing goes to Tdarr until you approve. The app then tries to label each one using TheDiscDB.`)) return;
+  if (!await askConfirm(`Extras mode for "${title}"?\n\nARM will rip EVERY title on the disc (takes longer) and park them for you to review. Nothing goes to Tdarr until you approve. The app then tries to label each one using TheDiscDB.`)) return;
   try { await api("/api/extras/arm",{body:{job_id:id}}); toast("🎞 Extras mode on – everything on this disc will be ripped for review", 7000); poll(); } catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function xDisarm(id){ try { await api("/api/extras/disarm",{body:{job_id:id}}); toast("Extras mode off – back to a normal movie rip"); poll(); } catch(e){ toast("❌ "+esc(e.message)); } }
 async function startNow(id){
-  if (!confirm("Skip the rest of the countdown and start ripping now?\n\nMake sure Main Feature / Extras mode are set the way you want first.")) return;
+  if (!await askConfirm("Skip the rest of the countdown and start ripping now?\n\nMake sure Main Feature / Extras mode are set the way you want first.")) return;
   try { await api("/api/arm/start",{body:{job_id:id}}); toast("▶ Starting – ARM picks it up within about 5 seconds"); poll(); } catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function abandonJob(id, title){
-  if (!confirm(`Abandon job #${id} (${title})?\n\nThis stops the rip, marks the job failed in ARM and ejects the disc.`)) return;
+  if (!await askConfirm(`Abandon job #${id} (${title})?\n\nThis stops the rip, marks the job failed in ARM and ejects the disc.`)) return;
   try { const r = await api("/api/arm/abandon", {body:{job_id:id}}); toast("✅ "+esc(r.msg), 8000); poll(); }
   catch(e){ toast("❌ "+esc(e.message)); }
 }
 async function armRestart(){
-  if (!confirm("Restart the ARM container now?")) return;
+  if (!await askConfirm("Restart the ARM container now?")) return;
   try { const r = await api("/api/arm/restart", {body:{}}); toast((r.ok?"✅ ":"⚠️ ")+esc(r.msg), 7000); } catch(e){ toast("❌ "+esc(e.message)); }
 }
 
@@ -979,13 +984,13 @@ function nameInbox(path, folder){
 }
 async function splitTwoParter(fi, xi){
   const f = UN.folders[fi], x = f.files[xi];
-  if (!confirm(`Split ${base(x.path)} as a two-part episode?\n\nIt listens to both halves to find which two episodes of ${f.guess.show} season ${f.guess.season} they are, cuts it at the chapter between them and sends both to Tdarr. Takes a minute or two.`)) return;
+  if (!await askConfirm(`Split ${base(x.path)} as a two-part episode?\n\nIt listens to both halves to find which two episodes of ${f.guess.show} season ${f.guess.season} they are, cuts it at the chapter between them and sends both to Tdarr. Takes a minute or two.`)) return;
   try { const r = await api("/api/split/unmatched",{body:{path:x.path, show:f.guess.show, year:f.guess.year, season:f.guess.season}}); MINE.add(r.task); toast("✂ Working out the two halves…"); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function splitPlayall(fi, xi){
   const f = UN.folders[fi], x = f.files[xi];
-  if (!confirm(`Cut the episodes you don't have out of ${base(x.path)}?\n\nIt listens all the way through (${hms(x.duration)}), lines the dialogue up with each episode of ${f.guess.show} season ${f.guess.season}, and only cuts where that proves the cut is right – each piece is heard again before it's kept. Pieces are named "… SxxEyy - from play-all" and go to Tdarr. The play-all stays here. Takes 10–20 minutes.`)) return;
+  if (!await askConfirm(`Cut the episodes you don't have out of ${base(x.path)}?\n\nIt listens all the way through (${hms(x.duration)}), lines the dialogue up with each episode of ${f.guess.show} season ${f.guess.season}, and only cuts where that proves the cut is right – each piece is heard again before it's kept. Pieces are named "… SxxEyy - from play-all" and go to Tdarr. The play-all stays here. Takes 10–20 minutes.`)) return;
   try { const r = await api("/api/split/playall",{body:{path:x.path, show:f.guess.show, year:f.guess.year, season:f.guess.season}}); MINE.add(r.task); toast("✂ Listening through the play-all – you'll get a note when it's done", 7000); setTimeout(()=>unmatched($("#view")), 3000); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
@@ -1142,13 +1147,13 @@ async function clExtra(id){
 }
 async function clTrash(){
   if (!clSel.size) return;
-  if (!confirm(`Move ${clSel.size} item(s) to trash?`)) return;
+  if (!await askConfirm(`Move ${clSel.size} item(s) to trash?`)) return;
   try { const r = await api("/api/cleanup/trash",{body:{ids:[...clSel]}});
         toast(`🗑 Moved ${r.moved} item(s) to trash` + (r.errors?.length ? `<br><span style="color:var(--err)">${r.errors.length} failed: ${esc(r.errors[0])}</span>` : ""), 9000); cleanup($("#view")); }
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function emptyTrash(){
-  if (!confirm("Permanently delete everything in the trash?")) return;
+  if (!await askConfirm("Permanently delete everything in the trash?")) return;
   try { const r = await api("/api/trash/empty",{body:{}}); toast(`Deleted ${r.removed} trash folder(s)`); cleanup($("#view")); } catch(e){ toast("❌ "+esc(e.message)); }
 }
 
@@ -1217,12 +1222,12 @@ async function xApprove(id){
   const x = XS.jobs.find(j=>j.job_id===id), files = x.data.files||[];
   const rows = files.map((f,i)=>({name:f.name, label:$(`#xl${id}_${i}`).value, cat:$(`#xc${id}_${i}`).value}));
   const keep = rows.filter(r=>r.cat!=="skip").length;
-  if (!confirm(`Move ${keep} file(s) into the library and skip ${rows.length-keep}?`)) return;
+  if (!await askConfirm(`Move ${keep} file(s) into the library and skip ${rows.length-keep}?`)) return;
   try { const r = await api("/api/extras/approve",{body:{job_id:id, rows, title:$("#xt"+id).value, year:$("#xy"+id).value}}); MINE.add(r.task); toast("📦 Moving extras… you'll get a message when they're in"); xStop(); extras($("#view")); }
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function xRescan(id){ toast("🔎 Looking it up again…"); try { await api("/api/extras/rescan",{body:{job_id:id}}); extras($("#view")); } catch(e){ toast("❌ "+esc(e.message)); } }
-async function xDiscard(id){ if(!confirm("Discard every ripped title for this disc? (kept in trash for a few days)")) return; try { await api("/api/extras/discard",{body:{job_id:id}}); extras($("#view")); } catch(e){ toast("❌ "+esc(e.message)); } }
+async function xDiscard(id){ if(!await askConfirm("Discard every ripped title for this disc? (kept in trash for a few days)")) return; try { await api("/api/extras/discard",{body:{job_id:id}}); extras($("#view")); } catch(e){ toast("❌ "+esc(e.message)); } }
 
 /* ---------------- file browser ---------------- */
 const FB = {root:"ssd", path:"", data:null, sel:new Set(), sort:"name", filter:"", open:null, info:{}, hls:null};
@@ -1302,13 +1307,13 @@ async function fbOpen(p){
 async function fbToMovie(i){
   const e = i < 0 ? {path: FB.data.unident_folder, name: base(FB.data.unident_folder)} : FB.view[i];
   const guess = e.name.replace(/[_.]+/g," ").replace(/\s*\(\d{4}\).*/,"").replace(/\b(us|uk|bd|bluray|disc\s*\d)\b/ig,"").trim();
-  const title = prompt("Movie title (as on TMDb):", guess); if (!title) return;
-  const ym = e.name.match(/\((\d{4})\)/), year = prompt("Year:", ym ? ym[1] : ""); if (!year) return;
+  const title = await askText("Movie title (as on TMDb):", guess); if (!title) return;
+  const ym = e.name.match(/\((\d{4})\)/), year = await askText("Year:", ym ? ym[1] : ""); if (!year) return;
   try { let r;
         try { r = await api("/api/files/to-movie",{body:{path:e.path, title, year}}); }
         catch(err){
           if (!/already in your library/.test(err.message)) throw err;
-          if (!confirm(`${title} (${year}) is already in your library.\n\nIs this a re-rip to replace it? It'll be encoded like any movie; once the new one is in, Cleanup offers to bin the old copy (after checking the new one plays and is full length).`)) return;
+          if (!await askConfirm(`${title} (${year}) is already in your library.\n\nIs this a re-rip to replace it? It'll be encoded like any movie; once the new one is in, Cleanup offers to bin the old copy (after checking the new one plays and is full length).`)) return;
           r = await api("/api/files/to-movie",{body:{path:e.path, title, year, replace:true}});
         }
         toast(`🎬 ${esc(r.name)} is on its way to Tdarr` + (r.left.length?`<br><span class="muted">${r.left.length} other title(s) left in the folder</span>`:""), 7000);
@@ -1317,13 +1322,13 @@ async function fbToMovie(i){
   catch(err){ toast("❌ "+esc(err.message), 8000); }
 }
 async function fbRename(path, isDir){
-  const old = base(path), name = prompt("New name:", old);
+  const old = base(path), name = await askText("New name:", old);
   if (!name || name === old) return;
   const parts = path.split("/"), folder = parts[parts.length-2] || "", stem = old.replace(/\.[^.]+$/, "");
   let with_folder = false;
   if (!isDir && folder === stem) {
     const nstem = name.replace(/\.[^.]+$/, "");
-    with_folder = nstem !== folder && confirm(`Rename the folder to match?\n\n${folder}\n→ ${nstem}`);
+    with_folder = nstem !== folder && await askConfirm(`Rename the folder to match?\n\n${folder}\n→ ${nstem}`);
   }
   try { const r = await api("/api/files/rename",{body:{path, name, with_folder}});
         toast(`✏️ Renamed to <b>${esc(r.name)}</b>` + (r.folder?`<br><span class="muted">folder: ${esc(r.folder)}</span>`:"") +
@@ -1336,7 +1341,7 @@ async function fbRename(path, isDir){
 async function fbTrash(list){
   const ents = FB.data.entries.filter(e=>list.includes(e.path)), size = ents.reduce((t,e)=>t+e.size,0);
   const forGood = FB.root === "trash";
-  if (!confirm(`${forGood?"Permanently delete":"Delete"} ${list.length===1 ? `"${base(list[0])}"` : list.length+" items"} (${gb(size)})?\n\n${forGood?"This can't be undone.":`It goes to Trash for ${window.SET?.trash_days ?? 7} days first.`}`)) return;
+  if (!await askConfirm(`${forGood?"Permanently delete":"Delete"} ${list.length===1 ? `"${base(list[0])}"` : list.length+" items"} (${gb(size)})?\n\n${forGood?"This can't be undone.":`It goes to Trash for ${window.SET?.trash_days ?? 7} days first.`}`)) return;
   try {
     const r = await api("/api/files/trash",{body:{paths:list}});
     toast(`🗑 Moved ${r.moved} item(s) to trash` + (r.errors.length?`<br><span class="muted">${r.errors.map(esc).join("<br>")}</span>`:""), r.errors.length?9000:4000);
@@ -1359,12 +1364,12 @@ function fbSelAll(){
   files($("#view"), true);
 }
 async function fbMkdir(){
-  const name = prompt("New folder name:"); if (!name) return;
+  const name = await askText("New folder name:"); if (!name) return;
   try { await api("/api/files/mkdir",{body:{root:FB.root, path:FB.data.path, name}}); toast(`📁 Created <b>${esc(name)}</b>`); files($("#view")); }
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function fbTrashPaths(paths, after){
-  if (!confirm(`Delete ${paths.length===1?`"${base(paths[0])}"`:paths.length+" items"}?\n\nIt goes to Trash for ${window.SET?.trash_days ?? 7} days first.`)) return;
+  if (!await askConfirm(`Delete ${paths.length===1?`"${base(paths[0])}"`:paths.length+" items"}?\n\nIt goes to Trash for ${window.SET?.trash_days ?? 7} days first.`)) return;
   try { const r = await api("/api/files/trash",{body:{paths}}); toast(`🗑 Moved ${r.moved} item(s) to trash` + (r.errors.length?`<br><span class="muted">${r.errors.map(esc).join("<br>")}</span>`:"")); after && after(); }
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
@@ -1386,9 +1391,9 @@ document.addEventListener("pointerdown", e => {
   const el = (e.target.closest && e.target.closest("button,a,label,.row,.tile,[onclick]")) || e.target;
   LASTPT = {x: e.clientX, y: e.clientY, r: el.getBoundingClientRect(), t: Date.now()};
 }, true);
-function placeModal(){
-  const m = $("#modal"), b = $("#mbox");
-  if (!m.classList.contains("on")) return;
+function placeModal(){ placeBox($("#modal"), $("#mbox")); placeBox($("#askm"), $("#askbox")); }
+function placeBox(m, b){
+  if (!m || !b || !m.classList.contains("on")) return;
   const vw = document.documentElement.clientWidth, vh = window.innerHeight, pad = 8, a = m._anchor;
   const w = b.offsetWidth, h = Math.min(b.scrollHeight, vh - 2 * pad);
   let x, y;
@@ -1413,7 +1418,44 @@ function openModal(html){
   }
   placeModal();
 }
-if (window.ResizeObserver) new ResizeObserver(() => placeModal()).observe(document.getElementById("mbox") || document.body);
+if (window.ResizeObserver) { const ro = new ResizeObserver(() => placeModal()); ["mbox","askbox"].forEach(id => document.getElementById(id) && ro.observe(document.getElementById(id))); }
+// app-styled "are you sure?" / "type a name" boxes that pop out of the button you pressed (instead of the browser's own)
+let ASK = null;
+function askOpen(html){
+  const m = $("#askm"), b = $("#askbox");
+  b.innerHTML = html;
+  m._anchor = LASTPT && Date.now() - LASTPT.t < 3000 ? LASTPT : null;
+  m.classList.add("on"); b.classList.remove("pop"); void b.offsetWidth; b.classList.add("pop");
+  placeBox(m, b);
+}
+function askDone(v){
+  $("#askm").classList.remove("on"); $("#askbox").innerHTML = "";
+  const r = ASK; ASK = null; if (r) r(v);
+}
+function askConfirm(msg){
+  const danger = /delete|permanently|can't be undone|abandon|empty the trash|bin /i.test(msg);
+  const verb = (msg.match(/^(Delete|Permanently delete|Abandon|Undo|Move|Re-sort|Fix|Split|Cut|Empty|Roll back|Restart|Start|Discard|Rename|Approve)\b/i)||[])[1];
+  return new Promise(res => {
+    if (ASK) ASK(false);
+    ASK = v => res(!!v);
+    askOpen(`<p class="msg">${esc(msg)}</p><div style="display:flex;gap:8px;justify-content:flex-end">
+      <button class="btn" onclick="askDone(false)">Cancel</button>
+      <button class="btn ${danger?"danger":"primary"}" id="askok" onclick="askDone(true)">${esc(verb ? verb[0].toUpperCase()+verb.slice(1).toLowerCase() : "OK")}</button></div>`);
+    setTimeout(()=>{ const b=$("#askok"); if (b) b.focus(); }, 50);
+  });
+}
+function askText(msg, def){
+  return new Promise(res => {
+    if (ASK) ASK(null);
+    ASK = v => res(v);
+    askOpen(`<p class="msg">${esc(msg)}</p><input type="text" id="askin" value="${esc(def ?? "")}"
+        onkeydown="if(event.key==='Enter')askDone(this.value); if(event.key==='Escape')askDone(null)">
+      <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" onclick="askDone(null)">Cancel</button>
+      <button class="btn primary" onclick="askDone($('#askin').value)">OK</button></div>`);
+    setTimeout(()=>{ const i=$("#askin"); if (i){ i.focus(); i.select(); } }, 50);
+  });
+}
+document.addEventListener("keydown", e => { if (e.key === "Escape" && ASK) askDone(null); });
 window.addEventListener("resize", placeModal);
 function closeModal(){ $("#modal").classList.remove("on"); if (window.MHLS){ MHLS.destroy(); MHLS=null; } $("#mbox").innerHTML = ""; }
 const MV = {paths:[], root:"ssd", path:"", data:null};
@@ -1440,7 +1482,7 @@ async function moveLoad(){
       <button class="btn" style="margin-left:auto" onclick="closeModal()">Cancel</button></div>`);
 }
 async function moveMkdir(){
-  const name = prompt("New folder name:"); if (!name) return;
+  const name = await askText("New folder name:"); if (!name) return;
   try { await api("/api/files/mkdir",{body:{root:MV.root, path:MV.path, name}}); MV.path = (MV.path?MV.path+"/":"") + name; moveLoad(); }
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
@@ -1550,8 +1592,8 @@ function changesCard(){
         ${c.reverted ? "" : `<button class="btn sm" onclick="undoChange(${c.id})">↶ Undo</button>`}</div>`).join("")}`).join("")}
   </details>`;
 }
-async function undoChange(id){ if(!confirm("Undo this rename?")) return; try{ const r = await api("/api/changes/undo",{body:{ids:[id]}}); toast(r.problems.length?"⚠ "+r.problems.map(esc).join("<br>"):"↶ Undone"); shows($("#view"), true); }catch(e){ toast("❌ "+esc(e.message)); } }
-async function undoRun(run){ if(!confirm("Undo every rename from this run?")) return; try{ const r = await api("/api/changes/undo",{body:{run}}); toast(`↶ Undid ${r.undone.length} change(s)` + (r.problems.length?"<br>⚠ "+r.problems.map(esc).join("<br>"):""), 9000); shows($("#view"), true); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function undoChange(id){ if(!await askConfirm("Undo this rename?")) return; try{ const r = await api("/api/changes/undo",{body:{ids:[id]}}); toast(r.problems.length?"⚠ "+r.problems.map(esc).join("<br>"):"↶ Undone"); shows($("#view"), true); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function undoRun(run){ if(!await askConfirm("Undo every rename from this run?")) return; try{ const r = await api("/api/changes/undo",{body:{run}}); toast(`↶ Undid ${r.undone.length} change(s)` + (r.problems.length?"<br>⚠ "+r.problems.map(esc).join("<br>"):""), 9000); shows($("#view"), true); }catch(e){ toast("❌ "+esc(e.message)); } }
 const SHX = new Set();   // shows opened up
 function shToggle(k){ SHX.has(k) ? SHX.delete(k) : SHX.add(k); shows($("#view")); }
 async function shows(v, force){
@@ -1712,25 +1754,25 @@ function reviewEp(path){
 }
 function reviewWrong(i){ reviewEp(_wrongList()[i].path); }
 async function toExtra(path){
-  const name = prompt(`Move ${base(path)} into this season's Extras in Jellyfin?\n\nName it (what Jellyfin shows):`, "Gag reel");
+  const name = await askText(`Move ${base(path)} into this season's Extras in Jellyfin?\n\nName it (what Jellyfin shows):`, "Gag reel");
   if (name === null) return;
   try { await api("/api/library/to-extra",{body:{path, cat:"extras", name}}); toast(`🎁 Moved to Extras as <b>${esc(name||base(path))}</b>`); shows($("#view"), true); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 window.VWRONG = [];
 async function verifyStart(show){
-  if (!confirm(show ? `Check every episode of ${show}?` : "Check every episode in your TV library?\n\nIt runs in the background on the Ripper – roughly 15–30 s per episode – and messages you if anything looks mislabelled.")) return;
+  if (!await askConfirm(show ? `Check every episode of ${show}?` : "Check every episode in your TV library?\n\nIt runs in the background on the Ripper – roughly 15–30 s per episode – and messages you if anything looks mislabelled.")) return;
   try { const r = await api("/api/verify/start",{body:{show}}); MINE.add(r.task); toast("🔎 Episode check started"); setTimeout(()=>shows($("#view")), 1500); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 function _wrongList(){ return SH.flatMap(x => (VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || []).filter(r=>r.verdict==="wrong")); }
 async function autofixNow(){
-  if (!confirm("Run the auto-fix once, now?\n\n1) Full re-scan of every show\n2) Moves every episode that's at least 75% clearly another episode (loops renamed together, each file moved at most once)\n3) Second check of what moved – that pass never moves anything\n\nEvery rename is listed in 🧾 Changes with Undo. Takes several hours.")) return;
+  if (!await askConfirm("Run the auto-fix once, now?\n\n1) Full re-scan of every show\n2) Moves every episode that's at least 75% clearly another episode (loops renamed together, each file moved at most once)\n3) Second check of what moved – that pass never moves anything\n\nEvery rename is listed in 🧾 Changes with Undo. Takes several hours.")) return;
   try { const r = await api("/api/verify/autofix",{body:{threshold:0.75}}); MINE.add(r.task); toast("🌙 Auto-fix started – you'll get a message when it's done"); setTimeout(()=>shows($("#view")), 1500); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function verifyFull(){
-  if (!confirm("Full re-scan of every TV show?\n\n• Episodes that aren't confirmed: fresh subtitles are downloaded for every episode, each is compared with the whole show (all seasons), and when an episode's own subtitle looks wrong the next-best one is tried.\n• Confirmed (green) episodes: only re-checked against the subtitles already saved – no downloads.\n\nRuns in the background and can take several hours. If OpenSubtitles' daily download limit runs out, it carries on with saved subtitles and the nightly run picks up the rest.")) return;
+  if (!await askConfirm("Full re-scan of every TV show?\n\n• Episodes that aren't confirmed: fresh subtitles are downloaded for every episode, each is compared with the whole show (all seasons), and when an episode's own subtitle looks wrong the next-best one is tried.\n• Confirmed (green) episodes: only re-checked against the subtitles already saved – no downloads.\n\nRuns in the background and can take several hours. If OpenSubtitles' daily download limit runs out, it carries on with saved subtitles and the nightly run picks up the rest.")) return;
   try { const r = await api("/api/verify/start",{body:{full:true}}); MINE.add(r.task); toast("🔁 Full re-scan started"); setTimeout(()=>shows($("#view")), 1500); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
@@ -1738,7 +1780,7 @@ async function verifyFix(i){
   const r = _wrongList()[i]; if (!r) return;
   const cross = r.best_season !== r.season;
   const to = (cross ? "S"+String(r.best_season).padStart(2,"0") : "") + "E"+String(r.best).padStart(2,"0");
-  if (!confirm(cross ? `Move ${base(r.path)} to Season ${r.best_season} as ${to}?` : `Rename ${base(r.path)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
+  if (!await askConfirm(cross ? `Move ${base(r.path)} to Season ${r.best_season} as ${to}?` : `Rename ${base(r.path)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
   try { const x = await api("/api/verify/fix",{body:{path:r.path, episode:r.best, season:r.best_season}}); toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:"")+`<br><span class="muted">Jellyfin rescans shortly.</span>`, 8000); shows($("#view"), true); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
@@ -1758,12 +1800,12 @@ async function resortGo(show){
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function fixAllWrong(n, show){
-  if (!confirm(`Rename all ${n} mislabelled episode(s)${show?` in ${show}`:""} to what the check heard?\n\nLoops (15→16→17→15) are renamed together, episodes in the wrong season move to the right one. Every change is listed in 🧾 Changes with Undo.`)) return;
+  if (!await askConfirm(`Rename all ${n} mislabelled episode(s)${show?` in ${show}`:""} to what the check heard?\n\nLoops (15→16→17→15) are renamed together, episodes in the wrong season move to the right one. Every change is listed in 🧾 Changes with Undo.`)) return;
   try { const r = await api("/api/verify/fix-all",{body: show ? {show} : {}}); MINE.add(r.task); toast("✨ Fixing them – you'll see it finish in a minute"); setTimeout(()=>shows($("#view"), true), 4000); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function verifyFixSeason(dir, n){
-  if (!confirm(`Apply all ${n} suggested renames in ${dir.split("/").slice(-2).join(" – ")} together?`)) return;
+  if (!await askConfirm(`Apply all ${n} suggested renames in ${dir.split("/").slice(-2).join(" – ")} together?`)) return;
   try { const r = await api("/api/verify/fix-season",{body:{dir}});
     toast(`✅ Renamed ${r.changes.length} file(s):<br><span class="muted">${r.changes.map(c=>esc(c.from.match(/S\d+E\d+/i)[0])+" → "+esc(c.to.match(/S\d+E\d+/i)[0])).join("<br>")}</span>`, 10000);
     shows($("#view"), true);
@@ -1794,8 +1836,8 @@ async function redo(v){
     ${done.length ? `<details class="card"><summary class="small muted">Done (${done.length})</summary>${done.map(item).join("")}</details>` : ""}`;
 }
 async function redoAdd(){ const t=$("#rdt").value.trim(); if(!t) return; try{ await api("/api/redo",{body:{action:"add", title:t, note:$("#rdn").value}}); redo($("#view")); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
-async function redoAct(action, id){ if(action==="delete" && !confirm("Remove this from the list?")) return; try{ await api("/api/redo",{body:{action, id}}); redo($("#view")); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
-async function redoEdit(id){ const x = RD.find(r=>r.id===id); const t = prompt("Title:", x.title); if (t==null) return; const n = prompt("Note:", x.note||""); if (n==null) return;
+async function redoAct(action, id){ if(action==="delete" && !await askConfirm("Remove this from the list?")) return; try{ await api("/api/redo",{body:{action, id}}); redo($("#view")); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function redoEdit(id){ const x = RD.find(r=>r.id===id); const t = await askText("Title:", x.title); if (t==null) return; const n = await askText("Note:", x.note||""); if (n==null) return;
   try{ await api("/api/redo",{body:{action:"edit", id, title:t, note:n}}); redo($("#view")); }catch(e){ toast("❌ "+esc(e.message)); } }
 
 /* ---------------- search ---------------- */
@@ -1937,7 +1979,7 @@ async function testDigest(){ try{ await api("/api/settings",{body:collectSetting
 async function runBackup(){ toast("💾 Backing up…"); try{ const r=await api("/api/backup/run",{body:{}}); toast(`✅ Backup saved: ${esc(base(r.file))} (${(r.size/1e6).toFixed(1)} MB)`+(r.warn?`<br><span class="muted">${esc(r.warn)}</span>`:""), 9000); loadSys(); }catch(e){ toast("❌ "+esc(e.message), 8000); } }
 async function uploadUpdate(){
   const f = $("#updfile").files[0]; if (!f) return toast("Pick the .tar.gz file first");
-  if (!confirm(`Install ${f.name} (${(f.size/1024).toFixed(0)} KB)?`)) return;
+  if (!await askConfirm(`Install ${f.name} (${(f.size/1024).toFixed(0)} KB)?`)) return;
   try {
     const r = await fetch("/api/update", {method:"POST", headers:{"Content-Type":"application/gzip","X-Requested-With":"pipeline"}, body:f});
     const j = await r.json().catch(()=>({error:"bad response"}));
@@ -1946,7 +1988,7 @@ async function uploadUpdate(){
     setTimeout(()=>location.reload(), 12000);
   } catch(e){ toast("❌ "+esc(e.message), 10000); }
 }
-async function rollback(){ if(!confirm("Go back to the previous version?")) return; try{ const r=await api("/api/update/rollback",{body:{}}); toast("↩ Restoring "+esc(r.restored)+" – restarting…", 10000); setTimeout(()=>location.reload(), 12000); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function rollback(){ if(!await askConfirm("Go back to the previous version?")) return; try{ const r=await api("/api/update/rollback",{body:{}}); toast("↩ Restoring "+esc(r.restored)+" – restarting…", 10000); setTimeout(()=>location.reload(), 12000); }catch(e){ toast("❌ "+esc(e.message)); } }
 function collectSettings(){
   const out = {};
   document.querySelectorAll("[data-k]").forEach(el=>{ const k=el.dataset.k;
@@ -2172,7 +2214,7 @@ function updateAssign(){
     : `Assign as S${String(s).padStart(2,"0")}E${String(FX.ep).padStart(2,"0")}${e?.name?" – "+e.name:""}`;
 }
 async function delEpisode(path, after){
-  const why = prompt(`Delete ${base(path)}?\n\nIt goes to the library trash for ${window.SET?.trash_days ?? 7} days and gets added to your Redo list.\n\nWhat's wrong with it? (optional)`, "");
+  const why = await askText(`Delete ${base(path)}?\n\nIt goes to the library trash for ${window.SET?.trash_days ?? 7} days and gets added to your Redo list.\n\nWhat's wrong with it? (optional)`, "");
   if (why === null) return false;
   try { await api("/api/library/delete",{body:{path, why, redo:true}}); toast(`🗑 Deleted <b>${esc(base(path))}</b><br><span class="muted">added to Discs → Redo list</span>`, 7000); after && after(); return true; }
   catch(e){ toast("❌ "+esc(e.message), 9000); return false; }
@@ -2188,14 +2230,14 @@ async function assign(){
     if (s !== cs) { toast("That's a different season – move it there from Files instead."); return; }
     if (FX.ep === FX.cur) return fxItsRight();
     const to = "E"+String(FX.ep).padStart(2,"0");
-    if (!confirm(`Rename ${base(FX.file)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
+    if (!await askConfirm(`Rename ${base(FX.file)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
     try { const x = await api("/api/verify/fix",{body:{path:FX.file, episode:FX.ep}});
       toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:""), 8000); closeFixer(); }
     catch(e){ toast("❌ "+esc(e.message), 9000); }
     return;
   }
   const name = `${FX.showName} S${String(s).padStart(2,"0")}E${String(FX.ep).padStart(2,"0")}`;
-  if (!confirm(`Rename to "${name}" and send to Tdarr?\n\nFolder: ${FX.showDir}/Season ${String(s).padStart(2,"0")}`)) return;
+  if (!await askConfirm(`Rename to "${name}" and send to Tdarr?\n\nFolder: ${FX.showDir}/Season ${String(s).padStart(2,"0")}`)) return;
   try {
     const r = await api("/api/assign", {body:{path:FX.file, show_dir:FX.showDir, show_name:FX.showName, season:s, episode:FX.ep}});
     MINE.add(r.task);
@@ -2205,7 +2247,7 @@ async function assign(){
 }
 async function retryMatcher(){
   const show = FX.showName || $("#fx-show").value, s = +$("#fx-season").value, y = $("#fx-year").value || ($("#fx-tmdb").selectedOptions[0]?.dataset.year||"");
-  if (!confirm(`Move every file in this folder back to the organiser inbox as "${show} S${String(s).padStart(2,"0")}" and let the matcher try again?`)) return;
+  if (!await askConfirm(`Move every file in this folder back to the organiser inbox as "${show} S${String(s).padStart(2,"0")}" and let the matcher try again?`)) return;
   try { const r = await api("/api/retry/unmatched", {body:{folder:FX.folder, show, season:s, year:y}}); MINE.add(r.task); toast("⏳ Moving the folder back to the organiser…", 6000); closeFixer(); }
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
