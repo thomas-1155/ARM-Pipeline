@@ -2670,6 +2670,64 @@ def auto_tv_ident(j):
     return True
 
 
+def tv_type_guard():
+    """A job titled like a TV disc ('<show> season N disc M') but still typed 'movie' rips into the movies folder and
+    Tdarr encodes every episode as a movie (Brooklyn Nine-Nine S3 D2). Whenever that happens - e.g. the title was set
+    during the countdown and the type stayed 'movie' - switch the job to TV while it's still in ARM's hands."""
+    for j in arm_jobs(8).get("jobs", []):
+        if not j.get("active") or j.get("video_type") == "series":
+            continue
+        parsed = parse_tv_label(j.get("title")) or parse_tv_label(j.get("title_manual"))
+        if not parsed:
+            continue
+        try:
+            con = arm_db(write=True)
+            try:
+                con.execute("UPDATE job SET video_type='series' WHERE job_id=?", (int(j["job_id"]),))
+                if "video_type_manual" in table_cols(con, "job"):
+                    con.execute("UPDATE job SET video_type_manual='series' WHERE job_id=?", (int(j["job_id"]),))
+                con.commit()
+            finally:
+                con.close()
+            tidy_note(f"ARM job #{j['job_id']} ({j.get('title')}) is a TV disc but was typed 'movie' – switched to TV "
+                      f"so its episodes go to the TV matcher, not Tdarr's movie library")
+        except Exception as e:
+            jlog("tv type guard failed", j.get("job_id"), repr(e))
+
+
+def movies_tv_guard():
+    """Safety net: a TV-looking folder that still lands in the movies folder is moved to the TV inbox (and taken out of
+    Tdarr's movie queue) before Tdarr encodes it as a movie. Waits until ARM has stopped writing to it."""
+    if not DONE_MOV.exists():
+        return
+    for d in [x for x in DONE_MOV.iterdir() if x.is_dir()]:
+        name = re.sub(r"\s*\(\d{4}\)\s*$", "", d.name)
+        if not parse_tv_label(name):
+            continue
+        files = [f for f in d.rglob("*") if f.is_file()]
+        if not files or now() - max(f.stat().st_mtime for f in files) < 120:
+            continue
+        act = active_paths()
+        busy = [f for f in files if str(f) in act]
+        dst = DONE_TV / d.name
+        if dst.exists():
+            continue
+        forgot = _tdarr_forget([str(d)])
+        try:
+            os.rename(d, dst)
+        except OSError as e:
+            jlog("movies tv guard: move failed", d, repr(e))
+            continue
+        chown_tree(dst)
+        msg = (f"'{d.name}' was ripped into the movies folder but it's a TV disc – moved it to the TV inbox for the "
+               f"matcher ({forgot} file(s) taken out of Tdarr's movie queue)")
+        if busy:
+            msg += f"; Tdarr was mid-way through {len(busy)} – check Movies for a stray '{d.name}' folder"
+        tidy_note(msg)
+        notify("info", "📺 " + msg)
+        _W.setdefault("match_soon", []).append((now(), str(dst), d.name))     # match it now, not in 5 minutes
+
+
 def tv_shape(titles):
     """(count, typical minutes) when a disc's titles look like a run of episodes, else None."""
     eps = [t["dur"] for t in titles if 18 * 60 <= t["dur"] <= 65 * 60]
@@ -7317,6 +7375,8 @@ def watch_loop():
             match_soon_watch()
             inbox_tidy()
             drive_kick()
+            tv_type_guard()
+            movies_tv_guard()
             stuck_info_watch()
             own_subs_watch()
             playall_cut_watch()
