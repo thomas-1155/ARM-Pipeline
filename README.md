@@ -65,3 +65,11 @@ One-time compose additions (pipeline service volumes):
 `origin/main`, checks the new `server.py` compiles, resets to it, and restarts the `pipeline` container
 (or rebuilds it when the Dockerfile changed). Log: `journalctl -t pipeline-update`.
 No secrets live in this repo – they stay in `~/arm/.env` and `/mnt/scratch/pipeline-app/settings.json`.
+
+## Versioning
+
+Up to v99 the app used plain numbers. From the 100th version on it is `MAJOR.MINOR.PATCH`, starting at `1.0.0`:
+
+- **PATCH** (`1.0.1`): small fixes and tweaks
+- **MINOR** (`1.1.0`): bigger changes - new automation, a reworked check
+- **MAJOR** (`2.0.0`): big UI or feature updates

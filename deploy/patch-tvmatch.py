@@ -279,10 +279,33 @@ HANDOFF = '''        # PLAYALL-SPLIT3: don't cut here (chapter marks alone got i
 '''
 
 
+def _add_import(s, line):
+    """Add an import BELOW the '#!/usr/bin/env python3' line - that line only works as the very first line, and
+    without it the timer runs the script with the shell ('import: not found')."""
+    if s.startswith("#!"):
+        i = s.index("\n") + 1
+        return s[:i] + line + "\n" + s[i:]
+    return line + "\n" + s
+
+
+def _fix_shebang(s):
+    """Repair what older versions of this patch did: an import added above the #! line."""
+    lines = s.split("\n")
+    if lines and not lines[0].startswith("#!"):
+        sb = next((k for k, l in enumerate(lines[:6]) if l.startswith("#!")), None)
+        if sb is not None:
+            lines.insert(0, lines.pop(sb))
+            return "\n".join(lines), True
+    return s, False
+
+
 def main():
     p = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / "scripts/tvmatch.py")
     s = orig = p.read_text()
     done = []
+    s, fixed = _fix_shebang(s)
+    if fixed:
+        done.append("REPAIRED: the '#!/usr/bin/env python3' line is back at the top, so the timer runs it with Python again")
     if "def safe_move(" not in s:
         i = s.index("\ndef ")
         s = s[:i] + "\n" + HELPER + s[i + 1:]
@@ -366,7 +389,7 @@ def main():
                   '            continue\n')
         s = s.replace(old_nc, new_nc, 1)
         if "import time" not in s:
-            s = "import time\n" + s
+            s = _add_import(s, "import time")
         done.append("a play-all whose episodes were all ripped on their own goes to the trash")
     if "PLAYALL-SPLIT2" in s and "PLAYALL-SPLIT3" not in s:
         a = s.index("        y = re.search(", s.index("# PLAYALL-SPLIT2"))
@@ -382,7 +405,7 @@ def main():
     if s == orig:
         print("already patched"); return
     if "import subprocess" not in s and "subprocess" not in s.split("\ndef ")[0]:
-        s = "import subprocess\n" + s
+        s = _add_import(s, "import subprocess")
     compile(s, str(p), "exec")
     n = 4
     while p.with_name(f"{p.name}.bak{n}").exists():
