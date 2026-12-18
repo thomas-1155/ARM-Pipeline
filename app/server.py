@@ -388,21 +388,50 @@ def jobhealth_backfill():
             jobhealth_note(j)
 
 
+_models = {}
+
+
 def drive_info():
     out = []
     for d in drives():
         n = dev_name(d)
-        model = ""
-        try:
-            model = " ".join(Path(f"/sys/block/{n}/device/{k}").read_text().strip() for k in ("vendor", "model")).strip()
-        except Exception:
-            pass
-        out.append({"dev": d, "name": n, "model": model, "tray": tray_status(d)})
+        if d not in _models:
+            try:
+                _models[d] = " ".join(Path(f"/sys/block/{n}/device/{k}").read_text().strip() for k in ("vendor", "model")).strip()
+            except Exception:
+                _models[d] = ""
+        out.append({"dev": d, "name": n, "model": _models[d], "tray": tray_status(d)})
     return out
 
 
+# A busy drive (spinning up, retrying a bad disc, mid-rip) can make simply OPENING /dev/srN wait 30-40 s. Pages
+# asked every drive on every status poll, so every page hung behind a struggling drive. Now a background checker
+# per drive asks it every few seconds and pages only read the last answer - one stuck drive can't hold up the
+# other, and never holds up a page.
+_tray = {}                 # dev -> (value, when)
+_tray_threads = {}
+
+
+def _tray_sampler(dev):
+    while True:
+        v = tray_status_now(dev)
+        _tray[dev] = (v, now())
+        time.sleep(3)
+
+
 def tray_status(dev=None):
-    """0 no info, 1 no disc, 2 tray open, 3 not ready, 4 disc ok."""
+    """The drive's last known state (from the background checker): 0 no info yet, 1 no disc, 2 tray open,
+    3 not ready, 4 disc ok, -1 can't be opened. Never waits on the drive."""
+    dev = dev or DRIVE
+    if dev not in _tray_threads:
+        th = threading.Thread(target=_tray_sampler, args=(dev,), daemon=True, name=f"tray-{dev_name(dev)}")
+        _tray_threads[dev] = th
+        th.start()
+    return _tray.get(dev, (0, 0))[0]
+
+
+def tray_status_now(dev=None):
+    """Ask the drive itself, waiting for its answer (only for the background checker and explicit tray actions)."""
     try:
         fd = os.open(dev or DRIVE, os.O_RDONLY | os.O_NONBLOCK)
         try:
@@ -656,7 +685,7 @@ def drive_tray(name, action):
         if not ok:
             arm_exec(f"eject /dev/{name}", timeout=20)
         time.sleep(2)
-        return {"ok": True, "tray": tray_status(dev)}
+        return {"ok": True, "tray": tray_status_now(dev)}
     if action == "close":
         ok = False
         try:
@@ -674,7 +703,7 @@ def drive_tray(name, action):
             except Exception:
                 pass
         time.sleep(4)
-        ts = tray_status(dev)
+        ts = tray_status_now(dev)
         if ts == 2:
             return {"ok": False, "tray": ts, "msg": f"{name}'s tray didn't move – slim drives can't close themselves; push it in by hand"}
         return {"ok": True, "tray": ts}
