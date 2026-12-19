@@ -16,6 +16,9 @@ PASSWORD      = E("APP_PASSWORD", "")
 TDARR_URL     = E("TDARR_URL", "http://127.0.0.1:8265").rstrip("/")
 TDARR_KEY     = E("TDARR_API_KEY", "")
 ARM_URL       = E("ARM_URL", "http://10.10.1.77:8080").rstrip("/")
+# links you click in the app: ARM and Tdarr have no reverse proxy, so always the Ripper's own address + port
+ARM_LINK      = E("ARM_LINK", ARM_URL).rstrip("/")
+TDARR_LINK    = E("TDARR_LINK", re.sub(r":\d+$", "", ARM_LINK) + ":8265").rstrip("/")
 ARM_DB        = E("ARM_DB", "/arm/db/arm.db")
 ARM_CONTAINER = E("ARM_CONTAINER", "arm-rippers")
 ARM_LOGS      = Path(E("ARM_LOGS", "/mnt/scratch/arm/logs"))
@@ -1459,9 +1462,7 @@ def arm_clear_placeholder_labels():
 def inbox_tidy():
     """Folders ARM left in the TV inbox with no video in them (a rip that failed, a refused duplicate, or one the
     matcher already emptied): after 15 minutes they go to the trash so the inbox only lists real work."""
-    if not DONE_TV.exists():
-        return
-    for d in DONE_TV.iterdir():
+    for d in [x for root in (DONE_TV, DONE_MOV) if root.exists() for x in root.iterdir()]:   # movies folder too
         try:
             if not d.is_dir() or (d / ".hold").exists() or list_videos(d) or now() - d.stat().st_mtime < 900:
                 continue
@@ -1581,7 +1582,7 @@ def status():
     alerts = health_alerts(h) + alerts
     return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr), "redo_open": _redo_open(),
             "organiser": {"runs": organiser_runs(6), "inbox": tv_inbox()}, "alerts": alerts,
-            "tray": tray_status(), "drives": drive_info(), "drive_health": drive_health(), "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
+            "tray": tray_status(), "drives": drive_info(), "drive_health": drive_health(), "links": {"arm": ARM_LINK, "tdarr": TDARR_LINK}, "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
 
 
 # ------------------------------------------------------------------ background tasks (copies/moves)

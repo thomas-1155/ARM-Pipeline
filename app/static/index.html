@@ -825,7 +825,7 @@ function tickCountdowns(){
   });
 }
 setInterval(tickCountdowns, 1000);
-const ARM_LINK = id => `http://${location.hostname}:8080/jobdetail?job_id=${id}`;
+const ARM_LINK = id => `${(S.links||{}).arm || "http://10.10.1.77:8080"}/jobdetail?job_id=${id}`;
 async function setMF(id, val){
   try { const r = await api("/api/arm/mainfeature", {body:{job_id:id, value:val}});
         toast(`Main Feature ${val?"ON":"OFF"} for job #${id}` + (r.status && !/wait/i.test(r.status) ? `<br><span class='muted'>Job status is "${esc(r.status)}" – this only takes effect if ripping hasn't started yet.</span>`:""), 7000);
@@ -1029,7 +1029,7 @@ function tdarr(v){
       ${(T.nodes||[]).map(n=>`<div class="row"><div class="main"><div class="t">🖥 ${esc(n.name)}</div><div class="d">${n.paused?"paused – not starting new encodes":"running"}</div></div>
         <button class="btn sm ${n.paused?"primary":""}" onclick="tdPause('${esc(n.id)}', ${!n.paused})">${n.paused?"▶ Resume":"⏸ Pause"}</button></div>`).join("") || `<div class="empty">No nodes reported.</div>`}
       ${(T.health_workers||[]).length?`<div class="small muted" style="margin-top:8px">🩺 ${T.health_workers.length} health check(s) running – ${esc(base(T.health_workers[0].file))}</div>`:""}
-      <div style="margin-top:8px"><a class="small" href="http://${location.hostname}:8265" target="_blank">Open Tdarr ↗</a></div></div>`;
+      <div style="margin-top:8px"><a class="small" href="${(S.links||{}).tdarr || "http://10.10.1.77:8265"}" target="_blank">Open Tdarr ↗</a></div></div>`;
 }
 
 let UN = null;
