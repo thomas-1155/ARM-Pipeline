@@ -6051,6 +6051,21 @@ def tdarr_report(file):
             "hint": "No job report mentioning this file was found. Open Tdarr → Status → Transcode: Error/Cancelled → Report."}
 
 
+def tdarr_clear(files):
+    """✕ Clear failed transcodes: forget them in Tdarr (its error list) - the files themselves aren't touched.
+    For failures that don't matter any more (the file moved, a broken leftover). Tdarr re-adds a file that's
+    still there on its next library scan, so a real file can't be lost track of."""
+    ok, errs = 0, []
+    for f in files:
+        try:
+            tdarr("FileJSONDB", "removeOne", {"docID": f})
+            ok += 1
+        except Exception as e:
+            errs.append(f"{base_name(f)}: {e}")
+    _tdarr_cache["t"] = 0
+    return {"ok": not errs, "cleared": ok, "errors": errs}
+
+
 def tdarr_requeue(files):
     ok, errs = 0, []
     for f in files:
@@ -7935,6 +7950,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"ok": not errs, "moved": n, "errors": errs})
             if p == "/api/trash/empty":
                 return self.send_json({"ok": True, "removed": empty_trash()})
+            if p == "/api/tdarr/clear":
+                return self.send_json(tdarr_clear(b.get("files", [])))
             if p == "/api/tdarr/requeue":
                 return self.send_json(tdarr_requeue(b.get("files", [])))
             if p == "/api/tdarr/bump":

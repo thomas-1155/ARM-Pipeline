@@ -1003,7 +1003,7 @@ function tdarr(v){
       <div class="main"><div class="t">${f.bumped?`<span class="pill run" style="margin-right:6px">⤒ next up</span>`:""}${esc(t.title)} ${t.year?`<span class="muted" style="font-weight:500">(${esc(t.year)})</span>`:""}</div>
         <div class="d">${esc(t.sub||base(f.file))}${f.size_gb?` · ${f.size_gb} GB`:""}</div></div>
       <div class="acts">
-        ${act==="requeue"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdWhy(this.dataset.f)">❓ Why</button><button class="btn sm" data-f="${esc(f.file)}" onclick="tdRequeue([this.dataset.f])">↻ Retry</button>`:""}
+        ${act==="requeue"?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdWhy(this.dataset.f)">❓ Why</button><button class="btn sm" data-f="${esc(f.file)}" onclick="tdRequeue([this.dataset.f])">↻ Retry</button><button class="btn sm" data-f="${esc(f.file)}" title="Take it off this list (the file isn't touched)" onclick="tdClear([this.dataset.f])">✕ Clear</button>`:""}
         ${act==="bump"&&!f.bumped?`<button class="btn sm" data-f="${esc(f.file)}" onclick="tdBump(this.dataset.f)">⤒ Next</button>`:""}
         ${pill?`<span class="pill ${pill}">${esc(f.status)}</span>`:""}</div></div>`; };
   const workers = (T.workers||[]).map(w=>{
@@ -1020,7 +1020,7 @@ function tdarr(v){
     ${workers ? `<div class="heroes">${workers}</div>` : S.running.encode ? `<div class="heroes">${hero({label:"Encoding (HandBrake)", color:"var(--ok)", title:esc(base(S.running.encode.file)), sub:`${esc(S.running.encode.preset||"")}${S.running.encode.elapsed!=null?" · running for "+hms(S.running.encode.elapsed):""}`})}</div>`
       : `<div class="heroes">${hero({label:"Tdarr", idle:"🎞", color:"var(--dim)", title:(T.queue||[]).length?"Starting soon":"Encoder idle", sub:(T.queue||[]).length?`${T.queue.length} waiting`:"Everything's encoded"})}</div>`}
     ${(T.errors||[]).length ? `<div class="card" style="border-color:rgba(240,100,106,.45)"><h2 style="display:flex;align-items:center;color:var(--err)">Failed (${T.errors.length})
-        ${T.errors.length>1?`<button class="btn sm" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="tdRequeue(S.tdarr.errors.map(e=>e.file))">↻ Retry all</button>`:""}</h2>
+        ${T.errors.length>1?`<button class="btn sm" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="tdRequeue(S.tdarr.errors.map(e=>e.file))">↻ Retry all</button><button class="btn sm" style="margin-left:6px;text-transform:none;letter-spacing:0" onclick="tdClear(S.tdarr.errors.map(e=>e.file))">✕ Clear all</button>`:""}</h2>
         ${T.errors.map(f=>tile(f,"err","requeue")).join("")}</div>` : ""}
     <div class="card"><h2>Up next (${(T.queue||[]).length})</h2>${eta}
       ${(T.queue||[]).length ? T.queue.map(f=>tile(f,"","bump")).join("") : `<div class="empty">Queue is empty.</div>`}</div>
@@ -1088,6 +1088,10 @@ async function tdWhy(file){
       : `<div class="small">${esc(r.hint)}</div><div class="small muted" style="margin-top:6px">Searched: ${r.searched.map(esc).join(", ")}</div>`;
   } catch(e){ $("#tdw").innerHTML = `<div class="small" style="color:var(--err)">${esc(e.message)}</div>`; }
   $("#mbox").insertAdjacentHTML("beforeend", `<div style="display:flex;gap:8px;margin-top:12px"><button class="btn" data-f="${esc(file)}" onclick="tdRequeue([this.dataset.f]);closeModal()">↻ Retry</button><button class="btn" style="margin-left:auto" onclick="closeModal()">Close</button></div>`);
+}
+async function tdClear(files){
+  if (files.length > 1 && !await askConfirm(`Clear all ${files.length} failed encodes from the list?\n\nOnly the list entries go – the files aren't touched. Any file still there gets picked up again on Tdarr's next scan.`)) return;
+  try{ const r=await api("/api/tdarr/clear",{body:{files}}); toast(r.ok?`✕ Cleared ${r.cleared}`:"⚠️ "+esc(r.errors.join("; ")), 6000); poll(); }catch(e){ toast("❌ "+esc(e.message)); }
 }
 async function tdRequeue(files){ try{ const r=await api("/api/tdarr/requeue",{body:{files}}); toast(r.ok?`✅ Requeued ${r.requeued}`:"⚠️ "+esc(r.errors.join("; ")), 7000); poll(); }catch(e){ toast("❌ "+esc(e.message)); } }
 async function tdBump(file){ try{ await api("/api/tdarr/bump",{body:{file}}); toast("⤒ Moved to the front of Tdarr's queue"); await poll(); render(); }catch(e){ toast("❌ "+esc(e.message)); } }
