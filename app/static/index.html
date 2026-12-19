@@ -314,13 +314,13 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
         </div>
       </div>
       <div class="card">
-        <button class="btn primary" style="width:100%" id="assignBtn" disabled onclick="assign()">Pick an episode</button>
-        <button class="btn" style="width:100%;margin-top:8px;display:none" id="fxOkBtn" onclick="fxItsRight()">✔ The label is right</button>
-        <button class="btn danger" style="width:100%;margin-top:8px;display:none" id="fxDelBtn" onclick="fxDelete()">🗑 Delete this episode (bad rip)</button>
+        <button class="btn" style="width:100%;display:none" id="fxOkBtn" onclick="fxItsRight()">✔ The label is right</button>
+        <button class="btn primary" style="width:100%;margin-top:8px" id="assignBtn" disabled onclick="assign()">Pick an episode</button>
         <div style="display:flex;gap:8px;margin-top:8px" id="fxRetryRow">
           <button class="btn" style="flex:1" onclick="retryMatcher()">Re-run matcher on this folder</button>
         </div>
         <button class="btn" id="fxExtraBtn" style="width:100%;margin-top:8px" onclick="extraDialog(FX.file, {kind:'tv', title:FX.showName||$('#fx-show').value, year:$('#fx-year').value, season:+$('#fx-season').value, cat:'extras'}, closeFixer)">🎁 Not an episode (commentary, bonus…) – save as an extra</button>
+        <button class="btn danger" style="width:100%;margin-top:8px;display:none" id="fxDelBtn" onclick="fxDelete()">🗑 Delete this episode (bad rip)</button>
         <div class="small muted" style="margin-top:8px" id="fxNote">Assigning renames the file and hands it to Tdarr's TV queue. Re-running moves the whole folder back to the organiser inbox.</div>
       </div>
     </div>
@@ -352,8 +352,8 @@ function toast(msg, ms=4500){ const t=document.createElement("div"); t.className
 const SECTIONS = [
   {k:"home", icon:"🏠", label:"Home", subs:[["overview","Today"],["history","History"]]},
   {k:"discs", icon:"💿", label:"Discs", subs:[["arm","Drive"],["redo","Redo list"]]},
-  {k:"processing", icon:"⚙️", label:"Processing", subs:[["organiser","TV matching"],["tdarr","Encoding"],["extras","Extras"]]},
-  {k:"library", icon:"📚", label:"Library", subs:[["shows","Shows"],["unmatched","Unmatched"],["cleanup","Cleanup"],["files","Files"]]},
+  {k:"processing", icon:"⚙️", label:"Processing", subs:[["organiser","TV matching"],["unmatched","Unmatched"],["extras","Extras"],["tdarr","Encoding"]]},
+  {k:"library", icon:"📚", label:"Library", subs:[["shows","Shows"],["cleanup","Cleanup"],["files","Files"]]},
   {k:"system", icon:"🛠", label:"System", subs:[["settings","Settings"],["logs","Logs"]]},
 ];
 const PAGES = {
@@ -529,9 +529,9 @@ function overview(v){
       return hero({kind:"arm", label:"Disc in – waiting for you", color:"var(--warn)", poster:pst, backdrop:bd,
         title: `${esc(job.title)} ${job.year?`<span class="yr">${esc(job.year)}</span>`:""}`,
         sub: `<div class="countdown" data-until="${job.wait_until}"><b class="cd-num">${hms(Math.max(0, job.wait_until - Date.now()/1000))}</b> until ripping starts<div class="bar"><i class="cd-bar" style="background:var(--warn)"></i></div></div>`,
-        meta, actions: `<button class="btn sm primary" onclick="startNow(${job.job_id})">▶ Start now</button>
+        meta, actions: `<button class="btn sm" onclick="go('arm')">Details</button>
           ${!job.extras && job.video_type!=="series" ? `<button class="btn sm" onclick="xArm(${job.job_id}, '${esc(String(job.title||"").replace(/'/g,""))}')">🎞 Extras</button>` : ""}
-          <button class="btn sm" onclick="go('arm')">Details</button>` + (job.precheck?.wrong ? `<div class="small" style="color:var(--err);width:100%;margin-top:4px">⚠️ ARM would rip the wrong title (${hms(job.precheck.arm_pick.dur)}) – TMDb says ${job.precheck.runtime} min. Use Extras.</div>` : "")});
+          <button class="btn sm primary" onclick="startNow(${job.job_id})">▶ Start now</button>` + (job.precheck?.wrong ? `<div class="small" style="color:var(--err);width:100%;margin-top:4px">⚠️ ARM would rip the wrong title (${hms(job.precheck.arm_pick.dur)}) – TMDb says ${job.precheck.runtime} min. Use Extras.</div>` : "")});
     }
     return hero({kind:"arm", label: rip ? "Ripping · whole disc" : esc(job.status||"working"), poster:pst, backdrop:bd,
       title: `${esc(job.title)} ${job.year?`<span class="yr">${esc(job.year)}</span>`:""}`,
@@ -765,9 +765,9 @@ function arm(v){
               </div>` : ""}
             ${j.active ? `
               <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-                ${st.includes("wait") ? `<button class="btn sm primary" onclick="startNow(${j.job_id})">▶ Start rip now</button>` : ""}
                 <button class="btn sm" onclick="editTitle(${j.job_id})">✏️ Edit title</button>
                 ${st.includes("wait") && !j.extras && j.video_type!=="series" ? `<button class="btn sm" onclick="xArm(${j.job_id}, '${esc(String(j.title||"").replace(/'/g,""))}')">🎞 Extras mode</button>` : ""}
+                ${st.includes("wait") ? `<button class="btn sm primary" onclick="startNow(${j.job_id})">▶ Start rip now</button>` : ""}
                 <button class="btn sm danger" onclick="abandonJob(${j.job_id}, '${esc(String(j.title||"").replace(/'/g,""))}')">✖ Abandon</button>
                 <a class="btn sm" href="${esc(ARM_LINK(j.job_id))}" target="_blank" style="text-decoration:none">Open in ARM ↗</a>
               </div>
@@ -949,8 +949,8 @@ function organiser(v){
         <div class="d">${i.files} file(s) · ${gb(i.size)} · <span class="mono">${esc(i.name)}</span></div>${why}</div>
       <div class="acts">${state}${i.nosubs?`<button class="btn sm" onclick="retryInbox('${encodeURIComponent(i.path)}')">Retry now</button>`:""}
         ${i.held ? `<button class="btn sm primary" data-p="${esc(i.path)}" onclick="orgHold(this.dataset.p, false)">▶ Let the matcher do the rest</button>`
-          : (run && base(run.folder)===i.name) ? "" : `<button class="btn sm" data-p="${esc(i.path)}" onclick="orgHold(this.dataset.p, true)">⏸ Hold</button>
-            <button class="btn sm primary" data-p="${esc(i.path)}" onclick="orgRunOne(this.dataset.p)" ${run?"disabled title='the matcher is busy with another disc'":""}>▶ Match now</button>`}</div></div>
+          : (run && base(run.folder)===i.name) ? "" : `<button class="btn sm primary" data-p="${esc(i.path)}" onclick="orgRunOne(this.dataset.p)" ${run?"disabled title='the matcher is busy with another disc'":""}>▶ Match now</button>
+            <button class="btn sm" data-p="${esc(i.path)}" onclick="orgHold(this.dataset.p, true)">⏸ Hold</button>`}</div></div>
       ${i.held ? `<div style="margin:-4px 0 10px 56px">${(i.videos||[]).map(x=>`<div class="row"><span class="fb-ic">🎞</span>
           <div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${x.duration?hms(x.duration):""} · ${gb(x.size)}${x.duration>5400?" · probably the play-all":""}</div></div>
           <button class="btn sm" data-p="${esc(x.path)}" onclick="playIn(this.dataset.p)">▶</button>
@@ -1057,18 +1057,18 @@ async function unmatched(v){
         ${f.cut.skipped.length ? `<span class="muted">${f.cut.skipped.map(esc).join("; ")}</span>` : ""}</div>` : ""}
       ${f.files.map((x,xi)=>`<div class="row"><span class="fb-ic">🎞</span><div class="main"><div class="t">${esc(base(x.path))}</div><div class="d">${x.duration?hms(x.duration)+" · ":""}${gb(x.size)} · ${ago(x.mtime)}${x.duration>=4800?(f.season_complete ? ` · <span style="color:var(--ok)">play-all – every episode of this season is already in your library, safe to delete</span>` : ` · <span style="color:var(--warn)">very long – a play-all (several episodes in one)</span>`):x.duration>=2100?` · <span style="color:var(--warn)">long – maybe a two-part episode</span>`:""}</div></div>
         ${(S?.tasks||[]).some(k=>k.state==="running" && k.label.startsWith(base(x.path))) ? `<span class="pill run">moving…</span>` : `
+          <button class="btn sm primary" onclick="openFixer(${fi},${xi})">Name it</button>
           ${x.duration>=4800 ? (f.season_complete ? "" : `<button class="btn sm" onclick="splitPlayall(${fi},${xi})" title="Cuts out only the episodes you don't have, only where the dialogue proves the cut">✂ ${f.cut?"Cut again":"Cut out missing episodes"}</button>`)
             : x.duration>=2100 ? `<button class="btn sm" onclick="splitTwoParter(${fi},${xi})">✂ Two-parter</button>` : ""}
           <button class="btn sm" onclick="extraDialog(UN.folders[${fi}].files[${xi}].path, {kind:'tv', title:UN.folders[${fi}].guess.show, year:UN.folders[${fi}].guess.year, season:UN.folders[${fi}].guess.season})">🎁 Extra</button>
-          <button class="btn sm danger" onclick="fbTrashPaths([UN.folders[${fi}].files[${xi}].path], ()=>unmatched($('#view')))">🗑</button>
-          <button class="btn sm primary" onclick="openFixer(${fi},${xi})">Name it</button>`}</div>`).join("")}
+          <button class="btn sm danger" onclick="fbTrashPaths([UN.folders[${fi}].files[${xi}].path], ()=>unmatched($('#view')))">🗑</button>`}</div>`).join("")}
     </div>`).join("") : `<div class="card"><div class="empty">🎉 Nothing unmatched. Everything the organiser saw was identified.</div></div>`;
 }
 
 let logWhich = "organiser", logFile = null;
 async function logs(v){
   v.innerHTML = `<div class="card"><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      ${["organiser","matcher","arm","app"].map(w=>`<button class="btn sm ${w===logWhich?"primary":""}" onclick="logWhich='${w}';logFile=null;logs($('#view'))">${{organiser:"TV organiser",matcher:"Matcher output",arm:"ARM",app:"This app"}[w]}</button>`).join("")}
+      ${["arm","organiser","matcher","app"].map(w=>`<button class="btn sm ${w===logWhich?"primary":""}" onclick="logWhich='${w}';logFile=null;logs($('#view'))">${{organiser:"TV organiser",matcher:"Matcher output",arm:"ARM",app:"This app"}[w]}</button>`).join("")}
       <span id="logsel" style="flex:1;min-width:160px"></span>
       <button class="btn sm" onclick="logs($('#view'))">↻</button></div></div>
     <pre class="log" id="logpre"><span class="spin"></span></pre>`;
@@ -1198,8 +1198,8 @@ async function extras(v){
             </div>
           </div>`).join("")}
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-          <button class="btn primary" onclick="xApprove(${x.job_id})">✅ Approve & move</button>
           <button class="btn sm" onclick="xRescan(${x.job_id})">↻ Look up again</button>
+          <button class="btn primary" onclick="xApprove(${x.job_id})">✅ Approve & move</button>
           <button class="btn sm danger" style="margin-left:auto" onclick="xDiscard(${x.job_id})">Discard all</button></div>
         <div class="small muted" style="margin-top:6px">Extras go to <span class="mono">Movies/${esc(d.owned?.folder || x.title+" ("+x.year+")")}/&lt;type&gt;/</span> encoded to HEVC on the Ripper first, so only the finished MKVs land on the NAS. “Main feature” goes to Tdarr as usual. Skipped files go to a trash folder for ${esc(window.SET?.trash_days ?? 7)} days.</div>` : ""}
     </div>`;
@@ -1262,10 +1262,10 @@ async function files(v, keep){
       <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
         ${e.video ? `<button class="btn sm primary" onclick="fbPlay(FB.open)">▶ Play</button>` : ""}
         ${e.working ? `<span class="pill run">in use</span>` : `${e.busy ? `<span class="pill">waiting in Tdarr</span>` : ""}
-          <button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>
-          <button class="btn sm" onclick="moveDialog([FB.open])">📦 Move</button>
           ${e.video && FB.root!=="trash" ? `<button class="btn sm" onclick="fbEpisode(FB.open)">📺 Name as episode</button>
             <button class="btn sm" onclick="extraDialog(FB.open, fbGuess(FB.open))">🎁 Make it an extra</button>` : ""}
+          <button class="btn sm" onclick="fbRename(FB.open)">✏️ Rename</button>
+          <button class="btn sm" onclick="moveDialog([FB.open])">📦 Move</button>
           <button class="btn sm danger" onclick="fbTrash([FB.open])">🗑 ${FB.root==="trash"?"Delete for good":"Delete"}</button>`}</div></div>`;
   };
   v.innerHTML = `
@@ -1296,9 +1296,9 @@ async function files(v, keep){
           ${e.dir?`<span class="muted">›</span>`:""}</div>`).join("") : `<div class="empty">Nothing here.</div>`}
     </div>
     ${FB.sel.size ? `<div class="fb-bar"><span>${FB.sel.size} selected · ${gb(selSize)}</span>
-      <button class="btn sm" onclick="FB.sel.clear(); files($('#view'), true)">Clear</button>
       <button class="btn sm" onclick="moveDialog([...FB.sel])">📦 Move</button>
-      <button class="btn sm danger" onclick="fbTrash([...FB.sel])">🗑 ${FB.root==="trash"?"Delete for good":"Delete"}</button></div>` : ""}
+      <button class="btn sm danger" onclick="fbTrash([...FB.sel])">🗑 ${FB.root==="trash"?"Delete for good":"Delete"}</button>
+      <button class="btn sm" onclick="FB.sel.clear(); files($('#view'), true)">Clear</button></div>` : ""}
     <div class="small muted" style="margin:4px 2px 70px">Only the Ripper's own SSD is shown here – the NAS just holds finished encodes. Deleted items go to <b>Trash</b> for ${esc(window.SET?.trash_days ?? 7)} days (open Trash and move them back to restore) and are listed in Cleanup → Deletion record. Anything being ripped or encoded right now can't be touched; files only waiting in Tdarr's queue can – Tdarr is told. Moving into <b>TV for Tdarr</b> hands a file straight to Tdarr.</div>`;
 }
 function fbGo(root, path){ FB.root=root; FB.path=path; FB.sel.clear(); FB.open=null; FB.filter=""; files($("#view")); window.scrollTo(0,0); }
@@ -1484,8 +1484,8 @@ async function moveLoad(){
       ${MV.dirs.length ? MV.dirs.map((e,i)=>`<div class="row fb-row" onclick="MV.path=(MV.data.path?MV.data.path+'/':'')+MV.dirs[${i}].name;moveLoad()"><span class="fb-ic">📁</span><div class="main"><div class="t">${esc(e.name)}</div></div><span class="muted">›</span></div>`).join("")
         : `<div class="empty">No folders inside – you can move here, or make one.</div>`}</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button class="btn primary" onclick="moveDo()">Move here</button>
       <button class="btn" onclick="moveMkdir()">📁 New folder here</button>
+      <button class="btn primary" onclick="moveDo()">Move here</button>
       <button class="btn" style="margin-left:auto" onclick="closeModal()">Cancel</button></div>`);
 }
 async function moveMkdir(){
@@ -1627,7 +1627,7 @@ async function shows(v, force){
   if (tab!=="shows") return;
   clearTimeout(VRT); if (VR.running) VRT = setTimeout(()=>{ if (tab==="shows") shows($("#view")); }, 8000);
   const vtask = (S?.tasks||[]).find(t=>t.id===VR.task);
-  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" onclick="tpScan()">🧩 Two-parters</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
+  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="tpScan()">🧩 Two-parters</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
   const vOf = x => VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || [];
   const verdictMap = x => { const m = {}; vOf(x).forEach(r=>String(r.episode).split("-").forEach(e=>m[`${r.season}|${+e}`]=r)); return m; };
   const wrong = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="wrong").map(r=>({...r, show:x})));
@@ -1685,9 +1685,10 @@ async function shows(v, force){
               const r = vm[`${se.season}|${n}`], isX = (se.extra||[]).some(e=>e.episode===n), vc = isX ? " xtra" : r ? (r.verdict==="wrong"?" bad":r.verdict==="ok"?" chk":"") : "";
               const click = c==="lib" && se.paths?.[n] ? ` style="cursor:pointer" onclick="reviewEp(this.dataset.p)" data-p="${esc(se.paths[n])}"` : "";
               return `<span class="epc ${c}${vc}"${click} title="E${n}: ${isX?"doesn't exist – season has "+se.total+" episodes · ":""}${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
-        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm primary" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="fixDialog(this.dataset.show)">💡 Suggested fixes</button><button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="resortShow(this.dataset.show)">🔀 Re-sort from scratch</button>
-          <button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button>
-          <button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="tpScan(this.dataset.show)">🧩 Look for two-parters</button></div>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button>
+          <button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="tpScan(this.dataset.show)">🧩 Look for two-parters</button>
+          <button class="btn sm primary" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="fixDialog(this.dataset.show)">💡 Suggested fixes</button>
+          <button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="resortShow(this.dataset.show)">🔀 Re-sort from scratch</button></div>
         ${x.not_started.length ? `<div class="small muted" style="margin-top:8px">Not ripped yet: season${x.not_started.length>1?"s":""} ${x.not_started.join(", ")}</div>` : ""}
         ${(x.unreadable||[]).length ? `<details style="margin-top:8px"><summary class="small" style="color:var(--warn)">${x.unreadable.length} video file(s) without an SxxEyy in the name – not counted, so they can show up as “missing”</summary>
           <div class="small mono muted" style="margin-top:4px">${x.unreadable.map(esc).join("<br>")}</div></details>` : ""}
@@ -1702,10 +1703,10 @@ async function shows(v, force){
         const ks = Object.keys(per); return ks.length>1 ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">${ks.map(k=>`<button class="btn sm" data-s="${esc(k)}" onclick="fixAllWrong(${per[k]}, this.dataset.s)">✨ Fix all ${per[k]} in ${esc(k)}</button>`).join("")}</div>` : ""; })()}
       ${wrong.map((r,i)=>`<div class="tile">${thumb({title:r.show.name, year:r.show.year, kind:"tv"})}
         <div class="main"><div class="t" style="white-space:normal">${esc(base(r.path))}</div><div class="d">${esc(r.detail)}</div></div>
-        <div class="acts"><button class="btn sm danger" data-p="${esc(r.path)}" onclick="delEpisode(this.dataset.p, ()=>shows($('#view'), true))">🗑</button>
+        <div class="acts"><button class="btn sm" onclick="reviewWrong(${i})">🔍 Review</button>
           <button class="btn sm" onclick="verifyOk(${i})">It's right</button>
-          <button class="btn sm" onclick="reviewWrong(${i})">🔍 Review</button>
-          <button class="btn sm primary" onclick="verifyFix(${i})">Make it ${r.best_season!==r.season?`S${String(r.best_season).padStart(2,"0")}`:""}E${String(r.best).padStart(2,"0")}</button></div></div>`).join("")}
+          <button class="btn sm primary" onclick="verifyFix(${i})">Make it ${r.best_season!==r.season?`S${String(r.best_season).padStart(2,"0")}`:""}E${String(r.best).padStart(2,"0")}</button>
+          <button class="btn sm danger" data-p="${esc(r.path)}" onclick="delEpisode(this.dataset.p, ()=>shows($('#view'), true))">🗑</button></div></div>`).join("")}
       ${(()=>{ const by = {}; wrong.filter(r=>r.best_season===r.season).forEach(r=>{ const d = r.path.split("/").slice(0,-1).join("/"); (by[d] ||= []).push(r); });
         return Object.entries(by).filter(([d,rs])=>rs.length>1).map(([d,rs])=>`<button class="btn primary" style="width:100%;margin-top:10px" data-d="${esc(d)}" onclick="verifyFixSeason(this.dataset.d, ${rs.length})">✨ Fix all ${rs.length} in ${esc(d.split("/").slice(-2).join(" – "))} at once</button>`).join(""); })()}
       <div class="small muted" style="margin-top:6px">When episodes are shuffled in a loop (15→16, 16→17, 17→15), use <b>Fix all</b> – it renames them together so every one lands right.
@@ -1715,8 +1716,8 @@ async function shows(v, force){
     ${(()=>{ const un = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="unsure"));
       return un.length ? `<details class="card"><summary class="small" style="color:var(--warn)">⚠ ${un.length} episode(s) the check couldn't decide – review them yourself</summary>
         ${un.slice(0,150).map(r=>`<div class="row"><div class="main"><div class="t">${esc(base(r.path))}</div><div class="d">${esc(r.detail)}</div></div>
-          <button class="btn sm danger" data-p="${esc(r.path)}" onclick="delEpisode(this.dataset.p, ()=>shows($('#view'), true))">🗑</button>
-          <button class="btn sm" data-p="${esc(r.path)}" onclick="reviewEp(this.dataset.p)">🔍 Review</button></div>`).join("")}</details>` : ""; })()}
+          <button class="btn sm" data-p="${esc(r.path)}" onclick="reviewEp(this.dataset.p)">🔍 Review</button>
+          <button class="btn sm danger" data-p="${esc(r.path)}" onclick="delEpisode(this.dataset.p, ()=>shows($('#view'), true))">🗑</button></div>`).join("")}</details>` : ""; })()}
     <div class="legend"><span><i class="epc lib">1</i> in Jellyfin</span><span><i class="epc lib chk">2</i> confirmed right</span><span><i class="epc bad">3</i> sounds like another episode</span><span><i class="epc pipe">4</i> on its way</span><span><i class="epc xtra">25</i> doesn't exist (season is shorter)</span><span><i class="epc miss">5</i> missing</span></div>
     <input type="text" placeholder="Filter shows…" value="${esc(SHF)}" oninput="SHF=this.value;shows($('#view'))" style="margin-bottom:12px">
     ${list.length ? `<div class="shows">${list.map(card).join("")}</div>` : `<div class="card"><div class="empty">${SH.length?"No show matches.":"No TV shows in the library yet."}</div></div>`}
@@ -1922,17 +1923,6 @@ async function settingsView(v){
   const txt = (k, label, ph="", secret=false) => `<div style="margin:8px 0"><label class="f">${label}${secret&&s[k+"_set"]?" <span class='pill ok'>saved</span>":""}</label>
       <input type="${secret?"password":"text"}" data-k="${k}" value="${esc(secret?"":s[k])}" placeholder="${esc(secret&&s[k+"_set"]?s[k]+" (leave blank to keep)":ph)}" autocomplete="off"></div>`;
   v.innerHTML = `
-    <div class="card"><h2>Notifications (Telegram)</h2>
-      <div class="small muted">The app is the only thing that messages you. Errors always come through; everything else is optional.</div>
-      ${tog("notify_errors","Problems","Rip/encode failures, episodes needing you, low disk, hot CPU, failed backups")}
-      ${tog("notify_ready","Ready to watch","One message per movie or TV season once it's all in Jellyfin")}
-      ${tog("notify_rip_done","Rip finished","When a disc is done and can come out")}
-      ${tog("notify_duplicate","“You already have this” when a disc goes in")}
-      ${tog("notify_info","Chatty extras","Auto Main Feature switches and other small news")}
-      ${tog("daily_digest","Daily summary")}
-      ${num("daily_digest_hour","Send the summary at","h","24-hour clock, e.g. 21 = 9 pm")}
-      <button class="btn sm" onclick="testDigest()">Send a summary now</button>
-    </div>
     <div class="card"><h2>ARM automation</h2>
       ${tog("auto_mainfeature_off","Auto Main Feature OFF for TV discs","During ARM's wait, a disc identified as a series gets Main Feature switched off")}
       ${tog("match_when_ripped","Match TV discs as soon as they finish ripping","Starts the matcher on a disc the moment ARM finishes it (e.g. disc 1 while disc 2 rips) instead of waiting for the next 5-minute run")}
@@ -1953,12 +1943,23 @@ async function settingsView(v){
       ${num("tidy_min_age_min","Only after a folder is untouched for","min")}
       ${num("trash_days","Delete trash after","days")}
     </div>
-    <div class="card"><h2>Alerts</h2>
-      ${num("disk_scratch_warn_gb","Warn when scratch SSD free space is below","GB")}
-      ${num("disk_nas_warn_pct","Warn when the NAS is fuller than","%")}
-      ${tog("notify_disk","Telegram me about disk space")}
-      ${num("cpu_temp_warn_c","Warn when the CPU is hotter than","°C")}
-      ${tog("notify_temp","Telegram me about CPU temperature")}
+    <div class="card"><h2>Jellyfin</h2>
+      ${txt("jellyfin_url","Server URL (from the Ripper)","http://10.10.1.8:8096")}
+      ${txt("jellyfin_public_url","Public URL for links (optional)","https://jelly.example.com")}
+      ${txt("jellyfin_api_key","API key (Jellyfin → Dashboard → API Keys)","",true)}
+      ${tog("jellyfin_auto_scan","Scan the library automatically when new encodes land")}
+      <div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm" onclick="testJf()">Test connection</button><button class="btn sm" onclick="jfScan()">Scan library now</button></div>
+    </div>
+    <div class="card"><h2>Notifications (Telegram)</h2>
+      <div class="small muted">The app is the only thing that messages you. Errors always come through; everything else is optional.</div>
+      ${tog("notify_errors","Problems","Rip/encode failures, episodes needing you, low disk, hot CPU, failed backups")}
+      ${tog("notify_ready","Ready to watch","One message per movie or TV season once it's all in Jellyfin")}
+      ${tog("notify_rip_done","Rip finished","When a disc is done and can come out")}
+      ${tog("notify_duplicate","“You already have this” when a disc goes in")}
+      ${tog("notify_info","Chatty extras","Auto Main Feature switches and other small news")}
+      ${tog("daily_digest","Daily summary")}
+      ${num("daily_digest_hour","Send the summary at","h","24-hour clock, e.g. 21 = 9 pm")}
+      <button class="btn sm" onclick="testDigest()">Send a summary now</button>
     </div>
     <div class="card"><h2>Telegram</h2>
       <div class="small muted">Use the same bot as your other Ripper messages.</div>
@@ -1966,12 +1967,12 @@ async function settingsView(v){
       ${txt("telegram_chat","Chat ID","987654321")}
       <button class="btn sm" onclick="testTg()">Send test message</button>
     </div>
-    <div class="card"><h2>Jellyfin</h2>
-      ${txt("jellyfin_url","Server URL (from the Ripper)","http://10.10.1.8:8096")}
-      ${txt("jellyfin_public_url","Public URL for links (optional)","https://jelly.example.com")}
-      ${txt("jellyfin_api_key","API key (Jellyfin → Dashboard → API Keys)","",true)}
-      ${tog("jellyfin_auto_scan","Scan the library automatically when new encodes land")}
-      <div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm" onclick="testJf()">Test connection</button><button class="btn sm" onclick="jfScan()">Scan library now</button></div>
+    <div class="card"><h2>Alerts</h2>
+      ${num("disk_scratch_warn_gb","Warn when scratch SSD free space is below","GB")}
+      ${num("disk_nas_warn_pct","Warn when the NAS is fuller than","%")}
+      ${tog("notify_disk","Telegram me about disk space")}
+      ${num("cpu_temp_warn_c","Warn when the CPU is hotter than","°C")}
+      ${tog("notify_temp","Telegram me about CPU temperature")}
     </div>
     <div class="card"><h2>Config backup</h2>
       ${tog("backup_enabled","Back up the Ripper's setup every night","Compose file, .env, scripts, ARM/Tdarr/matcher configs, HandBrake presets, ARM database, this app's settings + history – kept on the Ripper")}

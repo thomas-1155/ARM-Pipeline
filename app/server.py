@@ -48,12 +48,12 @@ STATIC     = Path(__file__).parent / "static"
 
 STAGES = [
     ("rip",        "Ripping (ARM raw)",           RAW),
+    ("unident",    "ARM unidentified",            UNIDENT),
     ("movies",     "Movies waiting for Tdarr",    DONE_MOV),
     ("tvinbox",    "TV waiting for organiser",    DONE_TV),
-    ("unident",    "ARM unidentified",            UNIDENT),
     ("work",       "Organiser matching now",      WORK),
-    ("ready",      "TV waiting for Tdarr",        READY),
     ("unmatched",  "Unmatched (needs you)",       UNMATCHED),
+    ("ready",      "TV waiting for Tdarr",        READY),
 ]
 VIDEO_EXT = (".mkv", ".mp4", ".m4v", ".avi", ".ts")
 
@@ -3227,11 +3227,11 @@ def empty_trash(older_than_days=None):
 
 
 # ------------------------------------------------------------------ file browser
-FILE_ROOTS = {  # key: (label, path, note) - Ripper SSD only; the NAS holds finished encodes and is left alone
-    "ssd": ("Finished rips", SCRATCH_MEDIA / "completed", "Ripper SSD · movies, TV, unidentified"),
-    "tvready": ("TV for Tdarr", READY, "Ripper SSD · matched episodes"),
-    "unmatched": ("Unmatched", UNMATCHED, "Ripper SSD · episodes that need you"),
+FILE_ROOTS = {  # key: (label, path, note) - in the order files pass through them; Ripper SSD only; the NAS holds finished encodes and is left alone
     "raw": ("Raw rips", RAW, "Ripper SSD · ARM's folder while a disc rips"),
+    "ssd": ("Finished rips", SCRATCH_MEDIA / "completed", "Ripper SSD · movies, TV, unidentified"),
+    "unmatched": ("Unmatched", UNMATCHED, "Ripper SSD · episodes that need you"),
+    "tvready": ("TV for Tdarr", READY, "Ripper SSD · matched episodes"),
     "skipped": ("Already had", SKIPPED_TV, "Ripper SSD · re-ripped episodes Jellyfin already had – auto-deleted"),
     "trash": ("Trash", SCRATCH_MEDIA / TRASH_NAME, "Ripper SSD · deleted items, kept a few days"),
 }
