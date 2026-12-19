@@ -1041,9 +1041,12 @@ async function unmatched(v){
     <div class="card"><div class="tile" style="padding-top:0">${thumb({title:f.guess.show, year:f.guess.year, kind:"tv"})}
       <div class="main"><div class="t" style="font-size:16px">${esc(f.guess.show)} ${f.guess.year?`<span class="muted" style="font-weight:500">(${esc(f.guess.year)})</span>`:""}</div>
         <div class="d">season ${f.guess.season} · ${f.files.length} title(s) · <span class="mono">${esc(f.name)}</span></div></div></div>
+      ${f.playall ? (f.playall.needs_you
+        ? `<div class="alert error" style="cursor:default;margin:8px 0">⚠ <b>Needs you:</b> ${esc(f.playall.why)}. The missing episode may be inside this play-all – cut it out below or check it with 🔍.</div>`
+        : `<div class="small muted" style="margin:6px 0">⏳ Not flagged yet – ${esc(f.playall.why)}.</div>`) : ""}
       ${f.keep && !f.cut ? `<div class="alert info" style="margin:8px 0">📼 <b>Play-all – kept here until season ${f.keep.season} is complete in your library</b>, in case you need to cut an episode out of it.<br>
         ${f.keep.missing.length ? `Still not in the library: E${f.keep.missing.map(n=>String(n).padStart(2,"0")).join(", E")}` : "Every episode is in the library"}${f.keep.wrong.length ? ` · flagged as mislabelled: E${f.keep.wrong.join(", E")}` : ""}.
-        ${!f.keep.missing.length && !f.keep.wrong.length ? " It goes to the trash at the next hourly check." : " Once they're all in (and none flagged), it goes to the trash – restorable there for a while."}</div>` : ""}
+        ${!f.keep.missing.length && !f.keep.wrong.length ? " It goes to the trash at the next check (every 10 minutes)." : " Once they're all in (and none flagged), it goes to the trash – restorable there for a while."}</div>` : ""}
       ${f.cut && f.keep ? `<div class="small muted" style="margin:-2px 0 8px">Kept until season ${f.keep.season} is complete${f.keep.missing.length ? ` – still missing E${f.keep.missing.map(n=>String(n).padStart(2,"0")).join(", E")}` : ""}.</div>` : ""}
       ${f.cut_queued ? `<div class="alert info" style="margin:8px 0">📼 Play-all – the app will listen through it and cut out the episodes you don't have (only where it can prove the cut). It stays here afterwards.</div>` : ""}
       ${f.cut ? `<div class="alert info" style="margin:8px 0">📼 <b>Play-all – kept here so you can cut episodes from it yourself.</b><br>
@@ -1620,10 +1623,11 @@ async function shows(v, force){
   }
   try { VR = await api("/api/verify"); } catch(e){}
   try { CH = await api("/api/changes"); } catch(e){}
+  try { TP = await api("/api/twoparts"); } catch(e){}
   if (tab!=="shows") return;
   clearTimeout(VRT); if (VR.running) VRT = setTimeout(()=>{ if (tab==="shows") shows($("#view")); }, 8000);
   const vtask = (S?.tasks||[]).find(t=>t.id===VR.task);
-  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
+  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" onclick="tpScan()">🧩 Two-parters</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
   const vOf = x => VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || [];
   const verdictMap = x => { const m = {}; vOf(x).forEach(r=>String(r.episode).split("-").forEach(e=>m[`${r.season}|${+e}`]=r)); return m; };
   const wrong = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="wrong").map(r=>({...r, show:x})));
@@ -1682,7 +1686,8 @@ async function shows(v, force){
               const click = c==="lib" && se.paths?.[n] ? ` style="cursor:pointer" onclick="reviewEp(this.dataset.p)" data-p="${esc(se.paths[n])}"` : "";
               return `<span class="epc ${c}${vc}"${click} title="E${n}: ${isX?"doesn't exist – season has "+se.total+" episodes · ":""}${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
         <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm primary" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="fixDialog(this.dataset.show)">💡 Suggested fixes</button><button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="resortShow(this.dataset.show)">🔀 Re-sort from scratch</button>
-          <button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button></div>
+          <button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button>
+          <button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="tpScan(this.dataset.show)">🧩 Look for two-parters</button></div>
         ${x.not_started.length ? `<div class="small muted" style="margin-top:8px">Not ripped yet: season${x.not_started.length>1?"s":""} ${x.not_started.join(", ")}</div>` : ""}
         ${(x.unreadable||[]).length ? `<details style="margin-top:8px"><summary class="small" style="color:var(--warn)">${x.unreadable.length} video file(s) without an SxxEyy in the name – not counted, so they can show up as “missing”</summary>
           <div class="small mono muted" style="margin-top:4px">${x.unreadable.map(esc).join("<br>")}</div></details>` : ""}
@@ -1690,6 +1695,7 @@ async function shows(v, force){
   v.innerHTML = `
     ${VR.running ? `<div class="alert info" style="cursor:default">🔎 <b>Checking episodes…</b> ${esc(vtask?.msg||"starting – the first run downloads the speech model (~150 MB)")}
         <div class="bar"><i style="width:${vtask?.progress||0}%"></i></div><div class="small muted" style="margin-top:4px">Listens to three 30-second bits of each episode and compares them with every episode's subtitles. Roughly 15–30 s per episode.</div></div>` : ""}
+    ${tpHtml()}
     ${wrong.length ? `<div class="card" style="border-color:rgba(240,100,106,.45)"><h2 style="color:var(--err);display:flex;align-items:center;gap:10px;flex-wrap:wrap">Probably mislabelled (${wrong.length})
         <button class="btn sm primary" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="fixAllWrong(${wrong.length})">✨ Fix all ${wrong.length}</button></h2>
       ${(()=>{ const per = {}; wrong.forEach(r=>{ const k = r.show.year?`${r.show.name} (${r.show.year})`:r.show.name; per[k]=(per[k]||0)+1; });
@@ -1787,6 +1793,50 @@ async function verifyFix(i){
   if (!await askConfirm(cross ? `Move ${base(r.path)} to Season ${r.best_season} as ${to}?` : `Rename ${base(r.path)} to ${to}?\n\nIf ${to} already exists, the two files swap names.`)) return;
   try { const x = await api("/api/verify/fix",{body:{path:r.path, episode:r.best, season:r.best_season}}); toast(`✅ Now ${esc(base(x.path))}` + (x.swapped?`<br><span class="muted">swapped with ${esc(x.swapped)}</span>`:"")+`<br><span class="muted">Jellyfin rescans shortly.</span>`, 8000); shows($("#view"), true); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
+// ---- two-parters TMDb counts as one episode (e.g. Parks and Rec S06 'London' ripped as two halves)
+let TP = [];
+const mm = s => `${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,"0")}`;
+const eN = n => "E"+String(n).padStart(2,"0");
+function tpHtml(){
+  if (!TP.length) return "";
+  return `<div class="card" style="border-color:rgba(201,166,255,.5)"><h2 style="color:#c9a6ff">🧩 Two-part episodes split in two (${TP.length})</h2>
+    <div class="small muted" style="margin-bottom:8px">TMDb counts these as one double-length episode, so the season has an extra file and the numbering after it is off by one. Join puts the halves together into one file and renumbers the rest – one Undo in 🧾 Changes reverses all of it.</div>
+    ${TP.map(t=>{ const p = t.plan, ok = p.confirmed;
+      const mv = [...p.moves].sort((a,b)=>a.from-b.from);
+      const runs = []; mv.forEach(m=>{ const r = runs[runs.length-1]; if (r && m.from===r.f2+1 && m.to===r.t2+1){ r.f2=m.from; r.t2=m.to; } else runs.push({f1:m.from,f2:m.from,t1:m.to,t2:m.to}); });
+      const runTxt = runs.map(r=>r.f1===r.f2?`${eN(r.f1)} → ${eN(r.t1)}`:`${eN(r.f1)}–${eN(r.f2)} → ${eN(r.t1)}–${eN(r.t2)}`).join(" · ");
+      const half = (j, k) => { const good = j[k+"_ok"], pc = j[k+"_match"];
+        return `<span style="color:${good?"var(--ok)":"var(--warn)"}">${good?"✔":"⚠"} ${pc!=null?pc+"%":"not heard"}${!good && j[k+"_best"] && j[k+"_best"]!==eN(j.episode)?` (sounds more like ${esc(j[k+"_best"])})`:""}</span>`; };
+      return `<div style="border-top:1px solid var(--line);padding:10px 0">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b style="flex:1;min-width:200px">${esc(t.show)} – Season ${t.season}</b>
+          ${ok?`<span class="pill ok">subtitles agree</span>`:`<span class="pill warn">check by eye</span>`}</div>
+        <div class="small muted">${p.files_n} files · TMDb lists ${p.eps_n} episodes</div>
+        ${p.joins.map(j=>`<div style="margin:6px 0;padding:6px 8px;background:rgba(255,255,255,.03);border-radius:8px">
+          <div class="small"><b>${eN(+base(j.a).match(/E(\d+)/i)[1])} + ${eN(+base(j.b).match(/E(\d+)/i)[1])}</b> (${mm(j.a_secs)} + ${mm(j.b_secs)} = ${mm(j.a_secs+j.b_secs)}) → <b>${eN(j.episode)} “${esc(j.name||"")}”</b> <span class="muted">TMDb: ${j.runtime||"?"} min</span></div>
+          <div class="small" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:3px">
+            <span>1st half ${half(j,"a")}</span><button class="btn sm" data-p="${esc(j.a)}" onclick="reviewEp(this.dataset.p)">🔍</button>
+            <span>2nd half ${half(j,"b")}</span><button class="btn sm" data-p="${esc(j.b)}" onclick="reviewEp(this.dataset.p)">🔍</button>
+            ${j.check?`<span class="muted">${esc(j.check)}</span>`:""}</div></div>`).join("")}
+        ${runTxt?`<div class="small muted">Then renumbered: ${runTxt}</div>`:""}
+        ${p.check_error?`<div class="small" style="color:var(--warn)">Subtitle check failed: ${esc(p.check_error)}</div>`:""}
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+          <button class="btn sm primary" data-k="${esc(t.key)}" onclick="tpJoin(this.dataset.k)">🧩 Join &amp; renumber</button>
+          <button class="btn sm" data-k="${esc(t.key)}" onclick="tpIgnore(this.dataset.k)">Not a two-parter – ignore</button></div></div>`; }).join("")}</div>`;
+}
+async function tpScan(show){
+  try { const r = await api("/api/twoparts/scan",{body:{show}}); MINE.add(r.task); toast(`🧩 Looking for two-parters${show?` in ${esc(show)}`:" in every show"} – results show up here`, 6000); }
+  catch(e){ toast("❌ "+esc(e.message)); }
+}
+async function tpJoin(key){
+  const t = TP.find(x=>x.key===key); if (!t) return;
+  const p = t.plan;
+  if (!await askConfirm(`Join ${p.joins.length} two-parter${p.joins.length>1?"s":""} in ${t.show} season ${t.season}?\n\n${p.joins.map(j=>`• ${base(j.a)} + ${base(j.b)} → E${String(j.episode).padStart(2,"0")} “${j.name||""}”`).join("\n")}\n\n${p.moves.length} other episode(s) get renumbered. The halves go to trash; one Undo in 🧾 Changes reverses everything.${p.confirmed?"":"\n\n⚠ The subtitles didn't confirm every half – check with 🔍 first."}`)) return;
+  try { const r = await api("/api/twoparts/join",{body:{key}}); MINE.add(r.task); toast("🧩 Joining – it'll be a few minutes; follow it in the task list", 7000); }
+  catch(e){ toast("❌ "+esc(e.message)); }
+}
+async function tpIgnore(key){
+  try { await api("/api/twoparts/ignore",{body:{key}}); TP = TP.filter(x=>x.key!==key); shows($("#view")); } catch(e){ toast("❌ "+esc(e.message)); }
 }
 function resortShow(show){
   openModal(`<h2 style="margin-top:0">🔀 Re-sort ${esc(show)} from scratch</h2>

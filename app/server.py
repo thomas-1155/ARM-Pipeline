@@ -1534,6 +1534,18 @@ def stage_summary():
                 if m and (letters(m["name"]), m["year"]) in idx:
                     v["encoded"] = True
                     leftovers += 1
+        if key == "unmatched" and vids:
+            waiting = {}
+            for v in vids:
+                top = Path(v["rel"]).parts[0] if len(Path(v["rel"]).parts) > 1 else None
+                if top is None:
+                    continue
+                if top not in waiting:
+                    st = playall_state(root / top)
+                    waiting[top] = bool(st and not st["needs_you"])
+                if waiting[top]:
+                    v["playall_waiting"] = True
+                    leftovers += 1
         if key == "rip" and vids:
             # MakeMKV writes continuously while ripping; anything untouched for hours is a leftover of a failed rip
             for v in vids:
@@ -4664,6 +4676,53 @@ def season_status(show, year, se):
     return {"episodes": eps, "missing": [n for n in eps if n not in have], "wrong": wrong}
 
 
+_pa_busy = {}    # show letters -> last time something of that show was still on its way through the pipeline
+
+
+def show_in_pipeline(show):
+    """Is anything of this show still being ripped, waiting for the organiser, being matched or waiting for Tdarr?"""
+    want = letters(show)[:10]
+    if not want:
+        return False
+    for root in (RAW, DONE_TV, WORK, READY):
+        if not root.exists():
+            continue
+        try:
+            for d in root.iterdir():
+                if letters(d.name).startswith(want):
+                    _pa_busy[want] = now()
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def playall_state(d):
+    """A play-all in Unmatched only needs you once the disc it came from is fully through the pipeline AND its season
+    is still missing an episode (or one is flagged mislabelled). Returns None if d isn't a play-all, else
+    {"needs_you": bool, "why": str}."""
+    notes = [d / n for n in (".playall.json", ".playall-cut.json", ".cutme.json") if (d / n).exists()]
+    if not notes and not d.name.lower().endswith("(play all)"):
+        return None
+    if (d / ".cutme.json").exists():
+        return {"needs_you": False, "why": "waiting for the app to listen through it and cut out what's missing"}
+    try:
+        keep = json.loads((d / ".playall.json").read_text()).get("keep")
+    except Exception:
+        keep = None
+    show = (keep or {}).get("show") or parse_folder_guess(d.name).get("show") or d.name
+    if show_in_pipeline(show):
+        return {"needs_you": False, "why": "the rest of this disc is still on its way through the pipeline"}
+    if not keep or keep.get("checked", 0) < _pa_busy.get(letters(show)[:10], 0):
+        return {"needs_you": False, "why": "disc done – checking the season against your library (within the hour)"}
+    miss, wrong = keep.get("missing") or [], keep.get("wrong") or []
+    if not miss and not wrong:
+        return {"needs_you": False, "why": "season complete – it goes to the trash on the next check"}
+    bits = ([f"E{', E'.join(f'{n:02d}' for n in miss[:8])}{' …' if len(miss) > 8 else ''} still missing"] if miss else []) + \
+           ([f"{len(wrong)} episode(s) flagged mislabelled"] if wrong else [])
+    return {"needs_you": True, "why": f"disc fully processed, season {keep.get('season')}: " + " · ".join(bits)}
+
+
 def playall_keep_watch():
     """Play-alls stay in Unmatched (so you can cut an episode out of one later) until their whole season is in your
     library with nothing flagged as mislabelled - then they go to the trash (restorable there for your trash days)."""
@@ -4685,6 +4744,8 @@ def playall_keep_watch():
         se = info.get("season") or g.get("season")
         if not se:
             continue
+        if show_in_pipeline(g["show"]):
+            continue                                  # rest of the disc still coming: judge it when that's done
         st = season_status(g["show"], g["year"], se)
         if not st or not st["episodes"]:
             continue
@@ -4693,6 +4754,9 @@ def playall_keep_watch():
             (d / ".playall.json").write_text(json.dumps({**info, "keep": keep}))
         except OSError:
             pass
+        pst = playall_state(d) or {}
+        notify_once(f"playall:{d.name}", f"📼 {g['show']} – {pst.get('why', '')}. The play-all in Unmatched may have it – "
+                    f"open Unmatched in the app", active=bool(pst.get("needs_you")))
         if st["missing"] or st["wrong"]:
             continue
         moved, errs = move_to_trash([str(d)])
@@ -5919,6 +5983,287 @@ def verify_mark_ok(path):
     return {"ok": True}
 
 
+# ------------------------------------------------------------------ two-parters TMDb counts as one episode
+# Parks and Recreation S06: TMDb has 'London' as ONE 44-min episode, the disc had it as two 22-min titles, so the season
+# has one file too many and every episode after it is numbered one too high. Spot that: line the season's files up
+# against TMDb's list in order (one file per episode, two consecutive files for a double-length one) - only when the
+# whole season fits by length - then check both halves against the double's subtitles. You confirm with one button.
+TWOPARTS_FILE = Path("/mnt/scratch/pipeline-app/twoparts.json")
+_tp_lock = threading.Lock()
+
+
+def _tp_load():
+    try:
+        return json.loads(TWOPARTS_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def _tp_save(d):
+    TWOPARTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = TWOPARTS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d))
+    os.replace(tmp, TWOPARTS_FILE)
+
+
+def _season_files(sd):
+    """Single-episode video files of one season folder, in episode order: [(number, path, seconds)]."""
+    out = []
+    for f in sd.iterdir() if sd.is_dir() else []:
+        m = EP_RE.search(f.name)
+        if not m or f.suffix.lower() not in VIDEO_EXT or f.name.startswith("."):
+            continue
+        if m.group(3):
+            return None                       # a multi-episode file in the season: not this case
+        out.append((int(m.group(2)), f, _dur_cached(str(f)) or 0))
+    out.sort(key=lambda x: x[0])
+    if len({n for n, _, _ in out}) != len(out):
+        return None                           # two files with the same number - sort that out first
+    return out
+
+
+def twopart_plan(files, eps):
+    """files [(n, path, secs)], eps [(n, runtime_min, name)] -> plan or None. Every file and every episode must line
+    up: one file per normal episode (length fits), two consecutive files for a double-length episode (their
+    lengths add up to it). The plan with the fewest joins wins; none if no join is needed."""
+    if len(files) <= len(eps) or not eps:
+        return None
+    rts = sorted(r for _, r, _ in eps if r)
+    typ = (rts[len(rts) // 2] * 60) if rts else sorted(d for _, _, d in files)[len(files) // 2]
+    if not typ or any(d <= 0 for _, _, d in files):
+        return None
+    def exp(e):
+        return (e[1] or 0) * 60 or typ
+    def double(e):
+        return e[1] and e[1] * 60 >= 1.6 * typ
+    def one(f, e):
+        return 0.6 * exp(e) <= f[2] <= 1.5 * exp(e)
+    def two(a, b, e):
+        tot = a[2] + b[2]
+        return double(e) and all(0.4 * typ <= x[2] <= 1.7 * typ for x in (a, b)) and 0.75 * exp(e) <= tot <= 1.3 * exp(e)
+    from functools import lru_cache
+    @lru_cache(None)
+    def go(i, j):
+        if i == len(files) and j == len(eps):
+            return ()
+        if i >= len(files) or j >= len(eps):
+            return None
+        best = None
+        if one(files[i], eps[j]):
+            r = go(i + 1, j + 1)
+            if r is not None:
+                best = ((i, None, j),) + r
+        if i + 1 < len(files) and two(files[i], files[i + 1], eps[j]):
+            r = go(i + 2, j + 1)
+            if r is not None and (best is None or sum(1 for x in r if x[1] is not None) + 1 < sum(1 for x in best if x[1] is not None)):
+                best = ((i, i + 1, j),) + r
+        return best
+    steps = go(0, 0)
+    if not steps or not any(b is not None for _, b, _ in steps):
+        return None
+    joins, moves = [], []
+    for a, b, j in steps:
+        n, rt, name = eps[j]
+        if b is not None:
+            joins.append({"a": str(files[a][1]), "b": str(files[b][1]), "a_secs": files[a][2], "b_secs": files[b][2],
+                          "episode": n, "name": name, "runtime": rt})
+        elif files[a][0] != n:
+            moves.append({"path": str(files[a][1]), "from": files[a][0], "to": n})
+    return {"joins": joins, "moves": moves, "files_n": len(files), "eps_n": len(eps)}
+
+
+def twopart_check(show, year, meta, se, plan, task):
+    """Both halves of each join must clearly match the double episode's subtitles."""
+    refs = ShowRefs(show, year, meta, {}, task).season(se)
+    allok = True
+    for jn in plan["joins"]:
+        key = (se, jn["episode"])
+        if key not in refs:
+            jn["check"] = "no subtitles for that episode – check it by eye"
+            allok = False
+            continue
+        for part in ("a", "b"):
+            secs = jn[f"{part}_secs"]
+            sc, heard = score_bits(transcribe_bits(jn[part], secs), refs)
+            ranked = sorted(sc.items(), key=lambda kv: -kv[1])
+            best, bs = ranked[0] if ranked else (None, 0)
+            sec = ranked[1][1] if len(ranked) > 1 else 0
+            jn[f"{part}_match"] = round(sc.get(key, 0) * 100)
+            jn[f"{part}_best"] = _tag(best, None) if best else None
+            jn[f"{part}_ok"] = bool(heard >= 12 and best == key and bs >= 0.15 and bs >= sec + 0.05)
+            allok &= jn[f"{part}_ok"]
+    plan["confirmed"] = allok
+    return plan
+
+
+def twopart_scan(only_show=None, task=None):
+    """Look through TV Shows (or one show) for seasons that fit the pattern; results go on the Shows page."""
+    task = {} if task is None else task
+    found = _tp_load()
+    dirs = [d for d in sorted(TVSHOWS.iterdir()) if d.is_dir() and not d.name.startswith((".", "_"))] if TVSHOWS.exists() else []
+    if only_show:
+        dirs = [d for d in dirs if d.name == only_show]
+    for k, d in enumerate(dirs):
+        task["progress"] = int(100 * k / max(1, len(dirs)))
+        m = FOLDER_RE.match(d.name)
+        name, year = (m.group("name"), m.group("year")) if m else (d.name, "")
+        meta = None
+        for sd in sorted(x for x in d.iterdir() if x.is_dir() and re.fullmatch(r"Season \d+", x.name)):
+            se = int(sd.name.split()[1])
+            key = f"{d.name}|{se}"
+            files = _season_files(sd)
+            if not files:
+                found.pop(key, None)
+                continue
+            sig = [[str(f), round(secs)] for _, f, secs in files]
+            old = found.get(key)
+            if old and old.get("sig") == sig and (old.get("plan") or now() - old.get("found", 0) < 30 * 86400):
+                continue                       # nothing changed since it was last looked at (a 'no' is re-asked monthly)
+            if meta is None:
+                meta = _tv_meta(name, year) or {}
+            if not meta.get("id"):
+                break
+            try:
+                today = time.strftime("%Y-%m-%d")
+                eps = [(e["episode_number"], e.get("runtime"), e.get("name")) for e in tmdb(f"/tv/{meta['id']}/season/{se}").get("episodes", [])
+                       if (e.get("air_date") or "0") <= today]
+            except Exception:
+                continue
+            plan = twopart_plan(files, eps)
+            if not plan:
+                found[key] = {"sig": sig, "found": now()}      # remembered, so TMDb isn't asked again every night
+                continue
+            task["msg"] = f"{d.name} season {se}: checking the two halves against the subtitles"
+            try:
+                twopart_check(name, year, meta, se, plan, task)
+            except Exception as e:
+                plan["confirmed"] = False
+                plan["check_error"] = str(e)
+            found[key] = {"show": d.name, "season": se, "dir": str(sd), "plan": plan, "sig": sig, "found": now(), "ignored": False}
+    with _tp_lock:
+        _tp_save(found)
+    task["msg"] = f"{len(twopart_list(found))} season(s) with a two-parter to join"
+    return found
+
+
+def twopart_list(found=None):
+    out = []
+    for k, v in (found if found is not None else _tp_load()).items():
+        if v.get("plan") and not v.get("ignored"):
+            out.append({**v, "key": k, "sig": None})
+    return sorted(out, key=lambda v: (v["show"], v["season"]))
+
+
+def twopart_ignore(key):
+    with _tp_lock:
+        d = _tp_load()
+        if key in d:
+            d[key]["ignored"] = True
+            _tp_save(d)
+    return {"ok": True}
+
+
+def twopart_join(key):
+    """Join each two-part pair into one file, renumber the rest of the season - as ONE change (one Undo)."""
+    ent = _tp_load().get(key)
+    if not ent:
+        raise ValueError("that suggestion isn't there any more – look again")
+    plan, se = ent["plan"], int(ent["season"])
+    sd = Path(ent["dir"])
+    files = _season_files(sd)
+    if not files or [[str(f), round(secs)] for _, f, secs in files] != ent["sig"]:
+        raise RuntimeError("the season's files changed since this was worked out – press 🧩 Look for two-parters again")
+    busy = {_tdarr_to_local(b) for b in busy_paths()}
+    if any(str(f) in busy for _, f, _ in files):
+        raise RuntimeError("Tdarr is working on a file in that season – try again when it's done")
+
+    def job(task):
+        stamp = time.strftime("%Y%m%d-%H%M%S") + " two-parter"
+        root, area = trash_root_for(sd)
+        tdir = root / stamp / sd.relative_to(area)
+        tdir.mkdir(parents=True, exist_ok=True)
+        if os.stat(tdir).st_dev != os.stat(sd).st_dev:
+            raise RuntimeError("the trash is on a different disk from this show – nothing was changed")
+        pairs = []
+        def extras_of(f):     # its subtitles, Jellyfin's thumbnail and trickplay folder, .nfo ...
+            return [g for g in sd.iterdir() if g != f and g.name.startswith((f.stem + ".", f.stem + "-"))]
+        def retag(name, n):
+            return re.sub(r"S\d{1,2}E\d{1,3}", f"S{se:02d}E{n:02d}", name, count=1, flags=re.I)
+        # 1) the joined files, made first as hidden files in the season folder (Jellyfin skips dot-files)
+        made = []
+        for k, jn in enumerate(plan["joins"]):
+            a, b = Path(jn["a"]), Path(jn["b"])
+            task["msg"] = f"joining {a.name} + {b.name}"
+            task["progress"] = int(60 * k / max(1, len(plan["joins"])))
+            out = sd / (".joining-" + retag(a.name, jn["episode"]))
+            lst = tdir / f".join-{k}.txt"
+            lst.write_text(f"file '{a}'\nfile '{b}'\n")
+            r = subprocess.run(["nice", "-n", "10", "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+                                "-map", "0", "-c", "copy"] + (["-movflags", "+faststart"] if a.suffix.lower() in (".mp4", ".m4v") else [])
+                               + [str(out)], capture_output=True, text=True, timeout=3600)
+            lst.unlink(missing_ok=True)
+            got = _dur_cached(str(out)) if out.exists() else 0
+            if r.returncode or abs(got - (jn["a_secs"] + jn["b_secs"])) > 5:
+                for m_ in made + [out]:
+                    Path(m_).unlink(missing_ok=True)
+                raise RuntimeError(f"joining {a.name} + {b.name} didn't come out right – nothing was changed")
+            made.append((out, sd / retag(a.name, jn["episode"])))
+        # 2) the halves (and their subtitles etc.) to the trash; Jellyfin's own folders are hidden in place
+        for jn in plan["joins"]:
+            for half in (Path(jn["a"]), Path(jn["b"])):
+                for g in [half] + extras_of(half):
+                    if g.is_dir():
+                        h = g.with_name(".old-" + g.name)
+                        os.rename(g, h); pairs.append((str(g), str(h)))
+                    else:
+                        dst = tdir / g.name
+                        os.rename(g, dst); pairs.append((str(g), str(dst)))
+        # 3) everything after a join moves down, lowest number first (its new number is free by then)
+        for mv in sorted(plan["moves"], key=lambda x: x["to"]):
+            f = Path(mv["path"])
+            for g in [f] + extras_of(f):
+                new = g.with_name(retag(g.name, mv["to"]))
+                if new.exists():
+                    raise RuntimeError(f"{new.name} is in the way – stopped partway; use Undo in 🧾 Changes")
+                os.rename(g, new); pairs.append((str(g), str(new)))
+        # 4) the joined episodes into place
+        for out, final in made:
+            os.rename(out, final); pairs.append((str(tdir / ("joined " + final.name)), str(final)))   # Undo bins it
+        chown_tree(sd)
+        n_j = len(plan["joins"])
+        journal_change(time.strftime("twopart-%Y%m%d-%H%M"), ent["show"],
+                       f"season {se}: joined {n_j} two-part episode(s), renumbered {len(plan['moves'])}", pairs)
+        con = verify_db()
+        con.execute("DELETE FROM verify WHERE show=? AND season=?", (ent["show"], se))
+        con.commit()
+        con.close()
+        with _tp_lock:
+            d = _tp_load()
+            d.pop(key, None)
+            _tp_save(d)
+        _jf["pending"] = True
+        _shows["t"] = 0
+        task["msg"] = f"{ent['show']} season {se}: joined {n_j}, renumbered {len(plan['moves'])} – one Undo in 🧾 Changes"
+        record("renamed", f"{ent['show']} S{se:02d}: two-parter joined", task["msg"])
+    return start_task("twopart", f"{ent['show']} season {se} – joining two-parters", job)
+
+
+_tp_day = {"d": None}
+
+
+def maybe_twopart_nightly():
+    """Once a night, an hour after the episode check starts (and only when no check is running)."""
+    if not setting("verify_nightly") or VERIFY["running"]:
+        return
+    lt = time.localtime()
+    if lt.tm_hour < (int(setting("verify_hour") or 3) + 1) % 24 or _tp_day["d"] == lt.tm_yday:
+        return
+    if any(t["state"] == "running" and t["kind"] == "twopart" for t in TASKS.values()):
+        return
+    _tp_day["d"] = lt.tm_yday
+    start_task("twopart", "looking for two-part episodes split in two", lambda task: twopart_scan(task=task))
+
+
 _verify_day = {"d": None}
 
 
@@ -6533,7 +6878,7 @@ def maybe_digest():
     ev = history(500, since)
     c = lambda k: sum(1 for e in ev if e["kind"] == k)
     saved = sum((e["before"] or 0) - (e["after"] or 0) for e in ev if e["kind"] == "encoded")
-    un = sum(1 for _ in list_videos(UNMATCHED))
+    un = next((x["count"] for x in stage_summary() if x["key"] == "unmatched"), 0)
     td = _tdarr_cache.get("data") or {}
     eta = queue_eta(td) if td else None
     h = health()
@@ -7377,12 +7722,17 @@ def watch_loop():
             if setting("tidy_library") and now() - last_lib > 600:
                 last_lib = now()
                 tidy_library()
+            if now() - _W.get("pa_t", 0) > 600:
+                _W["pa_t"] = now()
+                try:
+                    playall_keep_watch()
+                except Exception as e:
+                    jlog("play-all check", e)
             if now() - last_trash > 3600:
                 last_trash = now()
                 purge_extras_trash()
                 migrate_trash()
                 ssd_trash_owner()
-                playall_keep_watch()
                 arm_clear_placeholder_labels()
                 jobhealth_backfill()
                 n = empty_trash(setting("trash_days"))
@@ -7408,6 +7758,7 @@ def watch_loop():
             migrate_off_nas()
             maybe_backup()
             maybe_verify_nightly()
+            maybe_twopart_nightly()
             maybe_autofix_tonight()
             jellyfin_watch()
         except Exception as e:
@@ -7632,6 +7983,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(tdarr_report(q["file"]))
             if p == "/api/rip/titles":
                 return self.send_json({"titles": rip_titles(), "held": sorted(HOLD_JOBS)})
+            if p == "/api/twoparts":
+                return self.send_json(twopart_list())
             if p == "/api/library/shows":
                 return self.send_json(show_checklist_bg(q.get("force") == "1"))
             if p == "/api/shows/suggest":
@@ -7697,7 +8050,7 @@ class H(BaseHTTPRequestHandler):
                         except Exception:
                             keepnote = None
                         out.append({"folder": str(d), "name": d.name, "guess": g, "files": vids, "cut": cutnote, "keep": keepnote,
-                                    "cut_queued": (d / ".cutme.json").exists(),
+                                    "cut_queued": (d / ".cutme.json").exists(), "playall": playall_state(d),
                                     "season_complete": season_complete(g) if any((v["duration"] or 0) >= 4800 for v in vids) else None})
                 return self.send_json({"folders": out})
             if p == "/api/probe":
@@ -7874,6 +8227,13 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(revert_run(b["run"]) if b.get("run") else revert_changes(b.get("ids", [])))
             if p == "/api/verify/autofix":
                 return self.send_json({"task": autofix_start(float(b.get("threshold", 0.75)))})
+            if p == "/api/twoparts/scan":
+                return self.send_json({"task": start_task("twopart", f"{b.get('show') or 'all shows'} – looking for two-parters",
+                                                          lambda task: twopart_scan(b.get("show"), task))})
+            if p == "/api/twoparts/join":
+                return self.send_json({"task": twopart_join(b["key"])})
+            if p == "/api/twoparts/ignore":
+                return self.send_json(twopart_ignore(b["key"]))
             if p == "/api/shows/resort":
                 return self.send_json({"task": resort_show(b["show"], bool(b.get("fresh_subs")))})
             if p == "/api/verify/fix-all":
