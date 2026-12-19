@@ -2049,26 +2049,35 @@ function closeFixer(){
 let hlsLoader = null;
 function loadHlsJs(){ return hlsLoader ||= new Promise((ok,bad)=>{ const s=document.createElement("script"); s.src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"; s.onload=ok; s.onerror=()=>bad(new Error("couldn't load hls.js")); document.head.appendChild(s); }); }
 
+let RGEN = 0;
 async function restartAt(t, first){
+  // Only the LATEST start may attach to the player: each start stops the previous stream on the Ripper, so an older
+  // start that finishes its wait later would otherwise hook the video to a dead stream (plays a few s, then stops).
+  const gen = ++RGEN;
   $("#vmsg").innerHTML = `<span><span class="spin"></span> preparing video…</span>`;
   const audio = first ? undefined : (+$("#atrack").value || 0);
+  await new Promise(r => setTimeout(r, 250));          // starts fired together (open + jump to a line) become one
+  if (gen !== RGEN) return;
   try {
     const p = await api("/api/play/start", {body:{path:FX.file, t, audio}});
+    if (gen !== RGEN) return;
     FX.play = p;
     $("#seek").max = Math.floor(p.duration); $("#seek").value = Math.floor(t);
     $("#atrack").innerHTML = p.audio_tracks.map(a=>`<option value="${a.i}" ${a.i===p.audio?"selected":""}>Audio ${a.i+1}: ${esc(a.lang||"?")} ${esc(a.codec||"")} ${a.ch||""}ch ${esc(a.title||"")}</option>`).join("");
     $("#vinfo").textContent = `${hms(p.duration)} long · converted with ${p.hw?"Intel graphics":"CPU"} for playback`;
     const url = `/hls/${p.sid}/index.m3u8`;
     for (let i=0;i<60;i++){ // wait until a couple of segments exist
+      if (gen !== RGEN) return;
       const r = await fetch(url, {cache:"no-store"}); if (r.ok){ const txt=await r.text(); if ((txt.match(/\.ts/g)||[]).length>=2) break; }
       await new Promise(r=>setTimeout(r,500));
     }
+    if (gen !== RGEN) return;
     if (FX.hls) { FX.hls.destroy(); FX.hls=null; }
     if (vid.canPlayType("application/vnd.apple.mpegurl")) { vid.src = url; }
     else { await loadHlsJs(); FX.hls = new Hls({startPosition:0}); FX.hls.loadSource(url); FX.hls.attachMedia(vid); }
     vid.onloadedmetadata = () => { try{ vid.currentTime = 0; }catch(e){} vid.play().catch(()=>{}); };
     $("#vmsg").textContent = "";
-  } catch(e){ $("#vmsg").textContent = "Playback failed: "+e.message; }
+  } catch(e){ if (gen === RGEN) $("#vmsg").textContent = "Playback failed: "+e.message; }
 }
 function jump(d){ restartAt(Math.max(0, Math.min((FX.play?.duration||0)-5, curPos()+d))); }
 $("#seek").addEventListener("change", e => restartAt(+e.target.value));
