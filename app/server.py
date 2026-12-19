@@ -1431,9 +1431,14 @@ def busy_flag():
     A job that has run for over 6 hours doesn't count (so a stuck one can't block updates for ever)."""
     f = APP_DIR / ".busy"
     running = [t for t in TASKS.values() if t["state"] == "running" and now() - t.get("started", now()) < 6 * 3600]
+    labels = [t["label"] for t in running]
+    with PLAY_LOCK:      # someone watching a preview: an update would restart the app and cut the video off
+        watching = [s for s in PLAY.values() if now() - s.get("touched", s["created"]) < 120]
+    if watching:
+        labels.append("a video preview (" + Path(watching[0]["file"]).name[:60] + ")")
     try:
-        if running:
-            f.write_text(", ".join(t["label"] for t in running)[:200])
+        if labels:
+            f.write_text(", ".join(labels)[:200])
         elif f.exists():
             f.unlink()
     except OSError:
