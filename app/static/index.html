@@ -1950,6 +1950,11 @@ async function settingsView(v){
       ${tog("jellyfin_auto_scan","Scan the library automatically when new encodes land")}
       <div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm" onclick="testJf()">Test connection</button><button class="btn sm" onclick="jfScan()">Scan library now</button></div>
     </div>
+    <div class="card"><h2>Home Assistant</h2>
+      <div class="small muted">Read-only: Home Assistant can see the drives, rips, encodes and what needs you – it can't change anything here, and this app never contacts Home Assistant. Only answers on your local network (not through the proxy).</div>
+      <div class="row"><div class="main"><div class="t">Token</div><div class="d">${s.ha_token_set ? "Set – Home Assistant can read the status" : "None yet – Home Assistant can't connect"}</div></div>
+        <button class="btn sm" onclick="haToken(${s.ha_token_set?"true":"false"})">${s.ha_token_set ? "Replace token" : "Make a token"}</button></div>
+    </div>
     <div class="card"><h2>Notifications (Telegram)</h2>
       <div class="small muted">The app is the only thing that messages you. Errors always come through; everything else is optional.</div>
       ${tog("notify_errors","Problems","Rip/encode failures, episodes needing you, low disk, hot CPU, failed backups")}
@@ -2049,6 +2054,18 @@ function collectSettings(){
   document.querySelectorAll("[data-k]").forEach(el=>{ const k=el.dataset.k;
     if (el.type==="checkbox") out[k]=el.checked; else if (el.type==="password") { if (el.value) out[k]=el.value; } else out[k]=el.value; });
   return out;
+}
+async function haToken(replace){
+  if (replace && !await askConfirm("Replace the Home Assistant token? The old one stops working right away – you'll paste the new one into Home Assistant when it asks.")) return;
+  try {
+    const r = await api("/api/ha/token",{body:{}});
+    openModal(`<h3>Home Assistant token</h3>
+      <div class="small muted" style="margin-bottom:8px">Copy it now – it isn't shown again. In Home Assistant: Settings → Devices &amp; services → Add integration → ARM Pipeline.</div>
+      <input type="text" id="hatok" readonly value="${esc(r.token)}" style="width:100%;font-family:monospace" onclick="this.select()">
+      <div class="small muted" style="margin-top:8px">Address to use there: <span class="mono">${esc(location.protocol==="https:" ? "http://10.10.1.77:8090" : location.origin)}</span></div>
+      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn primary" onclick="const i=$('#hatok');i.select();(navigator.clipboard?navigator.clipboard.writeText(i.value):Promise.reject()).catch(()=>document.execCommand('copy')).finally(()=>toast('Copied'))">Copy</button>
+        <button class="btn" style="margin-left:auto" onclick="closeModal();settingsView($('#view'))">Done</button></div>`);
+  } catch(e){ toast("❌ "+esc(e.message)); }
 }
 async function saveSettings(){
   try { window.SET = await api("/api/settings",{body:collectSettings()}); toast("✅ Settings saved"); settingsView($("#view")); }

@@ -73,3 +73,21 @@ Up to v99 the app used plain numbers. From the 100th version on it is `MAJOR.MIN
 - **PATCH** (`1.0.1`): small fixes and tweaks
 - **MINOR** (`1.1.0`): bigger changes - new automation, a reworked check
 - **MAJOR** (`2.0.0`): big UI or feature updates
+
+## Home Assistant (read-only)
+
+`custom_components/arm_pipeline` is a Home Assistant integration that **only reads** the pipeline's status:
+
+- Home Assistant polls one endpoint, `GET /api/ha`, every 30 s. The app never contacts Home Assistant and gets no Home Assistant credentials.
+- The integration has no buttons, switches or services, so nothing in Home Assistant can change the pipeline.
+- The token only opens that one read-only summary (no other page, no POSTs). Ten wrong tokens in ten minutes lock that address out.
+- `/api/ha` only answers direct requests from the local network. Anything that came through the reverse proxy gets a 403.
+- Everything the app sends is checked and clipped before it reaches an entity. The integration has no extra Python dependencies.
+
+**Install**
+1. App: Settings → Home Assistant → **Make a token**. Copy it; it isn't shown again.
+2. Home Assistant: HACS → ⋮ → Custom repositories → `https://github.com/thomas-1155/ARM-Pipeline`, type *Integration* → install **ARM Pipeline** → restart Home Assistant.
+   (Or copy `custom_components/arm_pipeline` into Home Assistant's `/config/custom_components/` and restart.)
+3. Settings → Devices & services → Add integration → **ARM Pipeline**. Address `http://10.10.1.77:8090`, then paste the token.
+
+**Entities:** per drive: state (ripping / disc in / not responding …), rip %, problem. Plus: discs ripping, TV waiting to be matched, unmatched episodes, extras to approve, two-parters, discs to re-rip, encode %, queue, finish time, needs you (with the list), and running/problem on/off sensors. Diagnostics: SSD free, NAS used, CPU temperature, app version.

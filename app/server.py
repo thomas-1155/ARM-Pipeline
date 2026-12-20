@@ -1602,6 +1602,79 @@ def status():
             "tray": tray_status(), "drives": drive_info(), "drive_health": drive_health(), "links": {"arm": ARM_LINK, "tdarr": TDARR_LINK}, "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
 
 
+
+# ------------------------------------------------------------------ Home Assistant (read-only summary)
+# The ARM Pipeline integration in custom_components/arm_pipeline polls this every 30 s with its own token.
+# The token opens ONLY this summary: nothing here can change anything.
+_ha_cache = {"t": 0, "d": None}
+HA_FAILS = {}
+TRAY_TEXT = {0: "unknown", 1: "empty", 2: "tray open", 3: "loading disc", 4: "disc in", -1: "can't open"}
+
+
+def ha_summary():
+    if _ha_cache["d"] and now() - _ha_cache["t"] < 10:
+        return _ha_cache["d"]
+    st = status()
+    run, td, h = st["running"], st["tdarr"], st["health"]
+    jobs = [j for j in st["arm"].get("jobs", []) if j.get("active")]
+    dh = st.get("drive_health") or {}
+    drives = []
+    for d in st.get("drives") or []:
+        seen = _tray.get(d["dev"], (0, 0))[1]
+        responding = bool(seen) and now() - seen < 60      # the background checker gets an answer every few seconds
+        job = next((j for j in jobs if j.get("drive") == d["name"]), None)
+        pr = (job or {}).get("progress") or {}
+        stt = str((job or {}).get("status") or "").lower()
+        state = ("not responding" if not responding else
+                 "waiting to start" if job and "wait" in stt else
+                 "reading disc" if job and "info" in stt else
+                 "ripping" if job else TRAY_TEXT.get(d["tray"], str(d["tray"])))
+        drives.append({"name": d["name"], "model": d["model"], "state": state, "responding": responding,
+                       "tray": TRAY_TEXT.get(d["tray"], str(d["tray"])),
+                       "title": (job or {}).get("title_manual") or (job or {}).get("title"),
+                       "type": (job or {}).get("video_type"), "job_id": (job or {}).get("job_id"),
+                       "progress": pr.get("overall"), "step": pr.get("task") or pr.get("op"),
+                       "health": (dh.get(d["name"]) or {}).get("state")})
+    w = (td.get("workers") or [None])[0]
+    stg = {x["key"]: x["count"] for x in st["stages"]}
+    eta = td.get("eta") or {}
+    needs = [str(a["text"])[:200] for a in st["alerts"] if a.get("level") in ("warn", "error")]
+    disk = lambda x: {"free_gb": round(x["free"] / 1e9, 1), "used_pct": x["used_pct"]} if "free" in x else {}
+    d = {"version": APP_VERSION, "time": now(), "drives": drives,
+         "ripping": sum(1 for x in drives if x["state"] == "ripping"),
+         "matching": bool(run.get("matcher")),
+         "encoding": {"active": len(td.get("workers") or []), "file": Path(w["file"]).name if w and w.get("file") else None,
+                      "progress": w.get("percentage") if w else None, "fps": w.get("fps") if w else None,
+                      "queue": len(td.get("queue") or []), "errors": len(td.get("errors") or []),
+                      "eta_seconds": eta.get("seconds"), "finish": eta.get("finish")},
+         "stages": {"tv_to_match": stg.get("tvinbox", 0) + stg.get("work", 0), "unmatched": stg.get("unmatched", 0),
+                    "tv_to_encode": stg.get("ready", 0), "movies_to_encode": stg.get("movies", 0),
+                    "unidentified": stg.get("unident", 0)},
+         "extras_review": st.get("extras_review", 0), "redo_open": st.get("redo_open", 0),
+         "needs_you": len(needs), "needs_you_list": needs[:10],
+         "two_parters": len(twopart_list()),
+         "disk": {"scratch": disk(h.get("scratch") or {}), "nas": disk(h.get("nas") or {})},
+         "cpu_temp": h.get("cpu_temp")}
+    _ha_cache.update(t=now(), d=d)
+    return d
+
+
+def _lan_ip(ip):
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip.split("%")[0])
+        if a.version == 6 and a.ipv4_mapped:
+            a = a.ipv4_mapped
+        return a.is_private or a.is_loopback
+    except ValueError:
+        return False
+
+
+def ha_token_ok(header):
+    tok = setting("ha_token") or ""
+    m = re.fullmatch(r"Bearer ([A-Za-z0-9_\-]{20,100})", (header or "").strip())
+    return bool(len(tok) >= 32 and m and hmac.compare_digest(m.group(1).encode(), tok.encode()))
+
 # ------------------------------------------------------------------ background tasks (copies/moves)
 TASKS = {}
 
@@ -2350,8 +2423,9 @@ DEFAULTS = {
     "telegram_token": "", "telegram_chat": "",
     "jellyfin_url": "http://10.10.1.8:8096", "jellyfin_public_url": "", "jellyfin_api_key": "",
     "jellyfin_auto_scan": True,
+    "ha_token": "",       # read-only token for the Home Assistant integration (/api/ha)
 }
-SECRET_KEYS = {"telegram_token", "jellyfin_api_key"}
+SECRET_KEYS = {"telegram_token", "jellyfin_api_key", "ha_token"}
 _settings = None
 _settings_lock = threading.Lock()
 
@@ -7913,6 +7987,23 @@ class H(BaseHTTPRequestHandler):
             return self.send_file(png, "image/png", "max-age=86400")
         if p in ("/manifest.json", "/icon.svg"):
             return self.send_file(STATIC / p.lstrip("/"), cache="max-age=86400")
+        if p == "/api/ha":                       # Home Assistant: its own read-only token, no login cookie
+            ip = self.client_address[0]
+            # LAN only, straight to the Ripper: anything that came through the reverse proxy (i.e. could be from the
+            # internet) is refused before the token is even looked at
+            if self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP") or not _lan_ip(ip):
+                return self.send_json({"error": "only reachable on the local network"}, 403)
+            fails = [t for t in HA_FAILS.get(ip, []) if now() - t < 600]
+            if len(fails) >= 10:                 # 10 wrong tokens in 10 min: that address is locked out for a while
+                return self.send_json({"error": "too many wrong tokens - try again later"}, 429)
+            if not ha_token_ok(self.headers.get("Authorization")):
+                HA_FAILS[ip] = fails + [now()]
+                return self.send_json({"error": "bad or missing token"}, 401)
+            HA_FAILS.pop(ip, None)
+            try:
+                return self.send_json(ha_summary())
+            except Exception as e:
+                return self.send_json({"error": str(e)}, 500)
         if not self.authed():
             if p.startswith("/api/") or p.startswith("/hls/"):
                 return self.send_json({"error": "login required"}, 401)
@@ -8227,6 +8318,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(revert_run(b["run"]) if b.get("run") else revert_changes(b.get("ids", [])))
             if p == "/api/verify/autofix":
                 return self.send_json({"task": autofix_start(float(b.get("threshold", 0.75)))})
+            if p == "/api/ha/token":
+                tok = secrets.token_urlsafe(32)
+                save_settings({"ha_token": tok})
+                return self.send_json({"token": tok})
             if p == "/api/twoparts/scan":
                 return self.send_json({"task": start_task("twopart", f"{b.get('show') or 'all shows'} – looking for two-parters",
                                                           lambda task: twopart_scan(b.get("show"), task))})

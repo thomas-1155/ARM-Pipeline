@@ -1,0 +1,26 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ARM Pipeline",
+        "description": "Read-only: Home Assistant only reads the pipeline's status. Make the token in the app: Settings → Home Assistant.",
+        "data": {"url": "App address on your network", "token": "Read-only token"}
+      },
+      "reauth_confirm": {
+        "title": "New token",
+        "description": "The app refused the token (it was probably replaced). Paste the new one from the app's Settings → Home Assistant.",
+        "data": {"token": "Read-only token"}
+      }
+    },
+    "error": {
+      "cannot_connect": "Can't reach the app at that address (it only answers on your local network, not through the proxy).",
+      "invalid_auth": "The app refused that token.",
+      "bad_url": "Use just the address, like http://10.10.1.77:8090",
+      "not_local": "Only a local-network address is allowed."
+    },
+    "abort": {
+      "already_configured": "This app is already added.",
+      "reauth_successful": "Token updated."
+    }
+  }
+}
