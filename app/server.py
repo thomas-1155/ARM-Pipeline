@@ -2635,20 +2635,38 @@ def parse_tv_label(label):
     return None
 
 
-def find_tv_show(name):
-    """Best TMDb TV match for a disc-label name: an exact name match wins, else the most popular result."""
+def _show_has_season(show_id, season):
     try:
-        res = tmdb("/search/tv", query=name).get("results", [])
-    except Exception as e:
-        jlog("TV ident lookup failed", name, e)
-        return None
-    if not res:
-        return None
-    exact = [r for r in res[:10] if letters(r.get("name") or "") == letters(name)]
-    r = max(exact, key=lambda r: r.get("popularity", 0)) if exact else res[0]
-    if not exact and letters(name) not in letters(r.get("name") or ""):
-        return None        # label like 'BBT' - too unsure to rename on our own
-    return {"name": clean_name(r.get("name") or name), "year": (r.get("first_air_date") or "")[:4], "id": r.get("id")}
+        return any(x.get("season_number") == int(season) for x in tmdb(f"/tv/{show_id}").get("seasons", []))
+    except Exception:
+        return False
+
+
+def find_tv_show(name, season=None):
+    """Best TMDb TV match for a disc-label name: an exact name match wins, else the most popular result.
+    'Criminal Minds: Evolution S16' - TMDb files that season under plain 'Criminal Minds' - so a label with a
+    subtitle also tries the part before it, but only takes it when that show really has the season."""
+    variants = [name]
+    for sep in (":", " - ", " – "):
+        if sep in name and len(letters(name.split(sep)[0])) >= 3:
+            variants.append(name.split(sep)[0].strip())
+    for i, nm in enumerate(dict.fromkeys(variants)):
+        try:
+            res = tmdb("/search/tv", query=nm).get("results", [])
+        except Exception as e:
+            jlog("TV ident lookup failed", nm, e)
+            return None
+        if not res:
+            continue
+        exact = [r for r in res[:10] if letters(r.get("name") or "") == letters(nm)]
+        r = max(exact, key=lambda r: r.get("popularity", 0)) if exact else res[0]
+        if not exact and letters(nm) not in letters(r.get("name") or ""):
+            continue       # label like 'BBT' - too unsure to rename on our own
+        if (i > 0 or not exact) and season is not None and not _show_has_season(r.get("id"), season):
+            continue       # a looser match has to at least have the season the label names
+        return {"name": clean_name(r.get("name") or nm), "year": (r.get("first_air_date") or "")[:4], "id": r.get("id"),
+                "poster": f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None}
+    return None
 
 
 def tv_disc_title(show, season, disc):
@@ -2743,7 +2761,7 @@ def auto_tv_ident(j):
     if not parsed:
         return False
     name, season, disc = parsed
-    show = find_tv_show(name)
+    show = find_tv_show(name, season)
     if not show:
         notify("info", f"📀 Disc '{j.get('label')}' looks like {name} season {season}"
                        f"{f' disc {disc}' if disc else ''}, but TMDb has no show by that name – set the title in the app.")
@@ -2760,6 +2778,68 @@ def auto_tv_ident(j):
     notify("info", f"📀 TV disc recognised from its label: {title} ({show['year']}). Every episode will rip – "
                    f"no need to change anything.")
     return True
+
+
+def _set_poster(jid, url):
+    if not url:
+        return
+    con = arm_db(write=True)
+    try:
+        if "poster_url" in table_cols(con, "job"):
+            con.execute("UPDATE job SET poster_url=? WHERE job_id=?", (url, int(jid)))
+            con.commit()
+    finally:
+        con.close()
+
+
+def arm_identify(job_id):
+    """The 🔍 Identify button: read the disc's label again and name the job from it (TV: '<Show> season N disc D',
+    series, Main Feature off; film: an exact TMDb match). Not sure -> hand back the label so the page can open
+    Edit title already searched for it."""
+    j = next((x for x in arm_jobs(10).get("jobs", []) if x.get("job_id") == int(job_id)), None)
+    if not j:
+        raise ValueError("job not found")
+    if "wait" not in str(j.get("status") or "").lower():
+        raise RuntimeError("ARM has already started this rip – the title can only be changed during the countdown.")
+    lab = read_disc_label(j.get("devpath")) or ("" if _no_label(j.get("label")) else j.get("label"))
+    if _no_label(lab):
+        return {"ok": False, "label": "", "msg": "The drive didn't give a label – the disc has none, or the drive is still spinning up. Try again in a few seconds, or set the title yourself."}
+    if lab != j.get("label"):
+        con = arm_db(write=True)
+        try:
+            if "label" in table_cols(con, "job"):
+                con.execute("UPDATE job SET label=? WHERE job_id=?", (lab, int(job_id)))
+                con.commit()
+        finally:
+            con.close()
+    _tv_seen.add(int(job_id))           # you're in charge of this one now - the automatic pass leaves it alone
+    parsed = parse_tv_label(lab)
+    if parsed:
+        name, season, disc = parsed
+        show = find_tv_show(name, season)
+        if not show:
+            return {"ok": False, "label": lab, "query": name,
+                    "msg": f"The label says {name} season {season} – TMDb has no show that clearly matches. Pick it below."}
+        title = tv_disc_title(show["name"], season, disc)
+        arm_set_title(job_id, title, show["year"], "series")
+        arm_set_mainfeature(job_id, False)
+        _set_poster(job_id, show.get("poster"))
+        tidy_note(f"ARM job #{job_id}: 🔍 Identify – label '{lab}' → TV '{title}' ({show['year']})")
+        return {"ok": True, "label": lab, "title": title, "year": show["year"], "type": "series",
+                "msg": f"{title} ({show['year']}) – TV, Main Feature off so every episode rips"}
+    name = re.sub(r"[\s_.\-]+", " ", lab).strip()
+    try:
+        res = tmdb("/search/movie", query=name).get("results", [])
+    except Exception:
+        res = []
+    hit = next((r for r in res[:8] if letters(r.get("title") or "") == letters(name)), None)
+    if not hit:
+        return {"ok": False, "label": lab, "query": name, "msg": f"The label is '{lab}' – no exact TMDb match. Pick it below."}
+    title, year = clean_name(hit.get("title") or name), (hit.get("release_date") or "")[:4]
+    arm_set_title(job_id, title, year, "movie")
+    _set_poster(job_id, f"https://image.tmdb.org/t/p/w342{hit['poster_path']}" if hit.get("poster_path") else None)
+    tidy_note(f"ARM job #{job_id}: 🔍 Identify – label '{lab}' → film '{title}' ({year})")
+    return {"ok": True, "label": lab, "title": title, "year": year, "type": "movie", "msg": f"{title} ({year}) – film"}
 
 
 def tv_type_guard():
@@ -8418,6 +8498,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(tdarr_bump(b["file"]))
             if p == "/api/tdarr/pause":
                 return self.send_json(tdarr_pause(b["node"], b["paused"]))
+            if p == "/api/arm/identify":
+                return self.send_json(arm_identify(b["job_id"]))
             if p == "/api/arm/title":
                 return self.send_json(arm_set_title(b["job_id"], b["title"], b.get("year", ""), b["video_type"]))
             if p == "/api/arm/start":

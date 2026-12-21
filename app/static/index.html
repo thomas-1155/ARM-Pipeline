@@ -795,6 +795,7 @@ function arm(v){
               </div>` : ""}
             ${j.active ? `
               <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+                ${st.includes("wait") ? `<button class="btn sm" id="idb${j.job_id}" onclick="identifyJob(${j.job_id})">🔍 Identify</button>` : ""}
                 <button class="btn sm" onclick="editTitle(${j.job_id})">✏️ Edit title</button>
                 ${st.includes("wait") && !j.extras && j.video_type!=="series" ? `<button class="btn sm" onclick="xArm(${j.job_id}, '${esc(String(j.title||"").replace(/'/g,""))}')">🎞 Extras mode</button>` : ""}
                 ${st.includes("wait") ? `<button class="btn sm primary" onclick="startNow(${j.job_id})">▶ Start rip now</button>` : ""}
@@ -863,6 +864,16 @@ async function setMF(id, val){
   catch(e){ toast("❌ "+esc(e.message)); }
 }
 let editingJob = null;
+async function identifyJob(id){
+  const b = $("#idb"+id); if (b){ b.disabled = true; b.innerHTML = `<span class="spin"></span> Reading disc…`; }
+  try {
+    const r = await api("/api/arm/identify",{body:{job_id:id}});
+    if (r.ok){ toast(`🔍 ${esc(r.msg)}`, 7000); poll(); return; }
+    toast(`🔍 ${esc(r.msg)}`, 8000);
+    if (r.query){ editTitle(id); $("#tq"+id).value = r.query; tmdbMulti(id); }
+  } catch(e){ toast("❌ "+esc(e.message)); }
+  finally { const b2 = $("#idb"+id); if (b2){ b2.disabled = false; b2.innerHTML = "🔍 Identify"; } }
+}
 function editTitle(id){
   const j = (S.arm.jobs||[]).find(x=>x.job_id===id); if (!j) return;
   editingJob = id;
