@@ -416,7 +416,7 @@ function renderTabs(){
   const cur = secOf(tab);
   $("#tabs").innerHTML = SECTIONS.map(x=>{
     const errs = x.subs.some(s=>s[0]==="tdarr") && S && (S.tdarr.errors||[]).length;
-    const n = x.subs.filter(([k])=>k!=="redo").reduce((t,[k])=> t + (+((subBadge(k).match(/>(\d+)</)||[])[1]||0)), 0);
+    const n = x.subs.filter(([k])=>k!=="redo" && k!=="failed").reduce((t,[k])=> t + (+((subBadge(k).match(/>(\d+)</)||[])[1]||0)), 0);
     return `<button class="${x===cur?"on":""}" onclick="go('${x.k}')"><span class="ni">${x.icon}</span><span>${x.label}</span>${n?`<span class="badge ${errs?"err":""}">${n}</span>`:""}</button>`;
   }).join("");
   const sub = cur.subs.find(s=>s[0]===tab) ? cur.subs : null;
@@ -1915,16 +1915,16 @@ async function verifyOk(i){
 /* ---------------- redo list ---------------- */
 let RD = null;
 /* ---------------- failed rips not redone yet ---------------- */
-let FR = null;
+let FR = null, FR_SINCE = null;
 async function failed(v){
   if (!FR) v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
-  try { FR = await api("/api/failed"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
+  try { const r = await api("/api/failed"); FR = r.items; FR_SINCE = r.since; } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
   if (tab!=="failed") return;
   const when = t => t ? new Date(t*1000).toLocaleString([], {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"}) : "";
   const onRedo = x => (RD||[]).some(r=>!r.done && r.title.toLowerCase()===x.title.toLowerCase());
   v.innerHTML = `
     <div class="card"><h2>Failed rips (${FR.length})</h2>
-      <div class="small muted" style="margin-bottom:6px">Discs that failed in the last 60 days and haven't ripped successfully since (same label or title). They drop off by themselves once a rip of that disc works.</div>
+      <div class="small muted" style="margin-bottom:6px">Discs that failed${FR_SINCE?` since ${new Date(FR_SINCE*1000).toLocaleDateString([], {month:"short", day:"numeric"})}`:""} and haven't ripped successfully since (same label or title). They drop off by themselves once a rip of that disc works.</div>
       ${FR.length ? FR.map((x,i)=>`<div class="row" style="align-items:flex-start;gap:10px">
         <div class="main" style="flex:1;min-width:0">
           <div class="t" style="font-weight:600">${esc(x.title)}${x.year?` <span class="muted">(${esc(x.year)})</span>`:""}</div>

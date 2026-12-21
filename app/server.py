@@ -6442,6 +6442,7 @@ def maybe_verify_nightly():
 # Every ARM job that failed in the last 60 days and hasn't had a successful rip of the same disc since (same disc =
 # same volume label, or same title). 'Already ripped' refusals aren't failures. Dismiss hides a disc until it fails again.
 FAILED_DISMISS = Path("/mnt/scratch/pipeline-app/failed-dismissed.json")
+FAILED_START = Path("/mnt/scratch/pipeline-app/failed-start.json")   # only rips after this job count (set on first run)
 _fr_cache = {"t": 0, "d": []}
 
 
@@ -6484,11 +6485,24 @@ def failed_rips(days=60, fresh=False):
         jlog("failed rips", repr(e))
         return _fr_cache["d"]
     cutoff = now() - days * 86400
+    try:
+        start = json.loads(FAILED_START.read_text())
+    except Exception:
+        # first run: everything already finished is history - only rips from here on (and ones still going) count
+        live = [j["job_id"] for j in jobs if str(j.get("status") or "").lower() not in ("success", "fail", "failed", "")]
+        start = {"after": (min(live) - 1) if live else max([j["job_id"] for j in jobs] or [0]), "t": now()}
+        try:
+            FAILED_START.parent.mkdir(parents=True, exist_ok=True)
+            FAILED_START.write_text(json.dumps(start))
+        except OSError:
+            pass
+    _fr_cache["since"] = start.get("t")
     for j in jobs:
         j["drive"] = dev_name(j.get("devpath"))
         j["st"] = str(j.get("status") or "").lower()
         j["keys"] = _disc_keys(j)
-    failed = [j for j in jobs if j["st"] in ("fail", "failed") and _job_time(j) >= cutoff and j["keys"]]
+    failed = [j for j in jobs if j["st"] in ("fail", "failed") and j["job_id"] > start.get("after", 0)
+              and _job_time(j) >= cutoff and j["keys"]]
     health = jobhealth_all([j["job_id"] for j in failed])
     groups = {}
     for j in failed:                                        # newest first
@@ -8256,7 +8270,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/rip/titles":
                 return self.send_json({"titles": rip_titles(), "held": sorted(HOLD_JOBS)})
             if p == "/api/failed":
-                return self.send_json(failed_rips(fresh=True))
+                return self.send_json({"items": failed_rips(fresh=True), "since": _fr_cache.get("since")})
             if p == "/api/twoparts":
                 return self.send_json(twopart_list())
             if p == "/api/library/shows":
