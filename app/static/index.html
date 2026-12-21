@@ -156,6 +156,34 @@ label.f{display:block;font-size:12px;color:var(--dim);margin-bottom:4px}
 .fx-head .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
 .fx{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:14px;padding:14px;max-width:1300px;margin:0 auto}
 @media(max-width:900px){.fx{grid-template-columns:1fr}}
+/* phone: video stays on screen, cards in working order, roomier form (computer layout untouched) */
+@media(max-width:760px){
+  .fx{gap:10px;padding:0 8px calc(env(safe-area-inset-bottom) + 16px);grid-template-columns:minmax(0,1fr)}
+  .fx-player,.fx .card{min-width:0}
+  .fx>div{display:contents}
+  .fx .card{margin:0!important}
+  .fx-player{order:1;position:sticky;top:var(--fxh,52px);z-index:1;background:var(--bg);margin:0 -8px;padding:8px 8px 6px;border-bottom:1px solid var(--line)}
+  .fx-player video{border-radius:8px;max-height:32vh;aspect-ratio:auto}
+  .fx-player .vctl{flex-wrap:nowrap;overflow-x:auto;gap:6px;margin-top:6px;scrollbar-width:none}
+  .fx-player .vctl::-webkit-scrollbar{display:none}
+  .fx-player .vctl .btn{flex:none;padding:6px 8px}
+  .fx-player .vtime{min-width:0;flex:none;white-space:nowrap;font-size:11px}
+  .fx-player #atrack{flex:0 1 auto;min-width:70px;max-width:26vw;font-size:14px!important;padding-left:6px;padding-right:6px}
+  .fx-player #seek{margin:6px 0 0}
+  .fx-player #vinfo{display:none}
+  .fx-show{order:2}.fx-find{order:3}.fx-eps{order:4}.fx-subs{order:5}.fx-act{order:6}
+  .fx-showgrid{grid-template-columns:1fr 1fr!important}
+  .fx-showgrid>div:first-child{grid-column:1 / -1}
+  .fx-tmdbrow{flex-wrap:wrap}
+  .fx-tmdbrow select{min-width:0;flex:1 1 160px}
+  .eps{grid-template-columns:repeat(auto-fill,minmax(130px,1fr));max-height:34vh}
+  .ep{padding:9px 10px}
+  .subs{max-height:36vh}
+  .sub{padding:8px 10px}
+  #fixer input,#fixer select{font-size:16px}
+  #fixer .btn{min-height:40px}
+  #fixer .fx-act .btn{white-space:normal;height:auto;line-height:1.3;padding-top:9px;padding-bottom:9px}
+}
 video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:block}
 .vctl{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
 .vtime{font:13px var(--mono);color:var(--dim);min-width:120px}
@@ -261,6 +289,7 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
   </div>
   <div class="fx">
     <div>
+      <div class="fx-player">
       <div style="position:relative">
         <video id="vid" playsinline controls></video>
         <div class="overlay-msg" id="vmsg"></div>
@@ -275,8 +304,9 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
       </div>
       <input type="range" id="seek" min="0" max="100" step="1" value="0">
       <div class="small muted" id="vinfo" style="margin-top:4px"></div>
+      </div>
 
-      <div class="card" style="margin-top:14px">
+      <div class="card fx-find" style="margin-top:14px">
         <h2>Heard a line? Find the episode</h2>
         <div style="display:flex;gap:8px">
           <input type="text" id="phrase" placeholder="type a few words you hear…" onkeydown="if(event.key==='Enter')findPhrase()">
@@ -287,23 +317,23 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
     </div>
 
     <div>
-      <div class="card">
+      <div class="card fx-show">
         <h2>Show</h2>
-        <div style="display:grid;grid-template-columns:1fr 80px 70px;gap:8px">
+        <div class="fx-showgrid" style="display:grid;grid-template-columns:1fr 80px 70px;gap:8px">
           <div><label class="f">Name</label><input type="text" id="fx-show"></div>
           <div><label class="f">Year</label><input type="text" id="fx-year"></div>
           <div><label class="f">Season</label><input type="number" id="fx-season" min="0" onchange="loadSeason()"></div>
         </div>
-        <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
+        <div class="fx-tmdbrow" style="display:flex;gap:8px;margin-top:8px;align-items:center">
           <button class="btn sm" onclick="searchShow()">Look up on TMDb</button>
           <select id="fx-tmdb" style="flex:1" onchange="pickShow()"></select>
         </div>
       </div>
-      <div class="card">
+      <div class="card fx-eps">
         <h2>Episode</h2>
         <div class="eps" id="eps"><div class="empty">Look up the show first.</div></div>
       </div>
-      <div class="card">
+      <div class="card fx-subs">
         <h2 style="display:flex;align-items:center;gap:8px">Subtitles <span class="small muted" id="subsrc" style="text-transform:none;letter-spacing:0"></span></h2>
         <div class="small muted" style="margin-bottom:6px">Tap a line when you hear it to sync the text to the video.</div>
         <div class="subs" id="subs"><div class="empty" style="padding:10px">Pick an episode to see its subtitles.</div></div>
@@ -313,7 +343,7 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
           <span class="small mono" id="offsetLbl">0.0s</span>
         </div>
       </div>
-      <div class="card">
+      <div class="card fx-act">
         <button class="btn" style="width:100%;display:none" id="fxOkBtn" onclick="fxItsRight()">✔ The label is right</button>
         <button class="btn primary" style="width:100%;margin-top:8px" id="assignBtn" disabled onclick="assign()">Pick an episode</button>
         <div style="display:flex;gap:8px;margin-top:8px" id="fxRetryRow">
@@ -2103,6 +2133,7 @@ function openFixerFor(path, folder, guess, opts={}){
   $("#hits").innerHTML = ""; $("#phrase").value=""; $("#offset").value=0; $("#offsetLbl").textContent="0.0s";
   updateAssign();
   $("#fixer").classList.add("on"); document.body.style.overflow="hidden";
+  $("#fixer").style.setProperty("--fxh", ($("#fixer .fx-head").offsetHeight || 52) + "px");   // phone: video sticks just under the header
   restartAt(0, true);
   searchShow();
 }
