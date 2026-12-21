@@ -1382,6 +1382,8 @@ def drive_kick():
     _kick_boot["done"] = True
     run = running_now()
     busy = set(run.get("armdrives") or []) | {r.get("drive") for r in run.get("rips") or []}
+    # a drive with ANY active ARM job (countdown, info, ripping) already has ARM - never start it again
+    busy |= {j.get("drive") for j in arm_jobs(10).get("jobs", []) if j.get("active")}
     for dev in drives():
         dn = dev_name(dev)
         st = _kick.get(dn)
@@ -1391,7 +1393,8 @@ def drive_kick():
                 ts = 4 if st.get("label_ok") else 9      # 9: recently checked, unreadable - keep waiting
             else:
                 ok = bool(read_disc_label(dev))
-                st = _kick.setdefault(dn, {"since": now(), "tries": 0, "last": 0, "base": _last_job_id(), "handled": False})
+                st = _kick.setdefault(dn, {"since": now(), "tries": 0, "last": 0, "base": _last_job_id(),
+                                           "handled": boot and _recent_job_on(dn, hours=2)})
                 st.update(label_check=now(), label_ok=ok)
                 ts = 4 if ok else ts
         if ts == 9:
