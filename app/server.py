@@ -1600,7 +1600,7 @@ def status():
         td["eta"] = None
     h = health()
     alerts = health_alerts(h) + alerts
-    return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr), "redo_open": _redo_open(),
+    return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr), "redo_open": _redo_open(), "failed_open": len(failed_rips()),
             "organiser": {"runs": organiser_runs(6), "inbox": tv_inbox()}, "alerts": alerts,
             "tray": tray_status(), "drives": drive_info(), "drive_health": drive_health(), "links": {"arm": ARM_LINK, "tdarr": TDARR_LINK}, "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
 
@@ -6438,6 +6438,104 @@ def maybe_verify_nightly():
         jlog("nightly verify", e)
 
 
+# ------------------------------------------------------------------ failed rips not redone yet
+# Every ARM job that failed in the last 60 days and hasn't had a successful rip of the same disc since (same disc =
+# same volume label, or same title). 'Already ripped' refusals aren't failures. Dismiss hides a disc until it fails again.
+FAILED_DISMISS = Path("/mnt/scratch/pipeline-app/failed-dismissed.json")
+_fr_cache = {"t": 0, "d": []}
+
+
+def _fr_dismissed():
+    try:
+        return json.loads(FAILED_DISMISS.read_text())
+    except Exception:
+        return {}
+
+
+def _disc_keys(j):
+    lab = "" if _no_label(j.get("label")) else letters(j.get("label"))
+    tit = letters(j.get("title_manual") or j.get("title") or "")
+    if tit in ("notidentified", "unknown", "none"):
+        tit = ""
+    return {k for k in (("L" + lab) if lab else "", ("T" + tit) if tit else "") if k}
+
+
+def _job_time(j):
+    import datetime as _dt
+    try:
+        return _dt.datetime.fromisoformat(str(j.get("start_time"))[:19]).timestamp()
+    except Exception:
+        return 0
+
+
+def failed_rips(days=60, fresh=False):
+    if not fresh and now() - _fr_cache["t"] < 60:
+        return _fr_cache["d"]
+    try:
+        con = arm_db()
+        try:
+            cols = table_cols(con, "job")
+            want = [c for c in ("job_id", "title", "title_manual", "year", "video_type", "status", "start_time", "label",
+                                "logfile", "devpath", "disctype", "poster_url") if c in cols]
+            jobs = [dict(r) for r in con.execute(f"SELECT {','.join(want)} FROM job ORDER BY job_id DESC LIMIT 500")]
+        finally:
+            con.close()
+    except Exception as e:
+        jlog("failed rips", repr(e))
+        return _fr_cache["d"]
+    cutoff = now() - days * 86400
+    for j in jobs:
+        j["drive"] = dev_name(j.get("devpath"))
+        j["st"] = str(j.get("status") or "").lower()
+        j["keys"] = _disc_keys(j)
+    failed = [j for j in jobs if j["st"] in ("fail", "failed") and _job_time(j) >= cutoff and j["keys"]]
+    health = jobhealth_all([j["job_id"] for j in failed])
+    groups = {}
+    for j in failed:                                        # newest first
+        later_ok = any(o["st"] == "success" and o["job_id"] > j["job_id"] and o["keys"] & j["keys"] for o in jobs)
+        if later_ok:
+            continue
+        d = health.get(j["job_id"]) or jobhealth_note(j)
+        if (d or {}).get("tag") == "Already ripped":
+            continue
+        g = next((g for g in groups.values() if g["keys"] & j["keys"]), None)
+        if g is None:
+            name = j.get("title_manual") or j.get("title")
+            if _no_label(name) or letters(name or "") == "notidentified":
+                name = j.get("label") or f"job #{j['job_id']}"
+            g = groups[j["job_id"]] = {"key": sorted(j["keys"])[0], "keys": set(j["keys"]), "job_id": j["job_id"],
+                                       "title": clean_name(str(name)), "year": j.get("year"), "type": j.get("video_type"),
+                                       "label": j.get("label"), "drive": j["drive"], "when": _job_time(j),
+                                       "tag": (d or {}).get("tag") or "Failed", "hint": (d or {}).get("hint"),
+                                       "poster": j.get("poster_url"), "tries": 0, "drives": []}
+        g["keys"] |= j["keys"]
+        g["tries"] += 1
+        if j["drive"] and j["drive"] not in g["drives"]:
+            g["drives"].append(j["drive"])
+    active = [j for j in jobs if j["st"] not in ("success", "fail", "failed", "")]
+    dis = _fr_dismissed()
+    out = []
+    for g in groups.values():
+        if any(dis.get(k, 0) >= g["job_id"] for k in g["keys"]):
+            continue
+        g["ripping_now"] = any(a["keys"] & g["keys"] for a in active)
+        g["keys"] = sorted(g["keys"])
+        out.append(g)
+    out.sort(key=lambda g: -g["job_id"])
+    _fr_cache.update(t=now(), d=out)
+    return out
+
+
+def failed_dismiss(keys, job_id):
+    d = _fr_dismissed()
+    for k in keys:
+        d[str(k)] = max(int(job_id), int(d.get(str(k), 0)))
+    FAILED_DISMISS.parent.mkdir(parents=True, exist_ok=True)
+    FAILED_DISMISS.write_text(json.dumps(d))
+    _fr_cache["t"] = 0
+    return {"ok": True}
+
+
 # ------------------------------------------------------------------ redo list (discs to rip again)
 REDO_FILE = Path("/mnt/scratch/pipeline-app/redo.json")
 REDO_SEED = [
@@ -8157,6 +8255,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(tdarr_report(q["file"]))
             if p == "/api/rip/titles":
                 return self.send_json({"titles": rip_titles(), "held": sorted(HOLD_JOBS)})
+            if p == "/api/failed":
+                return self.send_json(failed_rips(fresh=True))
             if p == "/api/twoparts":
                 return self.send_json(twopart_list())
             if p == "/api/library/shows":
@@ -8501,6 +8601,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(tdarr_bump(b["file"]))
             if p == "/api/tdarr/pause":
                 return self.send_json(tdarr_pause(b["node"], b["paused"]))
+            if p == "/api/failed/dismiss":
+                return self.send_json(failed_dismiss(b["keys"], b["job_id"]))
             if p == "/api/arm/identify":
                 return self.send_json(arm_identify(b["job_id"]))
             if p == "/api/arm/title":

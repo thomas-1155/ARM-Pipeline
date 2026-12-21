@@ -381,7 +381,7 @@ function toast(msg, ms=4500){ const t=document.createElement("div"); t.className
 /* ---------------- sections + pages ---------------- */
 const SECTIONS = [
   {k:"home", icon:"🏠", label:"Home", subs:[["overview","Today"],["history","History"]]},
-  {k:"discs", icon:"💿", label:"Discs", subs:[["arm","Drive"],["redo","Redo list"]]},
+  {k:"discs", icon:"💿", label:"Discs", subs:[["arm","Drive"],["failed","Failed rips"],["redo","Redo list"]]},
   {k:"processing", icon:"⚙️", label:"Processing", subs:[["organiser","TV matching"],["unmatched","Unmatched"],["extras","Extras"],["tdarr","Encoding"]]},
   {k:"library", icon:"📚", label:"Library", subs:[["shows","Shows"],["cleanup","Cleanup"],["files","Files"]]},
   {k:"system", icon:"🛠", label:"System", subs:[["settings","Settings"],["logs","Logs"]]},
@@ -409,8 +409,8 @@ if (SECTIONS.some(x=>x.k===tab)) tab = SECTIONS.find(x=>x.k===tab).subs[0][0];
 function subBadge(k){
   if (!S) return "";
   const n = {unmatched:(S.stages.find(x=>x.key==="unmatched")||{}).count||0, extras:S.extras_review||0,
-             tdarr:(S.tdarr.errors||[]).length, redo:S.redo_open||0}[k] || 0;
-  return n ? `<span class="badge ${k==="tdarr"?"err":""}">${n}</span>` : "";
+             tdarr:(S.tdarr.errors||[]).length, redo:S.redo_open||0, failed:S.failed_open||0}[k] || 0;
+  return n ? `<span class="badge ${k==="tdarr"||k==="failed"?"err":""}">${n}</span>` : "";
 }
 function renderTabs(){
   const cur = secOf(tab);
@@ -431,7 +431,7 @@ function go(k){
   renderTabs(); render(); window.scrollTo(0,0);
 }
 window.onhashchange = () => { const k=location.hash.slice(1); if(k && k!==tab){ tab=k; renderTabs(); render(); } };
-const STATIC_TABS = ["logs","unmatched","cleanup","settings","search","extras","history","files","shows","redo"];
+const STATIC_TABS = ["logs","unmatched","cleanup","settings","search","extras","history","files","shows","redo","failed"];
 
 /* ---------------- polling ---------------- */
 async function poll(){
@@ -459,7 +459,7 @@ function trackTasks(){
 function render(){
   const v = $("#view");
   if (!S && !STATIC_TABS.includes(tab)) { v.innerHTML = `<div class="card"><span class="spin"></span> Loading…</div>`; return; }
-  const fn = ({overview, arm, organiser, tdarr, unmatched, logs, cleanup, settingsView, search, extras, history, files, shows, redo})[tab==="settings"?"settingsView":tab];
+  const fn = ({overview, arm, organiser, tdarr, unmatched, logs, cleanup, settingsView, search, extras, history, files, shows, redo, failed})[tab==="settings"?"settingsView":tab];
   if (fn) fn(v); else { tab = "overview"; overview(v); }
 }
 
@@ -1914,6 +1914,39 @@ async function verifyOk(i){
 
 /* ---------------- redo list ---------------- */
 let RD = null;
+/* ---------------- failed rips not redone yet ---------------- */
+let FR = null;
+async function failed(v){
+  if (!FR) v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
+  try { FR = await api("/api/failed"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
+  if (tab!=="failed") return;
+  const when = t => t ? new Date(t*1000).toLocaleString([], {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"}) : "";
+  const onRedo = x => (RD||[]).some(r=>!r.done && r.title.toLowerCase()===x.title.toLowerCase());
+  v.innerHTML = `
+    <div class="card"><h2>Failed rips (${FR.length})</h2>
+      <div class="small muted" style="margin-bottom:6px">Discs that failed in the last 60 days and haven't ripped successfully since (same label or title). They drop off by themselves once a rip of that disc works.</div>
+      ${FR.length ? FR.map((x,i)=>`<div class="row" style="align-items:flex-start;gap:10px">
+        <div class="main" style="flex:1;min-width:0">
+          <div class="t" style="font-weight:600">${esc(x.title)}${x.year?` <span class="muted">(${esc(x.year)})</span>`:""}</div>
+          <div class="small muted">#${x.job_id} · ${esc(x.label||"no label")} · ${esc((x.drives||[]).join(", ")||x.drive||"")} · ${when(x.when)}${x.tries>1?` · failed ${x.tries}×`:""}</div>
+          <div class="small" style="margin-top:3px"><span class="pill err">${esc(x.tag)}</span> ${x.hint?`<span class="muted">${esc(x.hint)}</span>`:""}</div>
+          ${x.ripping_now?`<div class="small" style="color:var(--run,#6aa3ff);margin-top:3px">⏳ Being ripped again right now</div>`:""}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+          ${onRedo(x) ? `<span class="pill">on Redo list</span>` : `<button class="btn sm" onclick="failedToRedo(${i})">➕ Redo list</button>`}
+          <button class="btn sm" onclick="failedDismiss(${i})">Dismiss</button></div></div>`).join("")
+      : `<div class="empty">🎉 No failed rips waiting – every disc that failed has ripped since.</div>`}</div>`;
+}
+async function failedToRedo(i){
+  const x = FR[i];
+  try { await api("/api/redo",{body:{action:"add", title:x.title, note:`Rip failed (${x.tag})${x.hint?" – "+x.hint:""}`}}); RD = await api("/api/redo"); toast("➕ Added to the Redo list"); failed($("#view")); poll(); }
+  catch(e){ toast("❌ "+esc(e.message)); }
+}
+async function failedDismiss(i){
+  const x = FR[i];
+  if (!await askConfirm(`Hide “${x.title}” from Failed rips?\n\nIt comes back if that disc fails again.`)) return;
+  try { await api("/api/failed/dismiss",{body:{keys:x.keys, job_id:x.job_id}}); failed($("#view")); poll(); } catch(e){ toast("❌ "+esc(e.message)); }
+}
 async function redo(v){
   if (!RD) v.innerHTML = `<div class="card"><span class="spin"></span></div>`;
   try { RD = await api("/api/redo"); } catch(e){ v.innerHTML = `<div class="alert error">${esc(e.message)}</div>`; return; }
