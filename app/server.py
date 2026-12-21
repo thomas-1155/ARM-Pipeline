@@ -325,6 +325,9 @@ def jobhealth_note(j):
     st = (j.get("status") or "").lower()
     if st == "success" and d["tag"] not in ("Already ripped",):
         d["tag"], d["hint"] = None, None                       # a finished rip keeps its error counts, no fail tag
+    if d["tag"] == "MakeMKV failed":
+        _mkv["t"] = 0                   # look at MakeMKV itself on the next pass (expired? can't see the drive?)
+        _stale["t"] = 0
     con = _jobhealth_db()
     try:
         con.execute("INSERT OR REPLACE INTO jobhealth VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -873,27 +876,113 @@ def arm_exec(shell_cmd, timeout=30, user="root"):
     return None
 
 
-_mkv = {"t": 0, "locked": None}
+_mkv = {"t": 0, "locked": None, "version": None, "update": None, "checked": 0}
+MKV_FIX = ("Fix: rebuild the ARM image with a newer MakeMKV – set ARG MKV= to the new version in ~/arm/makemkv-image/Dockerfile, "
+           "run  docker build -t arm-makemkv:<version> .  there, put that tag in ~/arm/docker-compose.yml and run  docker compose up -d  "
+           "(or a new beta key / a purchased key).")
 
 
-def check_makemkv():
-    """Every 30 min: is MakeMKV inside ARM refusing to run ('version too old' / expired beta key)?"""
-    if running_now().get("rip"):
-        _mkv["locked"] = False   # a rip is running, so MakeMKV works
-        return
-    if now() - _mkv["t"] < 1800:
+def check_makemkv(force=False):
+    """Every 30 min (and straight after a 'MakeMKV failed' rip): is MakeMKV inside ARM refusing to run ('This application
+    version is too old' / expired key)? Also notes its version, and when MakeMKV says a newer one is out - a heads-up
+    before the old one expires. Asking for the drive list is safe while a rip is running."""
+    if not force and now() - _mkv["t"] < 1800:
         return
     _mkv["t"] = now()
+    out = ARM_LOGS / ".mkvcheck.txt"
     try:
-        code = arm_exec("makemkvcon -r info disc:9999 2>/dev/null | grep -q 'MSG:5021'", timeout=90, user="arm")
+        arm_exec("timeout 80 makemkvcon -r --cache=1 info disc:9999 > /home/arm/logs/.mkvcheck.txt 2>&1", timeout=90, user="arm")
+        text = out.read_text(errors="replace") if out.exists() else ""
+    except Exception as e:
+        jlog("makemkv check failed", repr(e))
+        return
+    finally:
+        try:
+            out.unlink()
+        except OSError:
+            pass
+    msgs = [m.group(1) for m in re.finditer(r'^MSG:\d+,\d+,\d+,"([^"]*)"', text, re.M)]
+    if not msgs:
+        return                                    # MakeMKV didn't run at all - nothing to conclude
+    low = " ".join(msgs).lower()
+    v = re.search(r"MakeMKV v([\d.]+)", text)
+    _mkv.update(version=v.group(1) if v else None, checked=now(),
+                locked=bool(re.search(r"too old|has expired|evaluation period|registration key to continue", low)))
+    upd = next((m for m in msgs if re.search(r"new(er)? version|update is available", m, re.I)), None)
+    _mkv["update"] = upd
+    notify_once("makemkv_locked", f"❌ MakeMKV {_mkv['version'] or ''} inside ARM has expired (\"version too old\") – "
+                f"every disc will fail to open until it's updated.\n{MKV_FIX}", _mkv["locked"], True)
+    notify_once(f"makemkv_update:{upd}", f"ℹ️ MakeMKV says a newer version is out (you have {_mkv['version']}). "
+                f"Old versions stop working a while after a new one comes out, so update when you can.\n{MKV_FIX}",
+                bool(upd) and not _mkv["locked"], True)
+
+
+# ------------------------------------------------------------------ ARM can't see a replugged USB drive
+# A container gets its /dev entries when it starts. When a USB drive is reset or unplugged, Linux gives it new device
+# entries (the /dev/sgN MakeMKV uses gets a new number), and ARM keeps the dead old ones: MakeMKV then doesn't list that
+# drive and every rip in it fails. Spot that, and restart ARM once nothing is ripping or counting down.
+_stale = {"since": 0, "last_restart": 0, "told": False}
+
+
+def arm_devices_stale():
+    """Optical drives whose /dev entry inside ARM no longer matches the real device (missing or wrong number)."""
+    out = ARM_LOGS / ".devcheck.txt"
+    cmd = ("for d in /sys/block/sr* /sys/class/scsi_generic/sg*; do [ -e \"$d\" ] || continue; n=$(basename $d); "
+           "case $n in sg*) [ \"$(cat $d/device/type 2>/dev/null)\" = 5 ] || continue;; esac; "
+           "echo \"$n|$(cat $d/dev 2>/dev/null)|$(stat -c '%t:%T' /dev/$n 2>/dev/null)\"; done > /home/arm/logs/.devcheck.txt")
+    try:
+        arm_exec(cmd, timeout=15)
+        lines = out.read_text().split() if out.exists() else []
     except Exception:
+        return None
+    finally:
+        try:
+            out.unlink()
+        except OSError:
+            pass
+    bad = []
+    for ln in lines:
+        name, want, have = (ln.split("|") + ["", "", ""])[:3]
+        if not want:
+            continue
+        try:
+            wa, wb = (int(x) for x in want.split(":"))
+            ha, hb = (int(x, 16) for x in have.split(":")) if have else (-1, -1)
+        except ValueError:
+            continue
+        if (wa, wb) != (ha, hb):
+            bad.append(name)
+    return bad
+
+
+def arm_device_watch():
+    """Every couple of minutes. Restarts ARM (at most every 15 min) when a drive's entry went stale and ARM is idle."""
+    if now() - _stale.get("t", 0) < 120:
         return
-    if code is None:
+    _stale["t"] = now()
+    bad = arm_devices_stale()
+    if bad is None:
         return
-    _mkv["locked"] = code == 0
-    notify_once("makemkv_locked", "❌ MakeMKV has expired inside ARM (\"version too old\"), so discs won't rip properly.\n"
-                "Fix: a new free beta key (posted on the MakeMKV forum every ~2 months), a newer ARM image, or a purchased key.",
-                _mkv["locked"], setting("notify_errors"))
+    if not bad:
+        _stale.update(since=0, told=False)
+        return
+    _stale["since"] = _stale["since"] or now()
+    busy = [j for j in arm_jobs(8).get("jobs", []) if j.get("active")]
+    if busy or running_now().get("rip"):
+        if not _stale["told"] and now() - _stale["since"] > 600:
+            _stale["told"] = True
+            notify("info", f"💿 ARM can't see a drive that was reset or replugged ({', '.join(bad)}). It'll restart ARM by itself "
+                           f"once the current rip finishes.")
+        return
+    if now() - _stale["last_restart"] < 900:
+        return
+    _stale["last_restart"] = now()
+    r = arm_safe_restart()
+    tidy_note(f"A drive was reset/replugged ({', '.join(bad)}) and ARM still had its old device entry – "
+              + ("restarted ARM so it can use the drive again" if r.get("ok") else f"couldn't restart ARM: {r.get('msg')}"))
+    if r.get("ok"):
+        notify("info", "💿 A drive was reset or replugged, so ARM was restarted to see it again. Put the disc back in if it was ejected.")
+        _stale.update(since=0, told=False)
 
 
 PRECHECK = {}   # job_id -> {"state", "titles", "arm_pick", "best", "runtime", ...}
@@ -1583,7 +1672,7 @@ def status():
             alerts.append({"level": "warn", "text": f"ARM job '{j.get('title')}' is a TV series with Main Feature ON - only one episode will rip", "tab": "arm"})
     enrich_jobs(arm.get("jobs", []))
     if _mkv["locked"]:
-        alerts.append({"level": "error", "text": "MakeMKV has expired (\"version too old\") – discs won't rip until it has a new key or version", "tab": "arm"})
+        alerts.append({"level": "error", "text": f"MakeMKV {_mkv.get('version') or ''} has expired (\"version too old\") – every disc will fail until it's updated", "tab": "arm"})
     for j in arm.get("jobs", []):
         if j.get("active") and j.get("duplicate"):
             alerts.append({"level": "warn", "text": f"'{j.get('title')}' is already in your library ({j['duplicate']['folder']}) – abandon the rip if you don't need it", "tab": "arm"})
@@ -8024,6 +8113,7 @@ def watch_loop():
                 show_checklist_bg()      # keeps the Shows page ready to open instantly
             subs_to_library()
             check_makemkv()
+            arm_device_watch()
             migrate_off_nas()
             maybe_backup()
             maybe_verify_nightly()
