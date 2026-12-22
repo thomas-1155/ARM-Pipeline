@@ -1842,6 +1842,37 @@ def copy_with_progress(src, dst, task, base=0, span=100):
     shutil.copystat(src, dst)
 
 
+def land(tmp, final):
+    """Put a finished file (or a folder of them) at `final` in one step, so Tdarr never sees half of it. Tdarr's
+    queue folders live on the P366 since Dec 2026 - a rename can't cross machines, so then: copy next to it under a
+    hidden .part name (Tdarr ignores those), check the size, rename into place, delete the original."""
+    tmp, final = Path(tmp), Path(final)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(tmp, final)
+        return
+    except OSError as e:
+        if e.errno != 18:            # EXDEV: different filesystem
+            raise
+    if tmp.is_dir():
+        final.mkdir(parents=True, exist_ok=True)
+        for f in sorted(tmp.rglob("*")):
+            rel = f.relative_to(tmp)
+            if f.is_dir():
+                (final / rel).mkdir(parents=True, exist_ok=True)
+            else:
+                land(f, final / rel)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return
+    part = final.with_name("." + final.name + ".part")
+    shutil.copyfile(tmp, part)
+    if part.stat().st_size != tmp.stat().st_size:
+        part.unlink(missing_ok=True)
+        raise OSError(f"the copy of {final.name} came out a different size – the original was kept")
+    os.rename(part, final)
+    tmp.unlink()
+
+
 def move_file(src, dst, task, base=0, span=100):
     """Move across filesystems with progress (copy then delete), or rename if on the same one."""
     Path(dst).parent.mkdir(parents=True, exist_ok=True)
@@ -1887,7 +1918,7 @@ def assign_episode(src, show_dir, show_name, season, episode):
         task["msg"] = f"copying to staging as {final.name}"
         move_file(str(src), str(tmp), task, 0, 95)
         final_dir.mkdir(parents=True, exist_ok=True)
-        os.rename(tmp, final)  # same filesystem -> instant, so Tdarr never sees a partial file
+        land(tmp, final)  # in one step, so Tdarr never sees a partial file (works across to the P366 too)
         chown_tree(READY / show_dir)
         shutil.rmtree(stage, ignore_errors=True)
         remove_if_empty(src.parent)
@@ -3391,7 +3422,7 @@ def unidentified_to_movie(folder, title, year, replace=False):
     stage = STAGING / uuid.uuid4().hex[:8] / name
     stage.mkdir(parents=True)
     os.rename(vids[-1], stage / f"{name}.mkv")   # biggest title = the movie (same SSD, instant)
-    os.rename(stage, DONE_MOV / name)
+    land(stage, DONE_MOV / name)
     shutil.rmtree(stage.parent, ignore_errors=True)
     chown_tree(DONE_MOV / name)
     rest = [v.name for v in vids[:-1]]
@@ -3910,10 +3941,7 @@ def move_by_hand(paths, root_key, rel):
             dst = dest / src.name
             if dst.exists():
                 raise FileExistsError(f"'{src.name}' already exists there – rename one first")
-            try:
-                os.rename(src, dst)
-            except OSError:
-                shutil.move(str(src), str(dst))
+            land(src, dst)
             chown_tree(dst) if dst.is_dir() else None
             record("moved", _ssd_label(dst), f"from {_ssd_label(src.parent)}")
             moved += 1
@@ -4783,7 +4811,7 @@ def split_unmatched(path, show, year, season):
                 os.rename(out, keep)
                 sent.append(f"E{n:02d} already in Jellyfin – left in Unmatched")
             else:
-                os.rename(out, final)
+                land(out, final)
                 sent.append(f"E{n:02d} → Tdarr")
         chown_tree(READY / show_dir)
         shutil.rmtree(stage, ignore_errors=True)
@@ -5028,7 +5056,7 @@ def cut_playall_checked(path, show, year, season, auto=False):
                     out.unlink(missing_ok=True)
                     skipped.append(f"E{n:02d}: already waiting in Tdarr's queue")
                     continue
-                shutil.move(str(out), dst)
+                land(out, dst)
                 done.append({"episode": n, "from": hms_s(a), "to": hms_s(b), "match": round(sc[best] * 100)})
             shutil.rmtree(stage, ignore_errors=True)
             if done:
@@ -5132,7 +5160,7 @@ def cut_playall_manual(path, show, year, season, pieces):
                     out.unlink(missing_ok=True)
                     failed.append(f"{tag}: already waiting in Tdarr's queue")
                     continue
-                shutil.move(str(out), dst)
+                land(out, dst)
                 done.append({"episode": tag, "from": hms_s(a), "to": hms_s(b)})
             if done:
                 chown_tree(READY / show_dir)
@@ -8196,7 +8224,7 @@ def extras_approve(job_id, rows, title=None, year=None):
                 stage.mkdir(parents=True, exist_ok=True)
                 move_file(src, str(stage / dst.name), task, 100 * i / n, 100 / n)
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                os.rename(stage / dst.name, dst)
+                land(stage / dst.name, dst)
                 shutil.rmtree(stage, ignore_errors=True)
                 chown_tree(dst.parent)
             else:  # encode on the Ripper, then only the finished MKV goes to the NAS
