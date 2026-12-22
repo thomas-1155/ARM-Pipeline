@@ -1676,6 +1676,17 @@ async function undoChange(id){ if(!await askConfirm("Undo this rename?")) return
 async function undoRun(run){ if(!await askConfirm("Undo every rename from this run?")) return; try{ const r = await api("/api/changes/undo",{body:{run}}); toast(`↶ Undid ${r.undone.length} change(s)` + (r.problems.length?"<br>⚠ "+r.problems.map(esc).join("<br>"):""), 9000); shows($("#view"), true); }catch(e){ toast("❌ "+esc(e.message)); } }
 const SHX = new Set();   // shows opened up
 function shToggle(k){ SHX.has(k) ? SHX.delete(k) : SHX.add(k); shows($("#view")); }
+async function shRefresh(b){
+  b.disabled = true; b.innerHTML = `<span class="spin"></span>`;
+  try {
+    const r = await api("/api/shows/refresh",{body:{name:b.dataset.n, year:b.dataset.y}});
+    if (r.pending) toast("↻ The whole library is being checked right now – this show is included", 6000);
+    else if (SH) { const k = s => `${s.name}|${s.year||""}`, i = SH.findIndex(s=>k(s)===`${b.dataset.n}|${b.dataset.y}`);
+      if (r.show) { if (i>=0) SH[i] = r.show; else SH.push(r.show); } else if (i>=0) SH.splice(i,1);
+      toast(r.show ? `↻ ${esc(b.dataset.n)} refreshed` : `${esc(b.dataset.n)} has no episodes left in the library`, 4000); }
+    shows($("#view"));
+  } catch(e){ toast("❌ "+esc(e.message), 8000); b.disabled = false; b.textContent = "↻"; }
+}
 async function shows(v, force){
   if (!SH || force) {
     const quiet = force === "poll" && SH;     // background re-check: keep showing the library, no spinner
@@ -1738,6 +1749,7 @@ async function shows(v, force){
         <div style="display:flex;align-items:flex-start;gap:8px"><div style="flex:1;min-width:0"><div style="font-weight:700;font-size:16px">${esc(x.name)} ${x.year?`<span class="muted" style="font-weight:500">(${esc(x.year)})</span>`:""}</div>
           <div class="small muted">${x.complete ? "✔ complete" : x.gaps ? `${x.gaps} episode${x.gaps>1?"s":""} missing` : x.not_started.length ? "more seasons to rip" : x.tmdb_id ? "" : "couldn't check TMDb – counts may be incomplete"}${x.status && x.status!=="Ended" ? ` · ${esc(x.status.toLowerCase())}` : ""}</div></div>
           ${x.complete ? `<span class="pill ok">complete</span>` : x.gaps ? `<span class="pill warn">gaps</span>` : ""}
+          <button class="btn sm" title="Re-read this show's folders and check it against TMDb again" data-n="${esc(x.name)}" data-y="${esc(x.year||"")}" onclick="shRefresh(this)">↻</button>
           <button class="btn sm" data-k="${esc(key)}" onclick="shToggle(this.dataset.k)">Collapse ˄</button></div>
         ${(()=>{ const rs = vOf(x); if (!rs.length) return ""; const w = rs.filter(r=>r.verdict==="wrong").length, u = rs.filter(r=>r.verdict==="unsure").length;
           const why = {}; rs.filter(r=>r.verdict==="unsure").forEach(r=>{ const k=String(r.detail).replace(/\(.*?\)|\d+%|E\d+/g,"").trim(); why[k]=(why[k]||0)+1; });

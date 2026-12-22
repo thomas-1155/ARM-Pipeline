@@ -4037,7 +4037,8 @@ def _is_extras_dir(name):
     return n in JF_EXTRA_DIRS or n in {v.lower() for v in EXTRA_CATS.values()}
 
 
-def _scan_eps(root, where, shows):
+def _scan_eps(root, where, shows, only=None):
+    """Read episode numbers from a TV root. only = a show key (letters(name)+year): just that show's folders."""
     if not root.exists():
         return
     for sd in root.iterdir():
@@ -4045,6 +4046,8 @@ def _scan_eps(root, where, shows):
             continue
         m = FOLDER_RE.match(sd.name)
         name, year = (m.group("name"), m.group("year")) if m else (sd.name, "")
+        if only is not None and letters(name) + year != only:
+            continue
         sh = shows.setdefault(letters(name) + year, {"name": name, "year": year, "seasons": {}})
         for f in sd.rglob("*"):
             if f.suffix.lower() not in VIDEO_EXT or "/_trash/" in str(f):
@@ -4117,8 +4120,49 @@ def show_checklist(force=False):
     shows = {}
     _scan_eps(TVSHOWS, "library", shows)
     _scan_eps(READY, "pipeline", shows)
-    out = []
-    for sh in shows.values():
+    out = [_show_entry(sh) for sh in shows.values()]
+    out.sort(key=lambda x: re.sub(r"^(the|a|an)\s+", "", x["name"].lower()))
+    _shows.update(t=now(), data=out)
+    _shows_save(out)
+    return out
+
+
+def _shows_save(out):
+    try:
+        tmp = SHOWS_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out, default=str))
+        os.replace(tmp, SHOWS_CACHE)
+        _shows["disk"] = None
+    except Exception as e:
+        jlog("shows cache save failed", repr(e))
+
+
+def show_refresh_one(name, year):
+    """↻ on one show: re-read just its folders and ask TMDb again (fresh episode counts), then swap its entry into
+    the cached list - seconds, instead of re-checking the whole library."""
+    key = letters(name) + str(year or "")
+    _tvmeta.pop((letters(name), str(year or "")), None)
+    shows = {}
+    _scan_eps(TVSHOWS, "library", shows, only=key)
+    _scan_eps(READY, "pipeline", shows, only=key)
+    entry = _show_entry(shows[key]) if key in shows else None
+    if not _shows_lock.acquire(blocking=False):      # a whole-library check is running: it will include this show
+        return {"ok": True, "pending": True, "show": entry}
+    try:
+        data = list(_shows["data"] or _shows.get("disk") or [])
+        data = [x for x in data if letters(x["name"]) + str(x.get("year") or "") != key]
+        if entry:
+            data.append(entry)
+        data.sort(key=lambda x: re.sub(r"^(the|a|an)\s+", "", x["name"].lower()))
+        _shows["data"] = data
+        _shows_save(data)
+    finally:
+        _shows_lock.release()
+    return {"ok": True, "show": entry}
+
+
+def _show_entry(sh):
+    if True:
         meta = _tv_meta(sh["name"], sh["year"]) or {}
         seasons = []
         for n in sorted(sh["seasons"]):
@@ -4143,19 +4187,9 @@ def show_checklist(force=False):
                             "pipeline": sorted(box["pipeline"] - box["library"]), "missing": missing, "extra": extra})
         others = sorted(k for k, v in (meta.get("seasons") or {}).items() if k > 0 and v and k not in sh["seasons"])
         complete = all(not x["missing"] and not x["extra"] and x["total"] for x in seasons) and not others
-        out.append({"name": sh["name"], "year": sh["year"], "poster": meta.get("poster"), "tmdb_id": meta.get("id"),
-                    "status": meta.get("status"), "seasons": seasons, "not_started": others, "complete": complete,
-                    "gaps": sum(len(x["missing"]) for x in seasons), "extras": sum(len(x["extra"]) for x in seasons), "unreadable": sh.get("unreadable", [])[:30]})
-    out.sort(key=lambda x: re.sub(r"^(the|a|an)\s+", "", x["name"].lower()))
-    _shows.update(t=now(), data=out)
-    try:
-        tmp = SHOWS_CACHE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(out, default=str))
-        os.replace(tmp, SHOWS_CACHE)
-        _shows["disk"] = None
-    except Exception as e:
-        jlog("shows cache save failed", repr(e))
-    return out
+        return {"name": sh["name"], "year": sh["year"], "poster": meta.get("poster"), "tmdb_id": meta.get("id"),
+                "status": meta.get("status"), "seasons": seasons, "not_started": others, "complete": complete,
+                "gaps": sum(len(x["missing"]) for x in seasons), "extras": sum(len(x["extra"]) for x in seasons), "unreadable": sh.get("unreadable", [])[:30]}
 
 
 
@@ -8762,6 +8796,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json({"task": twopart_join(b["key"])})
             if p == "/api/twoparts/ignore":
                 return self.send_json(twopart_ignore(b["key"]))
+            if p == "/api/shows/refresh":
+                return self.send_json(show_refresh_one(str(b.get("name", "")), str(b.get("year") or "")))
             if p == "/api/shows/resort":
                 return self.send_json({"task": resort_show(b["show"], bool(b.get("fresh_subs")))})
             if p == "/api/verify/fix-all":
