@@ -2197,12 +2197,11 @@ async function settingsView(v){
       <div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm" onclick="testPve()">Test connection</button></div>
     </div>
     <div class="card"><h2>Tdarr: 4K traffic control</h2>
-      <div class="small muted">Tdarr's free version can't send a file to a particular node, so the app steers it. The 4K node runs 2 workers but never two 4K encodes at once – while it runs a 4K and the next file is 4K too, it drops to 1 worker until something else is next. The Ripper's node does one encode at a time, 4K included (switch below to keep it off 4K while a disc rips). Changes only happen when the situation changes, so what you set by hand in Tdarr in between is left alone. Each change shows in Latest activity.</div>
+      <div class="small muted">Tdarr's free version can't send a file to a particular node, so the app steers it. The 4K node always runs its encode workers but never two 4K at once – a TV/DVD file is moved ahead of a second 4K for it. The Ripper's node only does health checks, except while the 4K node is on a 4K: then it gets one encode worker (4K allowed) so the queue keeps moving. Changes only happen when the target changes, so what you set by hand in Tdarr in between is left alone. Each change shows in Latest activity.</div>
       ${tog("tdarr_auto_workers","Steer Tdarr's nodes automatically")}
       ${txt("tdarr_big_node","The 4K node (name in Tdarr)","P366Node")}
       ${txt("tdarr_small_node","The Ripper's node","RipperNode")}
-      ${num("tdarr_big_workers","4K node's normal number of workers","")}
-      ${tog("tdarr_small_4k_while_ripping","Let the Ripper's node take 4K while a disc is ripping","Off: while a rip runs, a TV/DVD file is put ahead of any 4K for it, or it's paused if only 4K is left")}
+      ${num("tdarr_big_workers","4K node's encode workers","")}
     </div>
     <div class="card"><h2>Notifications (Telegram)</h2>
       <div class="small muted">The app is the only thing that messages you. Errors always come through; everything else is optional.</div>
