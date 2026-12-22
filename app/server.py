@@ -4073,6 +4073,7 @@ def show_checklist_bg(force=False):
 # (independent of the file), falling back to the .srt Jellyfin saved next to an episode.
 WHISPER_DIR = Path("/mnt/scratch/pipeline-app/whisper")
 VERIFY = {"running": False, "task": None, "last_error": None, "subs_error": None}
+VERIFY_Q = []          # checks asked for while one was running: [{"show", "only_new", "full"}], run in order
 _whisper = {"model": None}
 _verify_lock = threading.Lock()
 
@@ -5710,8 +5711,31 @@ def verify_start(show=None, only_new=False, quiet=False, full=False):
             _shows["t"] = 0
         finally:
             VERIFY["running"] = False
+            _verify_next()
     VERIFY["task"] = start_task("verify", f"episode {'re-scan' if full else 'check'} – {show or 'all shows'}", job)
     return VERIFY["task"]
+
+
+def verify_request(show=None, only_new=False, full=False):
+    """The 🔎 buttons: start now, or queue behind the running check (same show/kind isn't queued twice)."""
+    with _verify_lock:
+        if VERIFY["running"]:
+            item = {"show": show, "only_new": only_new, "full": full}
+            if item not in VERIFY_Q:
+                VERIFY_Q.append(item)
+            return {"queued": VERIFY_Q.index(item) + 1, "queue": len(VERIFY_Q)}
+    return {"task": verify_start(show, only_new, full=full)}
+
+
+def _verify_next():
+    """Called as a check ends: start the next queued one, if any."""
+    while VERIFY_Q:
+        nxt = VERIFY_Q.pop(0)
+        try:
+            verify_start(nxt["show"], nxt["only_new"], full=nxt["full"])
+            return
+        except Exception as e:
+            jlog("queued episode check couldn't start", nxt, repr(e))
 
 
 def verify_results():
@@ -5726,6 +5750,7 @@ def verify_results():
                                          "best_season": bse if bse is not None else se,
                                          "score": sc, "best_score": bsc, "detail": detail, "ts": ts})
     return {"running": VERIFY["running"], "task": VERIFY["task"], "shows": out,
+            "queue": [("full re-scan – " if q["full"] else "") + (q["show"] or "all shows") for q in VERIFY_Q],
             "last_run": max((r[9] for r in rows), default=None), "nightly": bool(setting("verify_nightly")),
             "hour": int(setting("verify_hour") or 3)}
 
@@ -8583,7 +8608,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/redo":
                 return self.send_json(redo_update(b))
             if p == "/api/verify/start":
-                return self.send_json({"task": verify_start(b.get("show") or None, bool(b.get("only_new")), full=bool(b.get("full")))})
+                return self.send_json(verify_request(b.get("show") or None, bool(b.get("only_new")), full=bool(b.get("full"))))
             if p == "/api/verify/fix":
                 return self.send_json(verify_fix(b["path"], b["episode"], b.get("season")))
             if p == "/api/library/delete":

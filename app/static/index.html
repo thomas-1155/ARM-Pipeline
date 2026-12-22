@@ -414,6 +414,7 @@ function subBadge(k){
 }
 function renderTabs(){
   const cur = secOf(tab);
+  const keepPa = ($("#sub")?.dataset.tab === tab && $("#pa")) ? $("#pa").innerHTML : "";
   $("#tabs").innerHTML = SECTIONS.map(x=>{
     const errs = x.subs.some(s=>s[0]==="tdarr") && S && (S.tdarr.errors||[]).length;
     const n = x.subs.filter(([k])=>k!=="redo" && k!=="failed").reduce((t,[k])=> t + (+((subBadge(k).match(/>(\d+)</)||[])[1]||0)), 0);
@@ -423,6 +424,8 @@ function renderTabs(){
   const pg = PAGES[tab];
   $("#sub").innerHTML = (sub && sub.length>1 ? `<div class="subnav">${sub.map(([k,l])=>`<button class="${k===tab?"on":""}" onclick="go('${k}')">${l}${subBadge(k)}</button>`).join("")}</div>` : "")
     + (pg ? `<div class="ph"><div><div class="pt">${pg[0]}</div>${pg[1]?`<div class="pd">${pg[1]}</div>`:""}</div><div class="pa" id="pa"></div></div>` : "");
+  $("#sub").dataset.tab = tab;
+  if (keepPa && $("#pa")) $("#pa").innerHTML = keepPa;      // same page: keep its buttons (the status redraw runs every 5 s)
 }
 function go(k){
   const sec = SECTIONS.find(x=>x.k===k);
@@ -1668,7 +1671,7 @@ async function shows(v, force){
   if (tab!=="shows") return;
   clearTimeout(VRT); if (VR.running) VRT = setTimeout(()=>{ if (tab==="shows") shows($("#view")); }, 8000);
   const vtask = (S?.tasks||[]).find(t=>t.id===VR.task);
-  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="tpScan()">🧩 Two-parters</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" title="Have Jellyfin re-read the library (after moving or fixing folders)" onclick="jfScan()">📺 Scan Jellyfin</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
+  const pa = $("#pa"); if (pa) pa.innerHTML = `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="tpScan()">🧩 Two-parters</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" title="Have Jellyfin re-read the library (after moving or fixing folders)" onclick="jfScan()">📺 Scan Jellyfin</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
   const vOf = x => VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || [];
   const verdictMap = x => { const m = {}; vOf(x).forEach(r=>String(r.episode).split("-").forEach(e=>m[`${r.season}|${+e}`]=r)); return m; };
   const wrong = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="wrong").map(r=>({...r, show:x})));
@@ -1726,7 +1729,7 @@ async function shows(v, force){
               const r = vm[`${se.season}|${n}`], isX = (se.extra||[]).some(e=>e.episode===n), vc = isX ? " xtra" : r ? (r.verdict==="wrong"?" bad":r.verdict==="ok"?" chk":"") : "";
               const click = c==="lib" && se.paths?.[n] ? ` style="cursor:pointer" onclick="reviewEp(this.dataset.p)" data-p="${esc(se.paths[n])}"` : "";
               return `<span class="epc ${c}${vc}"${click} title="E${n}: ${isX?"doesn't exist – season has "+se.total+" episodes · ":""}${{lib:"in Jellyfin",pipe:"being encoded",miss:"missing"}[c]}${r?" · "+esc(r.detail):""}${click?" – tap to review":""}">${n}</span>`; }).join("")}</div></div>`; }).join("")}
-        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" ${VR.running?"disabled":""} data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="verifyStart(this.dataset.show)">🔎 Check this show's episodes</button>
           <button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="tpScan(this.dataset.show)">🧩 Look for two-parters</button>
           <button class="btn sm primary" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="fixDialog(this.dataset.show)">💡 Suggested fixes</button>
           <button class="btn sm" data-show="${esc(x.year?`${x.name} (${x.year})`:x.name)}" onclick="resortShow(this.dataset.show)">🔀 Re-sort from scratch</button></div>
@@ -1736,7 +1739,8 @@ async function shows(v, force){
       </div></div>`;
   v.innerHTML = `
     ${VR.running ? `<div class="alert info" style="cursor:default">🔎 <b>Checking episodes…</b> ${esc(vtask?.msg||"starting – the first run downloads the speech model (~150 MB)")}
-        <div class="bar"><i style="width:${vtask?.progress||0}%"></i></div><div class="small muted" style="margin-top:4px">Listens to three 30-second bits of each episode and compares them with every episode's subtitles. Roughly 15–30 s per episode.</div></div>` : ""}
+        <div class="bar"><i style="width:${vtask?.progress||0}%"></i></div><div class="small muted" style="margin-top:4px">Listens to three 30-second bits of each episode and compares them with every episode's subtitles. Roughly 15–30 s per episode.</div>
+        ${(VR.queue||[]).length ? `<div class="small" style="margin-top:4px">⏳ Next: ${VR.queue.map(esc).join(" → ")}</div>` : ""}</div>` : ""}
     ${tpHtml()}
     ${wrong.length ? `<div class="card" style="border-color:rgba(240,100,106,.45)"><h2 style="color:var(--err);display:flex;align-items:center;gap:10px;flex-wrap:wrap">Probably mislabelled (${wrong.length})
         <button class="btn sm primary" style="margin-left:auto;text-transform:none;letter-spacing:0" onclick="fixAllWrong(${wrong.length})">✨ Fix all ${wrong.length}</button></h2>
@@ -1812,9 +1816,13 @@ async function toExtra(path){
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 window.VWRONG = [];
+function _vqToast(r, started){
+  if (r.queued) toast(`⏳ Added to the queue (#${r.queued}) – it starts when the current check finishes`, 6000);
+  else { MINE.add(r.task); toast(started); }
+}
 async function verifyStart(show){
   if (!await askConfirm(show ? `Check every episode of ${show}?` : "Check every episode in your TV library?\n\nIt runs in the background on the Ripper – roughly 15–30 s per episode – and messages you if anything looks mislabelled.")) return;
-  try { const r = await api("/api/verify/start",{body:{show}}); MINE.add(r.task); toast("🔎 Episode check started"); setTimeout(()=>shows($("#view")), 1500); }
+  try { const r = await api("/api/verify/start",{body:{show}}); _vqToast(r, "🔎 Episode check started"); setTimeout(()=>shows($("#view")), 1500); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 function _wrongList(){ return SH.flatMap(x => (VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || []).filter(r=>r.verdict==="wrong")); }
@@ -1825,7 +1833,7 @@ async function autofixNow(){
 }
 async function verifyFull(){
   if (!await askConfirm("Full re-scan of every TV show?\n\n• Episodes that aren't confirmed: fresh subtitles are downloaded for every episode, each is compared with the whole show (all seasons), and when an episode's own subtitle looks wrong the next-best one is tried.\n• Confirmed (green) episodes: only re-checked against the subtitles already saved – no downloads.\n\nRuns in the background and can take several hours. If OpenSubtitles' daily download limit runs out, it carries on with saved subtitles and the nightly run picks up the rest.")) return;
-  try { const r = await api("/api/verify/start",{body:{full:true}}); MINE.add(r.task); toast("🔁 Full re-scan started"); setTimeout(()=>shows($("#view")), 1500); }
+  try { const r = await api("/api/verify/start",{body:{full:true}}); _vqToast(r, "🔁 Full re-scan started"); setTimeout(()=>shows($("#view")), 1500); }
   catch(e){ toast("❌ "+esc(e.message), 9000); }
 }
 async function verifyFix(i){
