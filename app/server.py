@@ -2599,6 +2599,7 @@ DEFAULTS = {
     "pve_fingerprint": "",  # SHA-256 of its certificate, pinned the first time it answers
     # Tdarr: keep 4K off the Ripper and never two 4K encodes at once on the P366
     "tdarr_auto_workers": False, "tdarr_big_node": "P366Node", "tdarr_small_node": "RipperNode", "tdarr_big_workers": 2,
+    "tdarr_tv_backlog": 6,
 }
 SECRET_KEYS = {"telegram_token", "jellyfin_api_key", "ha_token", "pve_token"}
 _settings = None
@@ -7130,11 +7131,14 @@ def tdarr_pause(node_id, paused):
 
 
 # ------------------------------------------------------------------ 4K traffic control for Tdarr's two nodes
-# Tdarr's free version can't send a file to a particular node, so the app does it by steering: while a 4K file is
-# at the front of the queue the Ripper's node is paused (it can't grab it), and when two 4K encodes would run at
-# the same time on the P366 it drops to one transcode worker (4K x265 needs ~6 GB each). It only acts when the
-# situation changes, so whatever you set by hand in between is left alone.
-_TW = {"t": 0, "big": None, "small": None, "paused_by_us": False, "note": None}
+# Tdarr's free version can't send a file to a particular node, so the app steers it every 10 s:
+#   P366 (the 4K node): 1 worker, or 2 while more than tdarr_tv_backlog TV episodes are waiting. Never two 4K at
+#     once (~6 GB each): while it's running a 4K, a TV episode is kept at the front of the queue for its second
+#     worker; with no TV/DVD files left to give it, it goes back to 1 worker.
+#   Ripper: always 1 worker. It may take a 4K when nothing is ripping; while a rip is running it's paused whenever
+#     a 4K is next in line, and unpaused as soon as one isn't.
+# It only changes a setting when the situation changes, so whatever you set by hand in between is left alone.
+_TW = {"t": 0, "big": None, "small_lim": None, "small": None, "paused_by_us": False, "note": None, "bumped": None}
 
 
 def _is4k(h):
@@ -7153,49 +7157,77 @@ def tdarr_alter_workers(node_id, want, have, kind="transcodecpu"):
     _tdarr_cache["t"] = 0
 
 
+def _set_workers(node, name, key, want, why):
+    lim = (node.get("workerLimits") or {}).get("transcodecpu")
+    if lim is None:
+        if not _TW["note"]:
+            _TW["note"] = f"Tdarr didn't report {name}'s worker counts, so its worker number isn't steered"
+            tidy_note("⚠ " + _TW["note"])
+        return
+    if want != _TW[key]:
+        _TW[key] = want
+        if int(lim) != want:
+            tdarr_alter_workers(node["_id"], want, int(lim))
+            tidy_note(f"🎞 {name}: {want} worker{'s' if want != 1 else ''} – {why}")
+            jlog("tdarr workers:", name, want, why)
+
+
 def tdarr_worker_watch():
-    if not setting("tdarr_auto_workers") or now() - _TW["t"] < 20:
+    if not setting("tdarr_auto_workers") or now() - _TW["t"] < 10:
         return
     _TW["t"] = now()
     _tdarr_cache["t"] = 0
     st = tdarr_status()
     if st.get("error"):
         return
+    bn, sn = setting("tdarr_big_node"), setting("tdarr_small_node")
     nodes = {(n.get("nodeName") or n.get("_id")): n for n in tdarr_nodes()}
-    big, small = nodes.get(setting("tdarr_big_node")), nodes.get(setting("tdarr_small_node"))
+    big, small = nodes.get(bn), nodes.get(sn)
     q = st.get("queue") or []
     head4k = [_is4k(x.get("height")) for x in q[:2]] + [False, False]
-    running4k_big = any(_is4k(w.get("height")) for w in st["workers"] if w.get("node") == setting("tdarr_big_node"))
-    # P366: one worker while a second 4K encode would otherwise start alongside the first
+    others = [x for x in q if not _is4k(x.get("height"))]
+    tv = [x for x in others if str(x.get("file") or "").startswith("/tvready/")]
+    r4_big = sum(1 for w in st["workers"] if w.get("node") == bn and _is4k(w.get("height")))
+    ripping = bool(running_now().get("rip"))
     if big:
-        lim = (big.get("workerLimits") or {}).get("transcodecpu")
-        want = 1 if ((running4k_big and head4k[0]) or (not running4k_big and head4k[0] and head4k[1])) else int(setting("tdarr_big_workers"))
-        if lim is None:
-            if not _TW["note"]:
-                _TW["note"] = "Tdarr didn't report the P366's worker counts, so its worker number isn't steered (Ripper pausing still works)"
-                tidy_note("⚠ " + _TW["note"])
-        elif want != _TW["big"]:
-            _TW["big"] = want
-            if int(lim) != want:
-                tdarr_alter_workers(big["_id"], want, int(lim))
-                msg = (f"{setting('tdarr_big_node')} down to 1 worker – two 4K encodes would have run at once" if want == 1
-                       else f"{setting('tdarr_big_node')} back to {want} workers")
-                tidy_note("🎞 " + msg)
-                jlog("tdarr workers:", msg)
-    # Ripper: paused while a 4K file is first or second in line, so it can't pick it up
+        busy_tv = len(tv) > int(setting("tdarr_tv_backlog"))
+        if r4_big and not others:
+            want, why = 1, "a 4K is running and only 4K is left to start"
+        elif busy_tv:
+            want, why = int(setting("tdarr_big_workers")), f"{len(tv)} TV episodes waiting"
+        else:
+            want, why = 1, "TV backlog cleared"
+        _set_workers(big, bn, "big", want, why)
+        # its second worker must not pick up a second 4K: keep a TV episode (or any non-4K) at the front
+        if want >= 2 and head4k[0] and (r4_big or head4k[1]):
+            pick = (tv or others)[0]["file"]
+            if pick != _TW["bumped"]:
+                _TW["bumped"] = pick
+                tdarr_bump(pick)
+                jlog("tdarr: moved to the front so the P366 doesn't start a second 4K:", pick)
     if small:
-        want_pause = head4k[0] or head4k[1]
+        _set_workers(small, sn, "small_lim", 1, "the Ripper does one encode at a time")
+        # while ripping, a 4K at the front would go to the Ripper if it's the one free: put a TV/DVD file ahead
+        # of it so the Ripper keeps working; only with nothing but 4K left is it paused
+        if ripping and head4k[0] and others:
+            pick = (tv or others)[0]["file"]
+            if pick != _TW["bumped"]:
+                _TW["bumped"] = pick
+                tdarr_bump(pick)
+                jlog("tdarr: moved to the front so the Ripper (ripping) doesn't take a 4K:", pick)
+            head4k[0] = False
+        want_pause = ripping and head4k[0]
         paused = bool(small.get("nodePaused") or (small.get("config") or {}).get("nodePaused"))
         if want_pause != _TW["small"]:
             _TW["small"] = want_pause
             if want_pause and not paused:
                 tdarr_pause(small["_id"], True)
                 _TW["paused_by_us"] = True
-                tidy_note(f"🎞 {setting('tdarr_small_node')} paused – a 4K file is next in Tdarr's queue")
+                tidy_note(f"🎞 {sn} paused – a disc is ripping and a 4K is next in Tdarr's queue")
             elif not want_pause and paused and _TW["paused_by_us"]:
                 tdarr_pause(small["_id"], False)
                 _TW["paused_by_us"] = False
-                tidy_note(f"🎞 {setting('tdarr_small_node')} unpaused – no 4K waiting")
+                tidy_note(f"🎞 {sn} unpaused – " + ("nothing is ripping" if not ripping else "no 4K next in line"))
 
 
 def base_name(p):

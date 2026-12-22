@@ -2197,11 +2197,12 @@ async function settingsView(v){
       <div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm" onclick="testPve()">Test connection</button></div>
     </div>
     <div class="card"><h2>Tdarr: 4K traffic control</h2>
-      <div class="small muted">Tdarr's free version can't send a file to a particular node, so the app steers it: while a 4K file is next in the queue the Ripper's node is paused so it can't take it, and when two 4K encodes would run at once on the P366 it drops to one worker (each needs about 6 GB). It only changes things when the situation changes – what you set by hand in Tdarr in between is left alone. Every change shows in Latest activity.</div>
-      ${tog("tdarr_auto_workers","Steer 4K encodes automatically")}
-      ${txt("tdarr_big_node","Node that does 4K (name in Tdarr)","P366Node")}
-      ${txt("tdarr_small_node","Node to keep 4K away from","RipperNode")}
-      ${num("tdarr_big_workers","Its normal number of CPU workers","")}
+      <div class="small muted">Tdarr's free version can't send a file to a particular node, so the app steers it. The 4K node runs 1 worker, or 2 while the TV backlog is big – never two 4K encodes at once (while it runs a 4K, a TV episode is moved to the front for its second worker). The Ripper's node does one encode at a time; it can take a 4K when nothing is ripping, and is paused while a rip runs and a 4K is next in line. Changes only happen when the situation changes, so what you set by hand in Tdarr in between is left alone. Each change shows in Latest activity.</div>
+      ${tog("tdarr_auto_workers","Steer Tdarr's nodes automatically")}
+      ${txt("tdarr_big_node","The 4K node (name in Tdarr)","P366Node")}
+      ${txt("tdarr_small_node","The Ripper's node","RipperNode")}
+      ${num("tdarr_big_workers","4K node's workers when the TV backlog is big","")}
+      ${num("tdarr_tv_backlog","…when more TV episodes than this are waiting","")}
     </div>
     <div class="card"><h2>Notifications (Telegram)</h2>
       <div class="small muted">The app is the only thing that messages you. Errors always come through; everything else is optional.</div>
