@@ -673,7 +673,7 @@ function healthCard(){
     ${pc.error ? `<div class="small muted">Can't read it right now – ${esc(pc.error)}</div>` : `
       ${pc.tdarr_disk ? dk("Tdarr SSD", pc.tdarr_disk, pc.tdarr_disk.used_pct >= 90) : ""}
       ${tiles(tile("CPU temp", pc.cpu_temp!=null?Math.round(pc.cpu_temp)+"°C":"–", pc.cpu_temp!=null && pc.cpu_temp >= (window.SET?.cpu_temp_warn_c ?? 90)?"color:var(--err)":""),
-              tile(`CPU use (${pc.cores||"?"} threads)`, pc.cpu_pct!=null?Math.round(pc.cpu_pct)+"%":"–"),
+              tile("Threads busy", pc.cpu_pct!=null && pc.cores ? `${(pc.cpu_pct/100*pc.cores).toFixed(1)}<span class="muted" style="font-size:14px"> / ${pc.cores}</span>` : "–"),
               tile("Memory", pcMem!=null?Math.round(pcMem)+"%":"–"))}`}</div>`;
   return `<div class="card"><h2>${pc ? "Health" : "Ripper health"}</h2>
     ${pc ? sub("Ripper") : ""}
