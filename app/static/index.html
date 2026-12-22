@@ -1668,7 +1668,7 @@ async function shows(v, force){
   if (tab!=="shows") return;
   clearTimeout(VRT); if (VR.running) VRT = setTimeout(()=>{ if (tab==="shows") shows($("#view")); }, 8000);
   const vtask = (S?.tasks||[]).find(t=>t.id===VR.task);
-  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="tpScan()">🧩 Two-parters</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
+  const pa = $("#pa"); if (pa) pa.innerHTML = VR.running ? "" : `<button class="btn sm" onclick="verifyStart()">🔎 Check all episodes</button><button class="btn sm" onclick="verifyFull()">🔁 Full re-scan</button><button class="btn sm" onclick="tpScan()">🧩 Two-parters</button><button class="btn sm" onclick="autofixNow()">🌙 Auto-fix</button><button class="btn sm" title="Have Jellyfin re-read the library (after moving or fixing folders)" onclick="jfScan()">📺 Scan Jellyfin</button><button class="btn sm" onclick="shows($('#view'), true)">↻</button>`;
   const vOf = x => VR.shows[`${x.name} (${x.year})`] || VR.shows[x.name] || [];
   const verdictMap = x => { const m = {}; vOf(x).forEach(r=>String(r.episode).split("-").forEach(e=>m[`${r.season}|${+e}`]=r)); return m; };
   const wrong = SH.flatMap(x => vOf(x).filter(r=>r.verdict==="wrong").map(r=>({...r, show:x})));
