@@ -6997,16 +6997,18 @@ def redo_update(b):
 
 
 # ------------------------------------------------------------------ Tdarr controls
-TDARR_SERVER_DIR = Path(E("TDARR_SERVER_DIR", "/mnt/scratch/tdarr/server"))
-TDARR_LOG_DIRS = [Path("/mnt/scratch/tdarr/logs"), Path("/mnt/scratch/tdarr/configs")]
+# Where Tdarr's job reports can be read from the Ripper, newest wins: the P366 server's reports (a read-only share
+# mounted here), then RipperNode's own logs, then the old Ripper Tdarr's folders (reports from before the move).
+TDARR_REPORT_DIRS = [Path(x) for x in E("TDARR_REPORT_DIRS", "/mnt/scratch/tdarr/p366-reports:/mnt/scratch/tdarr/node-logs:"
+                                           "/mnt/scratch/tdarr/server:/mnt/scratch/tdarr/logs").split(":") if x]
 
 
 def tdarr_report(file):
-    """Tdarr's job report for a file (why it failed), read from the Tdarr server folder on the SSD."""
+    """Tdarr's job report for a file (why it failed), from the P366's report share or RipperNode's logs."""
     name = base_name(file)
     stem = Path(name).stem
     cands = []
-    for root in [TDARR_SERVER_DIR, *TDARR_LOG_DIRS]:
+    for root in TDARR_REPORT_DIRS:
         if not root.exists():
             continue
         for dp, dns, fns in os.walk(root):
@@ -7033,9 +7035,13 @@ def tdarr_report(file):
             if p.suffix == ".log" and len(lines) > 300:   # a shared log: just the part about this file
                 lines = lines[max(0, hits[-1] - 40): hits[-1] + 160]
             important = [l for l in lines if re.search(r"error|fail|not found|no such|invalid|cannot|unable|exit code|code: [1-9]", l, re.I)]
-            return {"found": str(p).replace("/mnt/scratch/", "Ripper SSD/"), "important": important[-25:], "lines": lines[-250:]}
-    return {"found": None, "searched": [str(r) for r in [TDARR_SERVER_DIR, *TDARR_LOG_DIRS] if r.exists()],
-            "hint": "No job report mentioning this file was found. Open Tdarr → Status → Transcode: Error/Cancelled → Report."}
+            where = str(p).replace("/mnt/scratch/tdarr/p366-reports", "P366 Tdarr").replace("/mnt/scratch/", "Ripper SSD/")
+            return {"found": where, "important": important[-25:], "lines": lines[-250:]}
+    looked = [str(r) for r in TDARR_REPORT_DIRS if r.exists()]
+    return {"found": None, "searched": looked,
+            "hint": ("No job report mentioning this file was found. " if any("p366" in x for x in looked) else
+                     "The P366's job reports aren't shared with the Ripper yet, so only RipperNode's logs were searched. ")
+                    + "Open Tdarr → Status → Transcode: Error/Cancelled → Report."}
 
 
 def tdarr_clear(files):
@@ -7660,8 +7666,9 @@ BACKUP_ITEMS = [  # (source, name inside the archive)
     (HOST_HOME / "arm" / "docker-compose.yml", "arm/docker-compose.yml"),
     (HOST_HOME / "arm" / ".env", "arm/.env"),
     (HOST_HOME / "arm" / "pipeline-app", "arm/pipeline-app"),
-    (Path("/mnt/scratch/tdarr/server"), "tdarr/server"),     # Tdarr's database, flows and libraries
-    (Path("/mnt/scratch/tdarr/configs"), "tdarr/configs"),   # incl. the HandBrake preset (handbrake/)
+    # Tdarr's server (database, flows, libraries) now lives in container 304 on the P366 - Proxmox backs it up nightly.
+    (Path("/mnt/scratch/tdarr/node-configs"), "tdarr/node-configs"),   # RipperNode's settings + the HandBrake presets
+    (HOST_HOME / "arm" / "tdarr-node" / "docker-compose.yml", "arm/tdarr-node/docker-compose.yml"),
     (HOST_HOME / "scripts", "scripts"),
     (HOST_HOME / ".config" / "ripper-telegram.env", "config/ripper-telegram.env"),
     (HOST_HOME / ".mkv-episode-matcher" / "config.json", "mkv-episode-matcher/config.json"),
