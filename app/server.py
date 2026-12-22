@@ -1090,7 +1090,7 @@ def precheck_disc(j):
             PRECHECK[jid] = {"state": "error", "error": "MakeMKV has expired"}
             return
         titles = _parse_makemkv_info(text)
-        cfg_min, cfg_max = int(j.get("minlength") or 600), int(j.get("maxlength") or 99999)
+        cfg_min, cfg_max = int(j.get("minlength") or 360), int(j.get("maxlength") or 99999)
         cand = [t for t in titles if cfg_min <= t["dur"] <= cfg_max]
         arm_pick = sorted(cand, key=lambda t: (-t.get("chapters", 0), -t.get("size", 0), t["id"]))[0] if cand else None
         tm = tmdb_movie_info(j.get("title") or "", j.get("year") or "")
@@ -8007,7 +8007,7 @@ def extras_disarm(job_id):
     x = extras_get(job_id)
     if not x or x["state"] != "armed":
         raise RuntimeError("not armed")
-    arm_set_config(job_id, MAINFEATURE=1, MINLENGTH="600", MAXLENGTH="99999")
+    arm_set_config(job_id, MAINFEATURE=1, MINLENGTH="360", MAXLENGTH="99999")
     arm_set_job(job_id, video_type="movie", video_type_manual="movie")
     with _hist_lock:
         con = hist_db()
