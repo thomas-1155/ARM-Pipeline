@@ -1248,6 +1248,13 @@ def tdarr_status():
                 return time.mktime(time.strptime(str(v)[:19], "%Y-%m-%dT%H:%M:%S"))
             except Exception:
                 return 0
+        heights = {}
+        for f in files:
+            vs = [x for x in ((f.get("ffProbeData") or {}).get("streams") or []) if x.get("codec_type") == "video"]
+            if vs:
+                heights[f.get("_id") or f.get("file")] = vs[0].get("height")
+        for w in out["workers"]:
+            w["height"] = heights.get(w.get("file"))
         out["health_workers"] = [w for w in out["workers"] if "health" in str(w.get("type") or "").lower()]
         out["workers"] = [w for w in out["workers"] if "health" not in str(w.get("type") or "").lower()]
         active = {w["file"] for w in out["workers"] if w.get("file")}
@@ -2590,6 +2597,8 @@ DEFAULTS = {
     # the P366 (Proxmox host running Tdarr): read-only API token with the PVEAuditor role, for the Health card
     "pve_url": "https://10.10.1.14:8006", "pve_node": "pvenas", "pve_name": "P366", "pve_token": "",
     "pve_fingerprint": "",  # SHA-256 of its certificate, pinned the first time it answers
+    # Tdarr: keep 4K off the Ripper and never two 4K encodes at once on the P366
+    "tdarr_auto_workers": False, "tdarr_big_node": "P366Node", "tdarr_small_node": "RipperNode", "tdarr_big_workers": 2,
 }
 SECRET_KEYS = {"telegram_token", "jellyfin_api_key", "ha_token", "pve_token"}
 _settings = None
@@ -7120,6 +7129,75 @@ def tdarr_pause(node_id, paused):
     return {"ok": True}
 
 
+# ------------------------------------------------------------------ 4K traffic control for Tdarr's two nodes
+# Tdarr's free version can't send a file to a particular node, so the app does it by steering: while a 4K file is
+# at the front of the queue the Ripper's node is paused (it can't grab it), and when two 4K encodes would run at
+# the same time on the P366 it drops to one transcode worker (4K x265 needs ~6 GB each). It only acts when the
+# situation changes, so whatever you set by hand in between is left alone.
+_TW = {"t": 0, "big": None, "small": None, "paused_by_us": False, "note": None}
+
+
+def _is4k(h):
+    try:
+        return float(h) >= 1600
+    except (TypeError, ValueError):
+        return False
+
+
+def tdarr_alter_workers(node_id, want, have, kind="transcodecpu"):
+    h = {"x-api-key": TDARR_KEY} if TDARR_KEY else {}
+    step = "increase" if want > have else "decrease"
+    for _ in range(abs(int(want) - int(have))):
+        http_json(f"{TDARR_URL}/api/v2/alter-worker-limit", "POST",
+                  {"data": {"nodeID": node_id, "process": step, "workerType": kind}}, h)
+    _tdarr_cache["t"] = 0
+
+
+def tdarr_worker_watch():
+    if not setting("tdarr_auto_workers") or now() - _TW["t"] < 20:
+        return
+    _TW["t"] = now()
+    _tdarr_cache["t"] = 0
+    st = tdarr_status()
+    if st.get("error"):
+        return
+    nodes = {(n.get("nodeName") or n.get("_id")): n for n in tdarr_nodes()}
+    big, small = nodes.get(setting("tdarr_big_node")), nodes.get(setting("tdarr_small_node"))
+    q = st.get("queue") or []
+    head4k = [_is4k(x.get("height")) for x in q[:2]] + [False, False]
+    running4k_big = any(_is4k(w.get("height")) for w in st["workers"] if w.get("node") == setting("tdarr_big_node"))
+    # P366: one worker while a second 4K encode would otherwise start alongside the first
+    if big:
+        lim = (big.get("workerLimits") or {}).get("transcodecpu")
+        want = 1 if ((running4k_big and head4k[0]) or (not running4k_big and head4k[0] and head4k[1])) else int(setting("tdarr_big_workers"))
+        if lim is None:
+            if not _TW["note"]:
+                _TW["note"] = "Tdarr didn't report the P366's worker counts, so its worker number isn't steered (Ripper pausing still works)"
+                tidy_note("⚠ " + _TW["note"])
+        elif want != _TW["big"]:
+            _TW["big"] = want
+            if int(lim) != want:
+                tdarr_alter_workers(big["_id"], want, int(lim))
+                msg = (f"{setting('tdarr_big_node')} down to 1 worker – two 4K encodes would have run at once" if want == 1
+                       else f"{setting('tdarr_big_node')} back to {want} workers")
+                tidy_note("🎞 " + msg)
+                jlog("tdarr workers:", msg)
+    # Ripper: paused while a 4K file is first or second in line, so it can't pick it up
+    if small:
+        want_pause = head4k[0] or head4k[1]
+        paused = bool(small.get("nodePaused") or (small.get("config") or {}).get("nodePaused"))
+        if want_pause != _TW["small"]:
+            _TW["small"] = want_pause
+            if want_pause and not paused:
+                tdarr_pause(small["_id"], True)
+                _TW["paused_by_us"] = True
+                tidy_note(f"🎞 {setting('tdarr_small_node')} paused – a 4K file is next in Tdarr's queue")
+            elif not want_pause and paused and _TW["paused_by_us"]:
+                tdarr_pause(small["_id"], False)
+                _TW["paused_by_us"] = False
+                tidy_note(f"🎞 {setting('tdarr_small_node')} unpaused – no 4K waiting")
+
+
 def base_name(p):
     return str(p).rsplit("/", 1)[-1]
 
@@ -8435,6 +8513,10 @@ def watch_loop():
             subs_to_library()
             check_makemkv()
             arm_device_watch()
+            try:
+                tdarr_worker_watch()
+            except Exception as e:
+                jlog("tdarr worker watch", repr(e))
             migrate_off_nas()
             maybe_backup()
             maybe_verify_nightly()
