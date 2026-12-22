@@ -2701,6 +2701,7 @@ def health():
 # Read-only: a Proxmox API token whose user only has PVEAuditor, and only GETs. Proxmox uses its own certificate,
 # so the app pins that certificate's fingerprint the first time and refuses to send the token anywhere else after.
 _pve = {"t": 0, "d": None, "busy": False}
+P366_SHARE = Path(E("P366_SHARE", "/mnt/scratch/tdarr/p366"))   # the P366's read-only share: status/ and reports/
 
 
 def _pve_fp_ok(fp):
@@ -2753,6 +2754,12 @@ def _pve_refresh():
              "cores": (st.get("cpuinfo") or {}).get("cpus"),
              "mem_total": mem.get("total"), "mem_avail": mem.get("available") or mem.get("free"),
              "uptime": st.get("uptime")}
+        try:   # its CPU temperature: written every 15 s on the P366 into a folder it shares read-only with the Ripper
+            j = json.loads((P366_SHARE / "status" / "p366.json").read_text())
+            if now() - float(j.get("t", 0)) < 120 and float(j.get("cpu_temp") or 0) > 0:
+                d["cpu_temp"] = round(float(j["cpu_temp"]), 1)
+        except (OSError, ValueError, TypeError):
+            pass
         try:   # Tdarr's SSD on the P366 is mounted here over NFS, so its free space is visible from the Ripper
             if os.path.ismount(DONE_MOV):
                 u = shutil.disk_usage(DONE_MOV)
@@ -6999,7 +7006,7 @@ def redo_update(b):
 # ------------------------------------------------------------------ Tdarr controls
 # Where Tdarr's job reports can be read from the Ripper, newest wins: the P366 server's reports (a read-only share
 # mounted here), then RipperNode's own logs, then the old Ripper Tdarr's folders (reports from before the move).
-TDARR_REPORT_DIRS = [Path(x) for x in E("TDARR_REPORT_DIRS", "/mnt/scratch/tdarr/p366-reports:/mnt/scratch/tdarr/node-logs:"
+TDARR_REPORT_DIRS = [Path(x) for x in E("TDARR_REPORT_DIRS", "/mnt/scratch/tdarr/p366/reports:/mnt/scratch/tdarr/node-logs:"
                                            "/mnt/scratch/tdarr/server:/mnt/scratch/tdarr/logs").split(":") if x]
 
 
@@ -7035,7 +7042,7 @@ def tdarr_report(file):
             if p.suffix == ".log" and len(lines) > 300:   # a shared log: just the part about this file
                 lines = lines[max(0, hits[-1] - 40): hits[-1] + 160]
             important = [l for l in lines if re.search(r"error|fail|not found|no such|invalid|cannot|unable|exit code|code: [1-9]", l, re.I)]
-            where = str(p).replace("/mnt/scratch/tdarr/p366-reports", "P366 Tdarr").replace("/mnt/scratch/", "Ripper SSD/")
+            where = str(p).replace("/mnt/scratch/tdarr/p366/reports", "P366 Tdarr").replace("/mnt/scratch/", "Ripper SSD/")
             return {"found": where, "important": important[-25:], "lines": lines[-250:]}
     looked = [str(r) for r in TDARR_REPORT_DIRS if r.exists()]
     return {"found": None, "searched": looked,
