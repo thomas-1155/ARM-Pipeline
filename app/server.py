@@ -5047,6 +5047,105 @@ def cut_playall_checked(path, show, year, season, auto=False):
     return start_task("split", f"{src.name} – cutting checked episodes", job)
 
 
+# ------------------------------------------------------------------ ✂ cut by hand: you pick where each episode is
+def playall_info(path, show, year, season):
+    """What the cut-by-hand page needs: length, chapter marks, TMDb's episodes for the season and which ones you
+    already have (in Jellyfin or waiting in Tdarr's queue)."""
+    src = safe_under(path, UNMATCHED, DONE_TV)
+    se = int(season)
+    eps = []
+    meta = _tv_meta(clean_name(show), year) or {}
+    if meta.get("id"):
+        try:
+            r = tmdb(f"/tv/{meta['id']}/season/{se}")
+            eps = [{"episode": e["episode_number"], "name": e.get("name"), "runtime": e.get("runtime")}
+                   for e in r.get("episodes", [])]
+        except Exception as e:
+            jlog("cut by hand: TMDb season lookup failed", show, se, repr(e))
+    return {"duration": probe(str(src))["duration"] or 0, "chapters": chapter_starts(src),
+            "have": sorted(_have_eps(clean_name(show), se)), "episodes": eps}
+
+
+def cut_playall_manual(path, show, year, season, pieces):
+    """✂ Cut by hand: cut each piece you marked (start/end in seconds) out of the play-all with a straight copy - no
+    re-encode, so it takes seconds - and send it to Tdarr as '<show> SxxEyy - from play-all'. The play-all stays."""
+    src = safe_under(path, UNMATCHED, DONE_TV)
+    se = int(season)
+    show = clean_name(show)
+    if not show:
+        raise ValueError("the show's name is needed")
+    show_dir = f"{show} ({year})" if year else show
+    dur = probe(str(src))["duration"] or 0
+    if not isinstance(pieces, list) or not 1 <= len(pieces) <= 40:
+        raise ValueError("mark between 1 and 40 pieces")
+    have, plan, used = _have_eps(show, se), [], set()
+    for k, x in enumerate(pieces, 1):
+        try:
+            a, b, n = float(x["start"]), float(x["end"]), int(x["episode"])
+            n2 = int(x["to"]) if x.get("to") not in (None, "", 0, "0") else n
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"piece {k}: needs an episode, a start and an end")
+        if not 1 <= n <= n2 <= 999 or n2 - n > 3:
+            raise ValueError(f"piece {k}: episode number isn't right")
+        if not (0 <= a < b <= dur + 1):
+            raise ValueError(f"piece {k}: the end has to be after the start, inside the play-all ({hms_s(dur)})")
+        if b - a < 30:
+            raise ValueError(f"piece {k}: only {b - a:.0f} s long – that's not an episode")
+        nums = set(range(n, n2 + 1))
+        if nums & used:
+            raise ValueError(f"piece {k}: E{n:02d} is marked twice")
+        if nums & have:
+            raise ValueError(f"piece {k}: E{min(nums & have):02d} is already in your library or Tdarr's queue – "
+                             "remove that copy first if this one is the better one")
+        used |= nums
+        tag = f"E{n:02d}" + (f"-E{n2:02d}" if n2 != n else "")
+        plan.append((tag, a, min(b, dur)))
+
+    def job(task):
+        stage = STAGING / uuid.uuid4().hex[:8]
+        stage.mkdir(parents=True, exist_ok=True)
+        final_dir = READY / show_dir / f"Season {se:02d}"
+        done, failed = [], []
+        try:
+            for k, (tag, a, b) in enumerate(plan):
+                task["progress"] = int(100 * k / len(plan))
+                task["msg"] = f"cutting {tag}"
+                out = stage / f"{show} S{se:02d}{tag} - from play-all.mkv"
+                r = subprocess.run(["nice", "-n", "15", "ffmpeg", "-v", "error", "-y", "-ss", f"{a:.3f}", "-i", str(src),
+                                    "-map", "0", "-c", "copy", "-t", f"{b - a:.3f}", "-map_chapters", "-1", str(out)],
+                                   capture_output=True, text=True, timeout=3600)
+                got = probe(str(out))["duration"] if out.exists() else 0
+                if r.returncode != 0 or not got or abs(got - (b - a)) > 10:
+                    out.unlink(missing_ok=True)
+                    failed.append(f"{tag}: ffmpeg couldn't cut it ({(r.stderr or '').strip()[:120] or 'wrong length'})")
+                    continue
+                final_dir.mkdir(parents=True, exist_ok=True)
+                dst = final_dir / out.name
+                if dst.exists():
+                    out.unlink(missing_ok=True)
+                    failed.append(f"{tag}: already waiting in Tdarr's queue")
+                    continue
+                shutil.move(str(out), dst)
+                done.append({"episode": tag, "from": hms_s(a), "to": hms_s(b)})
+            if done:
+                chown_tree(READY / show_dir)
+            note = src.parent / ".playall-manual.json"
+            try:
+                old = json.loads(note.read_text()) if note.exists() else []
+            except Exception:
+                old = []
+            note.write_text(json.dumps(old + [{"t": now(), "file": src.name, "cut": done, "failed": failed}]))
+            msg = f"cut by hand: {', '.join(d['episode'] for d in done) or 'nothing'}" + (f"; {len(failed)} failed" if failed else "")
+            record("organised", f"{show_dir} S{se:02d}: play-all", msg)
+            task["msg"] = msg + " – sent to Tdarr, the play-all stays in Unmatched"
+            _shows["t"] = 0
+            if failed and not done:
+                raise RuntimeError("; ".join(failed))
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    return start_task("split", f"{src.name} – cutting {len(plan)} piece(s) by hand", job)
+
+
 def season_status(show, year, se):
     """Which episodes of a season (per TMDb, aired ones) are NOT in your Jellyfin library yet, and which ones there
     the episode check flagged as mislabelled. Episodes still in Tdarr's queue don't count - not 'in the library' yet."""
@@ -8623,6 +8722,8 @@ class H(BaseHTTPRequestHandler):
                                         "name": s.get("title") or s.get("name"),
                                         "year": (s.get("release_date") or s.get("first_air_date") or "")[:4]}
                                        for s in r.get("results", []) if s.get("media_type") in ("movie", "tv")][:8])
+            if p == "/api/playall/info":
+                return self.send_json(playall_info(q["path"], q.get("show", ""), q.get("year", ""), q.get("season", 1)))
             if p == "/api/tmdb/season":
                 r = tmdb(f"/tv/{int(q['id'])}/season/{int(q['season'])}")
                 return self.send_json([{"episode": e["episode_number"], "name": e.get("name"), "runtime": e.get("runtime"),
@@ -8847,6 +8948,9 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/assign":
                 tid = assign_episode(b["path"], b["show_dir"], b["show_name"], b["season"], b["episode"])
                 return self.send_json({"ok": True, "task": tid})
+            if p == "/api/playall/cut":
+                return self.send_json({"task": cut_playall_manual(b["path"], b.get("show", ""), b.get("year", ""),
+                                                                  b.get("season", 1), b.get("pieces"))})
             if p == "/api/split/playall":
                 return self.send_json({"task": cut_playall_checked(b["path"], b["show"], b.get("year", ""), b["season"])})
             if p == "/api/split/unmatched":

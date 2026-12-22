@@ -1093,6 +1093,114 @@ function tdarr(v){
       <div style="margin-top:8px"><a class="small" href="${(S.links||{}).tdarr || "http://10.10.1.77:8265"}" target="_blank">Open Tdarr ↗</a></div></div>`;
 }
 
+// ------------------------------------------------------------------ ✂ cut by hand
+let CP = null;
+const tsec = v => { v = String(v||"").trim(); if (!v) return NaN; const p = v.split(":").map(Number); if (p.some(isNaN)) return NaN; return p.reduce((t,x)=>t*60+x, 0); };
+const tfmt = t => { t = Math.max(0, t||0); const h = Math.floor(t/3600), m = Math.floor(t%3600/60), sec = (t%60).toFixed(1).padStart(4,"0"); return `${h}:${String(m).padStart(2,"0")}:${sec}`; };
+function cpPos(){ const v = $("#cvid"); return CP && CP.play ? CP.play.start + ((v && v.currentTime) || 0) : 0; }
+async function cutHand(fi, xi){
+  const f = UN.folders[fi], x = f.files[xi];
+  CP = {open:true, path:x.path, name:base(x.path), show:f.guess.show, year:f.guess.year||"", season:f.guess.season||1, pieces:[], gen:0, hls:null, info:null};
+  openModal(`<h3>✂ Cut by hand</h3><div class="small muted mono" style="margin:-6px 0 10px">${esc(CP.name)}</div>
+    <video id="cvid" playsinline style="width:100%;aspect-ratio:16/9;border-radius:10px;background:#000"></video>
+    <div id="cmsg" class="small muted" style="min-height:18px"></div>
+    <input type="range" id="cseek" min="0" max="1" value="0" style="width:100%">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:4px 0 8px">
+      ${[-60,-10,-1].map(d=>`<button class="btn sm" onclick="cpJump(${d})">${d}s</button>`).join("")}
+      <button class="btn sm" onclick="const v=$('#cvid'); v.paused?v.play():v.pause()">⏯</button>
+      ${[1,10,60].map(d=>`<button class="btn sm" onclick="cpJump(${d})">+${d}s</button>`).join("")}
+      <span class="mono small" id="ctime" style="margin-left:auto">–</span></div>
+    <div id="cchap" class="small"></div>
+    <div class="card" style="margin:10px 0 0;padding:12px">
+      <div style="display:grid;grid-template-columns:1fr 90px;gap:8px">
+        <div><label class="f">Show</label><input type="text" id="cshow" value="${esc(CP.show)}" onchange="cpInfo()"></div>
+        <div><label class="f">Season</label><input type="number" id="cseason" value="${esc(CP.season)}" min="0" onchange="cpInfo()"></div></div>
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-top:8px">
+        <div><label class="f">Episode</label><select id="cep"><option>loading…</option></select></div>
+        <div><label class="f">…through (two in one piece)</label><select id="cep2"><option value="">just that one</option></select></div></div>
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-top:8px">
+        <div><label class="f">Starts at</label><div style="display:flex;gap:6px"><input type="text" id="cstart" placeholder="0:00:00.0" class="mono" style="min-width:0"><button class="btn sm" onclick="$('#cstart').value=tfmt(cpPos());cpCheck()" title="Use where the video is now">⬇ now</button></div></div>
+        <div><label class="f">Ends at</label><div style="display:flex;gap:6px"><input type="text" id="cend" placeholder="0:11:30.0" class="mono" style="min-width:0"><button class="btn sm" onclick="$('#cend').value=tfmt(cpPos());cpCheck()" title="Use where the video is now">⬇ now</button></div></div></div>
+      <div id="cnote" class="small muted" style="margin-top:6px;min-height:18px"></div>
+      <button class="btn sm" style="margin-top:6px" onclick="cpAdd()">＋ Add this piece</button>
+    </div>
+    <div id="cpieces" style="margin-top:10px"></div>
+    <div class="small muted" style="margin-top:8px">Cut with a straight copy (no re-encode), so it takes seconds; a cut lands on the nearest frame the video can start from, at most about half a second early. Each piece goes to Tdarr as “… SxxEyy - from play-all”. The play-all stays here.</div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+      <button class="btn" onclick="closeModal()">Close</button>
+      <button class="btn primary" id="cgo" onclick="cpCut()" disabled>✂ Cut and send to Tdarr</button></div>`);
+  $("#cseek").addEventListener("change", e => cpPlay(+e.target.value));
+  ["cstart","cend"].forEach(id => $("#"+id).addEventListener("input", cpCheck));
+  cpPlay(0); cpInfo();
+  clearInterval(CP.tick); CP.tick = setInterval(()=>{ if (!CP || !CP.open || !CP.play) return; const t = cpPos();
+    const el = $("#ctime"); if (el) el.textContent = `${tfmt(t)} / ${tfmt(CP.play.duration)}`; const sk = $("#cseek"); if (sk && document.activeElement !== sk) sk.value = Math.floor(t); }, 300);
+}
+async function cpInfo(){
+  CP.show = $("#cshow").value.trim(); CP.season = +$("#cseason").value || 0;
+  try { CP.info = await api(`/api/playall/info?path=${encodeURIComponent(CP.path)}&show=${encodeURIComponent(CP.show)}&year=${encodeURIComponent(CP.year)}&season=${CP.season}`); }
+  catch(e){ $("#cnote").textContent = "Couldn't load the season: "+e.message; return; }
+  const I = CP.info, taken = new Set([...I.have, ...CP.pieces.flatMap(p=>p.nums)]);
+  const opts = (I.episodes.length ? I.episodes : Array.from({length:40},(_, i)=>({episode:i+1}))).map(e=>
+    `<option value="${e.episode}" ${taken.has(e.episode)?"disabled":""}>E${String(e.episode).padStart(2,"0")}${e.name?" – "+esc(e.name):""}${e.runtime?` (${e.runtime} min)`:""}${I.have.includes(e.episode)?" · have it":""}</option>`).join("");
+  $("#cep").innerHTML = opts; $("#cep2").innerHTML = `<option value="">just that one</option>` + opts;
+  const first = [...$("#cep").options].find(o=>!o.disabled); if (first) $("#cep").value = first.value;
+  $("#cchap").innerHTML = I.chapters.length ? `<span class="muted">Chapters – tap to jump:</span> ` + [0, ...I.chapters].map((c,i)=>`<button class="btn sm" style="margin:2px" onclick="cpPlay(${c})">${i+1} · ${hms(c)}</button>`).join("") : `<span class="muted">No chapter marks in this file.</span>`;
+  cpCheck();
+}
+function cpCheck(){
+  const a = tsec($("#cstart").value), b = tsec($("#cend").value), n = $("#cnote"); if (!n) return;
+  if (isNaN(a) || isNaN(b)) { n.textContent = "Set where the episode starts and ends – play to the spot and tap ⬇ now, or type it."; return; }
+  const ep = (CP.info?.episodes||[]).find(e=>e.episode===+$("#cep").value);
+  n.innerHTML = b <= a ? `<span style="color:var(--err)">The end is before the start.</span>`
+    : `Piece is <b>${hms(b-a)}</b> long${ep?.runtime ? ` · TMDb says the episode runs about ${ep.runtime} min${Math.abs((b-a)/60-ep.runtime) > Math.max(3, ep.runtime*0.25) ? ` <span style="color:var(--warn)">– check the start and end</span>` : ""}` : ""}.`;
+}
+function cpAdd(){
+  const a = tsec($("#cstart").value), b = tsec($("#cend").value), e1 = +$("#cep").value, e2 = +$("#cep2").value || e1;
+  if (isNaN(a) || isNaN(b) || b <= a) return toast("Set a start and an end first – the end after the start", 5000);
+  if (b - a < 30) return toast("That piece is under 30 seconds", 5000);
+  if (e2 < e1) return toast("“…through” has to be after the first episode", 5000);
+  const nums = Array.from({length:e2-e1+1},(_, i)=>e1+i);
+  if (nums.some(x=>CP.info.have.includes(x) || CP.pieces.some(p=>p.nums.includes(x)))) return toast("One of those episodes is already in your library or marked here", 6000);
+  CP.pieces.push({episode:e1, to:e2!==e1?e2:"", start:a, end:b, nums});
+  CP.pieces.sort((x,y)=>x.start-y.start);
+  $("#cstart").value = tfmt(b); $("#cend").value = ""; $("#cep2").value = "";
+  cpInfo(); cpList();
+}
+function cpList(){
+  const tag = p => `E${String(p.episode).padStart(2,"0")}${p.to?`-E${String(p.to).padStart(2,"0")}`:""}`;
+  $("#cpieces").innerHTML = CP.pieces.length ? `<div class="small muted" style="margin-bottom:4px">To cut (${CP.pieces.length}):</div>` + CP.pieces.map((p,i)=>`<div class="row" style="padding:6px 0">
+      <div class="main"><div class="t">S${String(CP.season).padStart(2,"0")}${tag(p)}</div><div class="d mono">${tfmt(p.start)} → ${tfmt(p.end)} · ${hms(p.end-p.start)}</div></div>
+      <button class="btn sm" onclick="cpPlay(${p.start})" title="Play from its start">▶ start</button>
+      <button class="btn sm" onclick="cpPlay(Math.max(0,${p.end}-10))" title="Play the last 10 seconds">▶ end</button>
+      <button class="btn sm danger" onclick="CP.pieces.splice(${i},1);cpInfo();cpList()">✕</button></div>`).join("") : "";
+  $("#cgo").disabled = !CP.pieces.length;
+}
+async function cpCut(){
+  const list = CP.pieces.map(p=>`S${String(CP.season).padStart(2,"0")}E${String(p.episode).padStart(2,"0")}${p.to?"-E"+String(p.to).padStart(2,"0"):""} ${hms(p.start)}–${hms(p.end)}`).join("\n");
+  if (!await askConfirm(`Cut ${CP.pieces.length} piece(s) out of the play-all and send them to Tdarr as ${CP.show}?\n\n${list}\n\nThe play-all stays in Unmatched.`)) return;
+  try { const r = await api("/api/playall/cut",{body:{path:CP.path, show:CP.show, year:CP.year, season:CP.season, pieces:CP.pieces.map(p=>({episode:p.episode, to:p.to, start:p.start, end:p.end}))}});
+    MINE.add(r.task); toast("✂ Cutting – it takes seconds; follow it in the task list", 6000); closeModal(); setTimeout(()=>unmatched($("#view")), 2500); }
+  catch(e){ toast("❌ "+esc(e.message), 9000); }
+}
+function cpJump(d){ cpPlay(Math.max(0, Math.min((CP.play?.duration||0)-2, cpPos()+d))); }
+async function cpPlay(t){
+  const gen = ++CP.gen, v = $("#cvid"); if (!v) return;
+  $("#cmsg").innerHTML = `<span class="spin"></span> preparing video…`;
+  await new Promise(r=>setTimeout(r,200)); if (!CP.open || gen !== CP.gen) return;
+  try {
+    const p = await api("/api/play/start",{body:{path:CP.path, t}}); if (!CP.open || gen !== CP.gen) return;
+    CP.play = p; $("#cseek").max = Math.floor(p.duration);
+    const url = `/hls/${p.sid}/index.m3u8`;
+    for (let i=0;i<60;i++){ if (gen !== CP.gen) return; const r = await fetch(url,{cache:"no-store"}); if (r.ok && ((await r.text()).match(/\.ts/g)||[]).length>=2) break; await new Promise(r=>setTimeout(r,500)); }
+    if (!CP.open || gen !== CP.gen) return;
+    if (CP.hls) { CP.hls.destroy(); CP.hls = null; }
+    if (v.canPlayType("application/vnd.apple.mpegurl")) v.src = url; else { await loadHlsJs(); CP.hls = new Hls({startPosition:0}); CP.hls.loadSource(url); CP.hls.attachMedia(v); }
+    v.onloadedmetadata = () => { try{ v.currentTime = 0; }catch(e){} v.play().catch(()=>{}); };
+    $("#cmsg").textContent = "";
+  } catch(e){ if (gen === CP.gen) $("#cmsg").textContent = "Playback failed: "+e.message; }
+}
+function cpStop(){ CP.open = false; clearInterval(CP.tick); if (CP.hls){ CP.hls.destroy(); CP.hls=null; } const v=$("#cvid"); if (v){ v.pause(); v.removeAttribute("src"); v.load(); } api("/api/play/stop",{body:{}}).catch(()=>{}); }
+
 let UN = null;
 async function unmatched(v){
   if (!UN) v.innerHTML = `<div class="card"><span class="spin"></span> Loading…</div>`;
@@ -1121,6 +1229,7 @@ async function unmatched(v){
           <button class="btn sm primary" onclick="openFixer(${fi},${xi})">Name it</button>
           ${x.duration>=4800 ? (f.season_complete ? "" : `<button class="btn sm" onclick="splitPlayall(${fi},${xi})" title="Cuts out only the episodes you don't have, only where the dialogue proves the cut">✂ ${f.cut?"Cut again":"Cut out missing episodes"}</button>`)
             : x.duration>=2100 ? `<button class="btn sm" onclick="splitTwoParter(${fi},${xi})">✂ Two-parter</button>` : ""}
+          ${x.duration>=1200 ? `<button class="btn sm" onclick="cutHand(${fi},${xi})" title="Play it and mark where each episode starts and ends yourself">✂ Cut by hand</button>` : ""}
           <button class="btn sm" onclick="extraDialog(UN.folders[${fi}].files[${xi}].path, {kind:'tv', title:UN.folders[${fi}].guess.show, year:UN.folders[${fi}].guess.year, season:UN.folders[${fi}].guess.season})">🎁 Extra</button>
           <button class="btn sm danger" onclick="fbTrashPaths([UN.folders[${fi}].files[${xi}].path], ()=>unmatched($('#view')))">🗑</button>`}</div>`).join("")}
     </div>`).join("") : `<div class="card"><div class="empty">🎉 Nothing unmatched. Everything the organiser saw was identified.</div></div>`;
@@ -1537,7 +1646,7 @@ document.addEventListener("keydown", e => {
   e.preventDefault(); hit[0].click();
 });
 window.addEventListener("resize", placeModal);
-function closeModal(){ $("#modal").classList.remove("on"); if (window.MHLS){ MHLS.destroy(); MHLS=null; } $("#mbox").innerHTML = ""; }
+function closeModal(){ if (window.CP && CP.open) cpStop(); $("#modal").classList.remove("on"); if (window.MHLS){ MHLS.destroy(); MHLS=null; } $("#mbox").innerHTML = ""; }
 const MV = {paths:[], root:"ssd", path:"", data:null};
 async function moveDialog(paths){
   MV.paths = paths; MV.root = FB.root || "ssd"; MV.path = FB.root ? (FB.data?.path || "") : "";
