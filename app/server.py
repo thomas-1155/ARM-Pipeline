@@ -406,8 +406,47 @@ def drive_info():
                 _models[d] = " ".join(Path(f"/sys/block/{n}/device/{k}").read_text().strip() for k in ("vendor", "model")).strip()
             except Exception:
                 _models[d] = ""
-        out.append({"dev": d, "name": n, "model": _models[d], "tray": tray_status(d)})
+        out.append({"dev": d, "name": n, "model": _models[d], "tray": tray_status(d), "speed": drive_speed(n)})
     return out
+
+
+# How fast each drive is reading: the kernel counts every sector read from /dev/srN in /sys/block/srN/stat.
+# One background thread samples that count every 2 s (reading it never waits on the drive, even a stuck one),
+# and the speed is the change over the last ~10 s.
+_io = {}                   # 'sr1' -> [(when, sectors), ...] (last ~20 s)
+_io_thread = []
+
+
+def _io_sampler():
+    while True:
+        t = time.time()
+        for f in glob.glob("/sys/block/sr[0-9]*/stat"):
+            n = f.split("/")[3]
+            try:
+                sec = int(Path(f).read_text().split()[2])
+            except (OSError, ValueError, IndexError):
+                continue
+            h = _io.setdefault(n, [])
+            h.append((t, sec))
+            while h and t - h[0][0] > 20:
+                h.pop(0)
+        time.sleep(2)
+
+
+def drive_speed(name):
+    """MB/s the drive read over the last ~10 s (None until there are two samples)."""
+    if not _io_thread:
+        th = threading.Thread(target=_io_sampler, daemon=True, name="drive-speed")
+        _io_thread.append(th)
+        th.start()
+    h = _io.get(name) or []
+    if len(h) < 2:
+        return None
+    t1, s1 = h[-1]
+    t0, s0 = next(((t, s) for t, s in h if t1 - t <= 10.5), h[0])
+    if t1 - t0 < 1 or s1 < s0:
+        return None
+    return round((s1 - s0) * 512 / 1e6 / (t1 - t0), 1)
 
 
 # A busy drive (spinning up, retrying a bad disc, mid-rip) can make simply OPENING /dev/srN wait 30-40 s. Pages
@@ -1726,6 +1765,7 @@ def ha_summary():
                        "title": (job or {}).get("title_manual") or (job or {}).get("title"),
                        "type": (job or {}).get("video_type"), "job_id": (job or {}).get("job_id"),
                        "progress": pr.get("overall"), "step": pr.get("task") or pr.get("op"),
+                       "speed_mbs": d.get("speed"),
                        "health": (dh.get(d["name"]) or {}).get("state")})
     w = (td.get("workers") or [None])[0]
     stg = {x["key"]: x["count"] for x in st["stages"]}

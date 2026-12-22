@@ -740,6 +740,13 @@ async function playIn(path){
     mv.play().catch(()=>{}); $("#mvm").textContent = `${hms(p.duration)} long`;
   } catch(e){ const m=$("#mvm"); if (m) m.textContent = "Playback failed: "+e.message; }
 }
+// how fast a drive is reading right now; 1x = 1.385 MB/s for DVD, 4.5 MB/s for Blu-ray, 0.176 MB/s for CD
+function driveSpeed(name, disctype){
+  const d = (S.drives||[]).find(x=>x.name===name) || ((S.drives||[]).length===1 ? S.drives[0] : null);
+  if (!d || d.speed==null) return "";
+  const t = String(disctype||"").toLowerCase(), one = /blu|bd|uhd/.test(t) ? 4.5 : /dvd/.test(t) ? 1.385 : /cd|music/.test(t) ? 0.1764 : 0;
+  return `💨 ${d.speed.toFixed(1)} MB/s${one && d.speed>=0.1 ? ` · ${(d.speed/one).toFixed(1)}×` : ""}`;
+}
 function arm(v){
   if (Date.now() - RTat > 8000) setTimeout(ripTitles, 50);
   const jobs = S.arm.jobs || [];
@@ -760,7 +767,7 @@ function arm(v){
     const p = j.progress;
     const prog = p ? `
       <div style="margin-top:12px">
-        <div class="small"><b>${p.overall!=null?Math.round(p.overall)+"%":"…"}</b> <span class="muted">of the whole disc${p.task?" · "+esc(p.task):""}</span></div>
+        <div class="small"><b>${p.overall!=null?Math.round(p.overall)+"%":"…"}</b> <span class="muted">of the whole disc${p.task?" · "+esc(p.task):""}</span>${driveSpeed(j.drive, j.disctype)?`<span style="float:right"><b>${driveSpeed(j.drive, j.disctype)}</b></span>`:""}</div>
         <div class="bar" style="height:10px"><i style="width:${p.overall||0}%"></i></div>
         ${p.current!=null?`<div class="small muted" style="margin-top:6px">This title · ${Math.round(p.current)}%${p.op?" · "+esc(p.op):""} <span style="opacity:.7">(the number ARM's own page shows)</span></div><div class="bar"><i style="width:${p.current}%;background:var(--ok)"></i></div>`:""}
       </div>` : "";
@@ -819,8 +826,8 @@ function arm(v){
     <div class="card"><h2>Drive & ARM</h2>
       ${(S.drives||[]).length>1 ? S.drives.map(d=>{ const j=active.find(x=>x.drive===d.name);
         return `<div class="row"><div class="main"><div class="d">💿 ${esc(d.name)}${d.model?` · ${esc(d.model)}`:""}</div>
-          <div class="t">${j ? `${esc(j.title||j.label||"disc")} – ${esc(j.status||"working")}` : ({1:"closed, no disc",2:"open",3:"not ready",4:"disc loaded"}[d.tray]||"unknown")}</div>${driveHealthHtml(d.name)}</div>${trayBtns(d, j)}</div>`; }).join("")
-        : `<div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div>${(S.drives||[])[0]?driveHealthHtml(S.drives[0].name):""}</div>${(S.drives||[])[0]?trayBtns(S.drives[0], active[0]):""}</div>`}
+          <div class="t">${j ? `${esc(j.title||j.label||"disc")} – ${esc(j.status||"working")}` : ({1:"closed, no disc",2:"open",3:"not ready",4:"disc loaded"}[d.tray]||"unknown")}</div>${(j || d.speed>=0.1) && driveSpeed(d.name, j&&j.disctype) ? `<div class="small muted">${driveSpeed(d.name, j&&j.disctype)}</div>` : ""}${driveHealthHtml(d.name)}</div>${trayBtns(d, j)}</div>`; }).join("")
+        : `<div class="row"><div class="main"><div class="d">Drive tray</div><div class="t">${trayTxt}</div>${(S.drives||[])[0] && (active[0] || S.drives[0].speed>=0.1) && driveSpeed(S.drives[0].name, active[0]&&active[0].disctype) ? `<div class="small muted">${driveSpeed(S.drives[0].name, active[0]&&active[0].disctype)}</div>` : ""}${(S.drives||[])[0]?driveHealthHtml(S.drives[0].name):""}</div>${(S.drives||[])[0]?trayBtns(S.drives[0], active[0]):""}</div>`}
       <div class="row"><div class="main"><div class="small muted">Restart only goes ahead when no rip is running on any drive. Tray open or closed doesn't matter.</div></div>
         <button class="btn sm" onclick="armRestart()">Restart ARM safely</button></div>
     </div>
