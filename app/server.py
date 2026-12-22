@@ -2599,7 +2599,7 @@ DEFAULTS = {
     "pve_fingerprint": "",  # SHA-256 of its certificate, pinned the first time it answers
     # Tdarr: keep 4K off the Ripper and never two 4K encodes at once on the P366
     "tdarr_auto_workers": False, "tdarr_big_node": "P366Node", "tdarr_small_node": "RipperNode", "tdarr_big_workers": 2,
-    "tdarr_tv_backlog": 6,
+    "tdarr_small_4k_while_ripping": True,     # off = the Ripper's node is kept off 4K while a disc rips
 }
 SECRET_KEYS = {"telegram_token", "jellyfin_api_key", "ha_token", "pve_token"}
 _settings = None
@@ -7132,11 +7132,10 @@ def tdarr_pause(node_id, paused):
 
 # ------------------------------------------------------------------ 4K traffic control for Tdarr's two nodes
 # Tdarr's free version can't send a file to a particular node, so the app steers it every 10 s:
-#   P366 (the 4K node): 1 worker, or 2 while more than tdarr_tv_backlog TV episodes are waiting. Never two 4K at
-#     once (~6 GB each): while it's running a 4K, a TV episode is kept at the front of the queue for its second
-#     worker; with no TV/DVD files left to give it, it goes back to 1 worker.
-#   Ripper: always 1 worker. It may take a 4K when nothing is ripping; while a rip is running it's paused whenever
-#     a 4K is next in line, and unpaused as soon as one isn't.
+#   P366 (the 4K node): 2 workers, but never two 4K encodes at once (~6 GB each) - while it runs a 4K and the
+#     next file is 4K too, it drops to 1 worker until the front of the queue isn't 4K.
+#   Ripper: always 1 worker, 4K included. With tdarr_small_4k_while_ripping off, it's kept off 4K while a disc
+#     rips (a TV/DVD file is put ahead of the 4K, or the node paused if only 4K is left).
 # It only changes a setting when the situation changes, so whatever you set by hand in between is left alone.
 _TW = {"t": 0, "big": None, "small_lim": None, "small": None, "paused_by_us": False, "note": None, "bumped": None}
 
@@ -7188,23 +7187,16 @@ def tdarr_worker_watch():
     others = [x for x in q if not _is4k(x.get("height"))]
     tv = [x for x in others if str(x.get("file") or "").startswith("/tvready/")]
     r4_big = sum(1 for w in st["workers"] if w.get("node") == bn and _is4k(w.get("height")))
-    ripping = bool(running_now().get("rip"))
+    ripping = bool(running_now().get("rip")) and not setting("tdarr_small_4k_while_ripping")
     if big:
-        busy_tv = len(tv) > int(setting("tdarr_tv_backlog"))
-        if r4_big and not others:
-            want, why = 1, "a 4K is running and only 4K is left to start"
-        elif busy_tv:
-            want, why = int(setting("tdarr_big_workers")), f"{len(tv)} TV episodes waiting"
+        # 2 workers, except while the next file would make it a second 4K at once (one running + 4K next,
+        # or both free with two 4K at the front) - then 1 until the front of the queue isn't 4K
+        idle_two_4k = not r4_big and head4k[0] and head4k[1]
+        if (r4_big and head4k[0]) or idle_two_4k:
+            want, why = 1, "a 4K is running and the next file is 4K too" if r4_big else "two 4K files are next – one at a time"
         else:
-            want, why = 1, "TV backlog cleared"
+            want, why = int(setting("tdarr_big_workers")), "no second 4K waiting"
         _set_workers(big, bn, "big", want, why)
-        # its second worker must not pick up a second 4K: keep a TV episode (or any non-4K) at the front
-        if want >= 2 and head4k[0] and (r4_big or head4k[1]):
-            pick = (tv or others)[0]["file"]
-            if pick != _TW["bumped"]:
-                _TW["bumped"] = pick
-                tdarr_bump(pick)
-                jlog("tdarr: moved to the front so the P366 doesn't start a second 4K:", pick)
     if small:
         _set_workers(small, sn, "small_lim", 1, "the Ripper does one encode at a time")
         # while ripping, a 4K at the front would go to the Ripper if it's the one free: put a TV/DVD file ahead
