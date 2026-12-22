@@ -1728,7 +1728,7 @@ def status():
         td["eta"] = None
     h = health()
     alerts = health_alerts(h) + alerts
-    return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "extras_review": len(xr), "redo_open": _redo_open(), "failed_open": len(failed_rips()),
+    return {"time": now(), "version": APP_VERSION, "running": run, "stages": stages, "arm": arm, "tdarr": td, "health": h, "pve": pve_summary(), "extras_review": len(xr), "redo_open": _redo_open(), "failed_open": len(failed_rips()),
             "organiser": {"runs": organiser_runs(6), "inbox": tv_inbox()}, "alerts": alerts,
             "tray": tray_status(), "drives": drive_info(), "drive_health": drive_health(), "links": {"arm": ARM_LINK, "tdarr": TDARR_LINK}, "tasks": list(TASKS.values())[-10:], "tidy": TIDY_LOG[-8:]}
 
@@ -2556,8 +2556,11 @@ DEFAULTS = {
     "jellyfin_url": "http://10.10.1.8:8096", "jellyfin_public_url": "", "jellyfin_api_key": "",
     "jellyfin_auto_scan": True,
     "ha_token": "",       # read-only token for the Home Assistant integration (/api/ha)
+    # the P366 (Proxmox host running Tdarr): read-only API token with the PVEAuditor role, for the Health card
+    "pve_url": "https://10.10.1.14:8006", "pve_node": "pvenas", "pve_name": "P366", "pve_token": "",
+    "pve_fingerprint": "",  # SHA-256 of its certificate, pinned the first time it answers
 }
-SECRET_KEYS = {"telegram_token", "jellyfin_api_key", "ha_token"}
+SECRET_KEYS = {"telegram_token", "jellyfin_api_key", "ha_token", "pve_token"}
 _settings = None
 _settings_lock = threading.Lock()
 
@@ -2692,6 +2695,84 @@ def health():
     return {"scratch": disk("/mnt/scratch"), "nas": disk("/mnt/media"), "cpu_temp": cpu_temp(),
             "load": [round(x, 2) for x in load], "cores": os.cpu_count(),
             "mem_total": mem.get("MemTotal"), "mem_avail": mem.get("MemAvailable"), "uptime": up}
+
+
+# ------------------------------------------------------------------ the P366 (Proxmox) for the Health card
+# Read-only: a Proxmox API token whose user only has PVEAuditor, and only GETs. Proxmox uses its own certificate,
+# so the app pins that certificate's fingerprint the first time and refuses to send the token anywhere else after.
+_pve = {"t": 0, "d": None, "busy": False}
+
+
+def _pve_fp_ok(fp):
+    pinned = str(setting("pve_fingerprint") or "").lower().replace(":", "")
+    if not pinned:
+        save_settings({"pve_fingerprint": fp})
+        jlog("proxmox", "pinned certificate", fp)
+        return True
+    return hmac.compare_digest(pinned, fp)
+
+
+def pve_get(path):
+    import ssl
+    tok = str(setting("pve_token") or "").strip()
+    if not re.fullmatch(r"[\w.@-]+![\w.-]+=[0-9a-fA-F-]{36}", tok):
+        raise RuntimeError("no Proxmox token set (format: user@pve!name=xxxxxxxx-…)")
+    u = urllib.parse.urlparse(setting("pve_url"))
+    if u.scheme != "https" or not u.hostname or not _lan_ip(u.hostname):
+        raise RuntimeError("the Proxmox address must be https:// on your local network")
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE          # self-signed - checked by the pinned fingerprint below instead
+    c = http.client.HTTPSConnection(u.hostname, u.port or 8006, context=ctx, timeout=6)
+    try:
+        c.connect()
+        fp = hashlib.sha256(c.sock.getpeercert(True)).hexdigest()
+        if not _pve_fp_ok(fp):
+            raise RuntimeError("the P366's certificate changed – token not sent. If you replaced it, clear the "
+                               "fingerprint in Settings → P366")
+        c.request("GET", "/api2/json" + path, headers={"Authorization": "PVEAPIToken=" + tok})
+        r = c.getresponse()
+        body = r.read(1_000_000)
+        if r.status == 401:
+            raise RuntimeError("Proxmox refused the token")
+        if r.status == 403:
+            raise RuntimeError("the token's user can't read this node – give it the PVEAuditor role")
+        if r.status != 200:
+            raise RuntimeError(f"Proxmox answered {r.status}")
+        return json.loads(body).get("data")
+    finally:
+        c.close()
+
+
+def _pve_refresh():
+    try:
+        st = pve_get(f"/nodes/{urllib.parse.quote(setting('pve_node'))}/status") or {}
+        mem = st.get("memory") or {}
+        d = {"name": setting("pve_name"), "cpu_pct": round(100 * float(st.get("cpu") or 0), 1),
+             "load": [round(float(x), 2) for x in (st.get("loadavg") or [])],
+             "cores": (st.get("cpuinfo") or {}).get("cpus"),
+             "mem_total": mem.get("total"), "mem_avail": mem.get("available") or mem.get("free"),
+             "uptime": st.get("uptime")}
+        try:   # Tdarr's SSD on the P366 is mounted here over NFS, so its free space is visible from the Ripper
+            if os.path.ismount(DONE_MOV):
+                u = shutil.disk_usage(DONE_MOV)
+                d["tdarr_disk"] = {"total": u.total, "free": u.free, "used_pct": round(100 * u.used / u.total, 1)}
+        except OSError:
+            pass
+    except Exception as e:
+        d = {"name": setting("pve_name"), "error": str(e)[:200]}
+    _pve.update(t=now(), d=d, busy=False)
+
+
+def pve_summary():
+    """The P366's numbers for the Health card: the last answer, refreshed in the background every 15 s, so a slow
+    or switched-off P366 never holds up a page. None until a token is set."""
+    if not setting("pve_token"):
+        return None
+    if not _pve["busy"] and now() - _pve["t"] > 15:
+        _pve["busy"] = True
+        threading.Thread(target=_pve_refresh, daemon=True, name="pve").start()
+    return _pve["d"]
 
 
 def health_alerts(h):
@@ -8750,6 +8831,12 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/jellyfin/scan":
                 jellyfin_scan("manual")
                 return self.send_json({"ok": True})
+            if p == "/api/pve/test":
+                _pve_refresh()
+                d = _pve["d"] or {}
+                if d.get("error"):
+                    raise RuntimeError(d["error"])
+                return self.send_json({"ok": True, "cores": d.get("cores"), "fingerprint": setting("pve_fingerprint")})
             if p == "/api/jellyfin/test":
                 info = jellyfin("/System/Info")
                 return self.send_json({"ok": True, "server": info.get("ServerName"), "version": info.get("Version")})

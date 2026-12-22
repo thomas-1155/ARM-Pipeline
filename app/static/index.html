@@ -665,14 +665,24 @@ function healthCard(){
       <div class="bar"><i style="width:${d.used_pct}%;background:${warn?"var(--err)":d.used_pct>80?"var(--warn)":"var(--accent)"}"></i></div></div>`;
   const temp = h.cpu_temp, hot = temp!=null && temp >= (window.SET?.cpu_temp_warn_c ?? 90);
   const memUsed = h.mem_total && h.mem_avail ? 100*(1-h.mem_avail/h.mem_total) : null;
-  return `<div class="card"><h2>Ripper health</h2>
+  const tile = (k, val, style="") => `<div class="step" style="cursor:default"><div class="k">${k}</div><div class="v" style="font-size:20px;${style}">${val}</div></div>`;
+  const tiles = (...t) => `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center;margin-top:4px">${t.join("")}</div>`;
+  const sub = t => `<div class="small muted" style="text-transform:uppercase;letter-spacing:.08em;font-weight:600;margin:0 0 8px">${t}</div>`;
+  const pc = S.pve, pcMem = pc && pc.mem_total && pc.mem_avail ? 100*(1-pc.mem_avail/pc.mem_total) : null;
+  const pveHtml = !pc ? "" : `<div style="margin-top:16px">${sub(esc(pc.name||"P366"))}
+    ${pc.error ? `<div class="small muted">Can't read it right now – ${esc(pc.error)}</div>` : `
+      ${pc.tdarr_disk ? dk("Tdarr SSD", pc.tdarr_disk, pc.tdarr_disk.used_pct >= 90) : ""}
+      ${tiles(tile("CPU use", pc.cpu_pct!=null?Math.round(pc.cpu_pct)+"%":"–"),
+              tile(`Load (${pc.cores||"?"} threads)`, pc.load&&pc.load.length?pc.load[0]:"–"),
+              tile("Memory", pcMem!=null?Math.round(pcMem)+"%":"–"))}`}</div>`;
+  return `<div class="card"><h2>${pc ? "Health" : "Ripper health"}</h2>
+    ${pc ? sub("Ripper") : ""}
     ${dk("Scratch SSD", h.scratch, h.scratch.free < (window.SET?.disk_scratch_warn_gb ?? 100)*1e9)}
     ${dk("NAS (media)", h.nas, h.nas.used_pct >= (window.SET?.disk_nas_warn_pct ?? 90))}
-    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center;margin-top:4px">
-      <div class="step" style="cursor:default"><div class="k">CPU temp</div><div class="v" style="font-size:20px;${hot?"color:var(--err)":""}">${temp!=null?Math.round(temp)+"°C":"–"}</div></div>
-      <div class="step" style="cursor:default"><div class="k">Load (${h.cores} threads)</div><div class="v" style="font-size:20px">${h.load[0]}</div></div>
-      <div class="step" style="cursor:default"><div class="k">Memory</div><div class="v" style="font-size:20px">${memUsed!=null?Math.round(memUsed)+"%":"–"}</div></div>
-    </div></div>`;
+    ${tiles(tile("CPU temp", temp!=null?Math.round(temp)+"°C":"–", hot?"color:var(--err)":""),
+            tile(`Load (${h.cores} threads)`, h.load[0]),
+            tile("Memory", memUsed!=null?Math.round(memUsed)+"%":"–"))}
+    ${pveHtml}</div>`;
 }
 let JF = {t:0, html:""};
 async function loadRecent(){
@@ -1514,6 +1524,18 @@ function askText(msg, def){
   });
 }
 document.addEventListener("keydown", e => { if (e.key === "Escape" && ASK) askDone(null); });
+// Enter on a pop-up presses its highlighted button (OK / Delete / the blue one). Typing in a box, or a focused
+// button or link inside the pop-up, keeps its own Enter. Only acts when the pop-up has exactly one highlighted button.
+document.addEventListener("keydown", e => {
+  if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.repeat) return;
+  const ask = $("#askm").classList.contains("on"), mod = $("#modal").classList.contains("on");
+  if (!ask && !mod) return;
+  const box = ask ? $("#askbox") : $("#mbox"), t = e.target;
+  if (box.contains(t) && t.closest("input, textarea, select, button, a, [contenteditable]")) return;
+  const hit = [...box.querySelectorAll(ask ? "#askok, .btn.primary" : ".btn.primary")].filter(b => !b.disabled && b.offsetParent);
+  if (hit.length !== 1) return;
+  e.preventDefault(); hit[0].click();
+});
 window.addEventListener("resize", placeModal);
 function closeModal(){ $("#modal").classList.remove("on"); if (window.MHLS){ MHLS.destroy(); MHLS=null; } $("#mbox").innerHTML = ""; }
 const MV = {paths:[], root:"ssd", path:"", data:null};
@@ -2044,6 +2066,15 @@ async function settingsView(v){
       <div class="row"><div class="main"><div class="t">Token</div><div class="d">${s.ha_token_set ? "Set – Home Assistant can read the status" : "None yet – Home Assistant can't connect"}</div></div>
         <button class="btn sm" onclick="haToken(${s.ha_token_set?"true":"false"})">${s.ha_token_set ? "Replace token" : "Make a token"}</button></div>
     </div>
+    <div class="card"><h2>P366 (Proxmox)</h2>
+      <div class="small muted">Shows the P366's CPU, load, memory and Tdarr SSD on the Health card. Read-only: use a token whose user has only the PVEAuditor role. The app pins the P366's certificate the first time it connects and won't send the token anywhere else.</div>
+      ${txt("pve_url","Address","https://10.10.1.14:8006")}
+      ${txt("pve_node","Node name","pvenas")}
+      ${txt("pve_name","Name on the Health card","P366")}
+      ${txt("pve_token","API token (user@pve!name=secret)","",true)}
+      ${txt("pve_fingerprint","Pinned certificate (filled in by itself – clear it only if you replace the P366's certificate)","")}
+      <div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm" onclick="testPve()">Test connection</button></div>
+    </div>
     <div class="card"><h2>Notifications (Telegram)</h2>
       <div class="small muted">The app is the only thing that messages you. Errors always come through; everything else is optional.</div>
       ${tog("notify_errors","Problems","Rip/encode failures, episodes needing you, low disk, hot CPU, failed backups")}
@@ -2161,6 +2192,7 @@ async function saveSettings(){
   catch(e){ toast("❌ "+esc(e.message), 8000); }
 }
 async function testTg(){ try{ await api("/api/settings",{body:collectSettings()}); const r=await api("/api/telegram/test",{body:{}}); toast(r.ok?"✅ Test message sent – check Telegram":"❌ Couldn't send – check the token and chat ID", 7000); }catch(e){ toast("❌ "+esc(e.message)); } }
+async function testPve(){ try{ await api("/api/settings",{body:collectSettings()}); const r=await api("/api/pve/test",{body:{}}); toast(`✅ Connected to the P366 (${esc(r.cores)} threads)`, 7000); settingsView && settingsView($("#view")); }catch(e){ toast("❌ "+esc(e.message), 9000); } }
 async function testJf(){ try{ await api("/api/settings",{body:collectSettings()}); const r=await api("/api/jellyfin/test",{body:{}}); toast(`✅ Connected to ${esc(r.server)} (Jellyfin ${esc(r.version)})`, 7000); }catch(e){ toast("❌ "+esc(e.message), 8000); } }
 
 /* ---------------- add-to-home-screen hint ---------------- */
