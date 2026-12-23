@@ -1068,6 +1068,11 @@ def precheck_disc(j):
     prev = PRECHECK.get(jid)
     key = (letters(j.get("title") or ""), str(j.get("year") or "")[:4])
     if prev and prev.get("key") == key:
+        if prev.get("state") == "done" and prev.get("titles") and jid not in _bare_done:
+            try:                          # the label arrived late (slow drive): look again now
+                tv_from_bare_label(j, prev["titles"], prev)
+            except Exception as e:
+                jlog("bare-label TV check failed", e)
         return
     if prev and prev.get("state") == "done" and prev.get("titles"):   # title edited: re-judge without re-reading the disc
         tm = tmdb_movie_info(j.get("title") or "", j.get("year") or "")
@@ -2882,6 +2887,7 @@ def auto_mainfeature():
 # ("Friends with Benefits"). During the countdown we read the label, find the show on TMDb and
 # switch the job to a TV rip named "<Show> season N disc D" - no typing needed.
 _tv_seen = set()
+_tv_user = set()    # jobs you named yourself (Edit title / Identify) - no automatic renaming after that
 _SEP = r"[\s_.\-]*"
 TV_LABEL_RES = [
     re.compile(rf"^(?P<name>.*?){_SEP}(?:S|SEASON|SER|SERIES){_SEP}(?P<s>\d{{1,2}}){_SEP}(?:D|DISC|DISK|DVD|BD|V|VOL){_SEP}(?P<d>\d{{1,2}})\b", re.I),
@@ -2992,6 +2998,7 @@ def label_late(j):
     tidy_note(f"ARM job #{jid}: the drive was slow – read the disc label afterwards: '{lab}'")
     if letters(j.get("title") or "") != _label_first_title.get(jid):
         _tv_seen.add(jid)                 # you've already fixed the title yourself - leave it
+        _tv_user.add(jid)
         return True
     if parse_tv_label(lab):
         return True                       # auto_tv_ident names it from here
@@ -3022,17 +3029,24 @@ _SET_WORDS = re.compile(r"(?:\s+(?:the|final|complete|first|last|entire|seasons?
                         r"vol(?:ume)?|part|dvd|bd|blu ?ray|disc|disk|\d+))+$", re.I)
 
 
+_bare_done = set()
+
+
 def tv_from_bare_label(j, titles, res):
     """A label that's just a show's name ('BROOKLYN_NINE-NINE') has no season, so the label pass can't read it and
     ARM's movie search lands on a film with similar words ('Goodbye Brooklyn Nine-Nine'). When the disc's titles look
     like a run of episodes and the label (minus box-set words) is exactly a TV show on TMDb, switch the job to that
     show as TV during the countdown. The season can't be read from the label, so you're asked to add it."""
     jid = j.get("job_id")
-    if not setting("auto_tv_ident") or jid in _tv_seen or j.get("video_type") == "series":
+    # (not _tv_seen: the label pass marks every job it has looked at, and a bare label is exactly what it can't read)
+    if not setting("auto_tv_ident") or jid in _tv_user or jid in _bare_done or j.get("video_type") == "series":
         return False
     lab = j.get("label")
-    if _no_label(lab) or parse_tv_label(lab):
-        return False                      # no label, or one with a season: the label pass handles those
+    if _no_label(lab):
+        return False                      # a slow drive: the label is read later, and we try again then
+    _bare_done.add(jid)                   # one look per job once the label is known
+    if parse_tv_label(lab):
+        return False                      # a label with a season: the label pass handles it
     shape = tv_shape(titles, lo_min=8)    # 8 min so 11-minute cartoons count
     if not shape:
         return False
@@ -3055,8 +3069,9 @@ def tv_from_bare_label(j, titles, res):
     if not cur or "wait" not in str(cur.get("status") or "").lower():
         return False                      # the countdown ended while we were reading the disc
     if letters(cur.get("title") or "") != letters(j.get("title") or ""):
-        _tv_seen.add(jid)                 # you changed the title yourself meanwhile - leave it
+        _bare_done.add(jid)               # you changed the title yourself meanwhile - leave it
         return False
+    _bare_done.add(jid)
     _tv_seen.add(jid)
     arm_set_title(jid, show, year, "series")
     _set_poster(jid, f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None)
@@ -3133,6 +3148,7 @@ def arm_identify(job_id):
         finally:
             con.close()
     _tv_seen.add(int(job_id))           # you're in charge of this one now - the automatic pass leaves it alone
+    _tv_user.add(int(job_id))
     parsed = parse_tv_label(lab)
     if parsed:
         name, season, disc = parsed
@@ -9310,6 +9326,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/api/arm/identify":
                 return self.send_json(arm_identify(b["job_id"]))
             if p == "/api/arm/title":
+                _tv_user.add(int(b["job_id"]))
                 return self.send_json(arm_set_title(b["job_id"], b["title"], b.get("year", ""), b["video_type"]))
             if p == "/api/arm/start":
                 return self.send_json(arm_start_now(b["job_id"]))
