@@ -582,34 +582,40 @@ function overview(v){
       sub: pr.task ? esc(pr.task) : rip ? `${esc(rip.mode||"")}` : "", meta,
       pct: pr.overall!=null ? pr.overall : null});
   };
+  /* --- row 1: one card per drive (a job on it, or the drive's free) --- */
   let ripHero;
-  if (activeJobs.length) {
+  const drives = S.drives||[];
+  if (drives.length) {
+    const used = new Set();
+    ripHero = drives.map(d => {
+      const jb = activeJobs.find(j => j.drive===d.name) || (drives.length===1 ? activeJobs[0] : null);
+      if (jb) { used.add(jb.job_id); return ripHeroFor(jb); }
+      return hero({kind:"arm", label:"💿 "+esc(driveLabel(d.name)), idle:"💿", color:"var(--dim)", title: trayWords(d.tray),
+        sub: activeJobs.length ? "Free – another disc can go in" : ripS.count ? `${ripS.count} finished rip(s) waiting to move on` : "Nothing ripping right now"});
+    }).join("") + activeJobs.filter(j => !used.has(j.job_id)).map(ripHeroFor).join("");
+  } else if (activeJobs.length) {
     ripHero = activeJobs.map(ripHeroFor).join("");
-    // the other drive is free: say so, so it's obvious a second disc can go in
-    const busy = new Set(activeJobs.map(j=>j.drive).filter(Boolean));
-    const free = multi ? (S.drives||[]).filter(d=>!busy.has(d.name)) : [];
-    if (free.length && activeJobs.length===1) ripHero += hero({kind:"arm", label:"💿 "+esc(driveLabel(free[0].name)), idle:"💿", color:"var(--dim)",
-      title: trayWords(free[0].tray), sub:"Free – a second disc can go in"});
-  } else if (multi) {
-    ripHero = hero({kind:"arm", label:"Ripper · "+S.drives.length+" drives", idle:"💿", color:"var(--dim)",
-      title: S.drives.every(d=>d.tray===1||d.tray===2) ? "Both drives empty – pop discs in" : S.drives.map(d=>`${esc(driveLabel(d.name))}: ${trayWords(d.tray).toLowerCase()}`).join(" · "),
-      sub: ripS.count ? `${ripS.count} finished rip(s) waiting to move on` : "Nothing ripping right now"});
   } else {
     const trayTxt = {1:"Drive empty – pop a disc in", 2:"Tray is open", 3:"Drive is reading…", 4:"Disc loaded"}[S.tray] || "Drive idle";
     ripHero = hero({kind:"arm", label:"Ripper", idle:"💿", color:"var(--dim)", title: trayTxt,
       sub: ripS.count ? `${ripS.count} finished rip(s) waiting to move on` : "Nothing ripping right now"});
   }
 
-  /* --- encode hero --- */
+  /* --- row 2: one card per encode running in Tdarr, on any node --- */
+  const nodeName = n => String(n||"").replace(/node$/i,"") || "node";
+  const allDone = eta?.finish && queue ? chip(`all done ${new Date(eta.finish*1000).toLocaleString([], {weekday:"short",hour:"2-digit",minute:"2-digit"})}`) : "";
+  const wk = (S.tdarr.workers||[]).length ? S.tdarr.workers : (w ? [w] : []);
   let encHero;
-  if (w) {
-    const t = titleOf(w.output ? "/"+w.output : w.file), p = posterOf(t);
-    encHero = hero({kind:"tdarr", label:`Encoding${w.preset?" · "+esc(w.preset):""}`, color:"var(--ok)", poster:p.poster, backdrop:p.backdrop,
-      title: `${esc(p.title && t.kind!=="tv" ? p.title : t.title)} ${t.year?`<span class="yr">${esc(t.year)}</span>`:""}`,
-      sub: esc(t.sub || base(w.file)),
-      meta: [w.fps?chip(`${w.fps} fps`):"", w.eta?chip(`⏱ ${esc(w.eta)} left`):"", w.src_gb?chip(`${w.src_gb} → ~${w.est_gb ?? "?"} GB`):"",
-             queue?chip(`${queue} queued`):"", eta?.finish && queue ? chip(`all done ${new Date(eta.finish*1000).toLocaleString([], {weekday:"short",hour:"2-digit",minute:"2-digit"})}`):""].join(""),
-      pct: w.percentage||0});
+  if (wk.length) {
+    encHero = wk.map((x, i) => {
+      const t = titleOf(x.output ? "/"+x.output : x.file), p = posterOf(t);
+      return hero({kind:"tdarr", label:`Encoding${x.node?" · "+esc(nodeName(x.node)):""}`, color:"var(--ok)", poster:p.poster, backdrop:p.backdrop,
+        title: `${esc(p.title && t.kind!=="tv" ? p.title : t.title)} ${t.year?`<span class="yr">${esc(t.year)}</span>`:""}`,
+        sub: esc(t.sub || base(x.file)),
+        meta: [x.height>=1600?chip("4K"):"", x.fps?chip(`${x.fps} fps`):"", x.eta?chip(`⏱ ${esc(x.eta)} left`):"", x.src_gb?chip(`${x.src_gb} → ~${x.est_gb ?? "?"} GB`):"",
+               i===wk.length-1 && queue ? chip(`${queue} queued`) : "", i===wk.length-1 ? allDone : ""].join(""),
+        pct: x.percentage||0});
+    }).join("");
   } else {
     encHero = hero({kind:"tdarr", label:"Tdarr", idle:"🎞", color:"var(--dim)", title: queue ? `${queue} waiting to encode` : "Encoder idle",
       sub: errs ? `<span style="color:var(--err)">${errs} failed – tap to requeue</span>` : queue ? "Starting soon" : "Everything's encoded"});
@@ -619,7 +625,7 @@ function overview(v){
   const steps = [
     {k:"rip", ic:"💿", label:"Rip", val: ripS.count, sub: (r.rips||[]).length>1 ? (r.rips.length+" ripping") : r.rip ? "ripping" : waiting ? "waiting" : "idle", busy: !!r.rip},
     {k:"tvinbox", ic:"📺", label:"Match TV", val: inbox.count + work.count, sub: r.matcher ? "matching" : inbox.count ? "waiting" : "idle", busy: !!r.matcher, alert: un.count>0},
-    {k:"ready", ic:"🎞", label:"Encode", val: queue || (ready.count + mov.count), sub: w ? Math.round(w.percentage||0)+"%" : "idle", busy: !!(w||r.encode), alert: errs>0},
+    {k:"ready", ic:"🎞", label:"Encode", val: wk.length > 1 ? wk.length : queue || (ready.count + mov.count), sub: wk.length > 1 ? `encoding · ${queue} queued` : w ? Math.round(w.percentage||0)+"%" : "idle", busy: !!(w||r.encode), alert: errs>0},
     {k:"jellyfin", ic:"🍿", label:"Jellyfin", val: "✓", sub: "library"},
   ];
   const flow = steps.map((s,i)=>`
@@ -629,7 +635,7 @@ function overview(v){
 
   /* --- headline --- */
   const needs = (S.alerts||[]).length;
-  const busyBits = [r.rip||waiting ? "ripping" : "", r.matcher ? "matching" : "", w ? "encoding" : ""].filter(Boolean);
+  const busyBits = [r.rip||waiting ? "ripping" : "", r.matcher ? "matching" : "", wk.length > 1 ? `${wk.length} encodes` : w ? "encoding" : ""].filter(Boolean);
   const headline = needs ? `${needs} thing${needs>1?"s":""} need${needs>1?"":"s"} you` : busyBits.length ? `Busy ${busyBits.join(", ").replace(/, ([^,]*)$/," and $1")}` : "All quiet";
 
   /* --- week stats + activity --- */
@@ -650,7 +656,8 @@ function overview(v){
   v.innerHTML = `
     <div class="ov-head"><div><div class="muted small">${greeting()}</div><div class="ov-title">${headline}</div></div></div>
     ${alerts ? `<div class="alerts">${alerts}</div>` : ""}
-    <div class="heroes">${ripHero}${encHero}</div>
+    <div class="heroes">${ripHero}</div>
+    <div class="heroes">${encHero}</div>
     <div class="card"><div class="pflow">${flow}</div>${openStage ? stageList(openStage) : ""}</div>
     ${stats}
     <div class="grid">
