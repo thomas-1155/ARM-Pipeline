@@ -2917,6 +2917,33 @@ def _show_has_season(show_id, season):
         return False
 
 
+_DIGIT = "zero one two three four five six seven eight nine".split()
+_TENS = {2: "twenty", 3: "thirty", 4: "forty", 5: "fifty", 6: "sixty", 7: "seventy", 8: "eighty", 9: "ninety"}
+_TEENS = "ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+
+
+def _num_forms(n):
+    """Ways a number is written in a show's name: '99' -> 'ninenine' (Brooklyn Nine-Nine), 'ninetynine'."""
+    forms = {"".join(_DIGIT[int(c)] for c in n)}
+    v = int(n)
+    if v < 10:
+        forms.add(_DIGIT[v])
+    elif v < 20:
+        forms.add(_TEENS[v - 10])
+    elif v < 100:
+        forms.add(_TENS[v // 10] + (_DIGIT[v % 10] if v % 10 else ""))
+    return forms
+
+
+def name_forms(s):
+    """letters() of a name, plus the same with each number spelled out - so a label 'BROOKLYN_99' matches
+    TMDb's 'Brooklyn Nine-Nine' and '9-1-1' still matches '911'."""
+    out = {letters(s)}
+    for m in re.finditer(r"\d+", s):
+        out |= {letters(s[:m.start()] + " " + f + " " + s[m.end():]) for f in _num_forms(m.group(0))}
+    return out
+
+
 def find_tv_show(name, season=None):
     """Best TMDb TV match for a disc-label name: an exact name match wins, else the most popular result.
     'Criminal Minds: Evolution S16' - TMDb files that season under plain 'Criminal Minds' - so a label with a
@@ -2933,9 +2960,10 @@ def find_tv_show(name, season=None):
             return None
         if not res:
             continue
-        exact = [r for r in res[:10] if letters(r.get("name") or "") == letters(nm)]
+        forms = name_forms(nm)
+        exact = [r for r in res[:10] if letters(r.get("name") or "") in forms]
         r = max(exact, key=lambda r: r.get("popularity", 0)) if exact else res[0]
-        if not exact and letters(nm) not in letters(r.get("name") or ""):
+        if not exact and not any(f in letters(r.get("name") or "") for f in forms):
             continue       # label like 'BBT' - too unsure to rename on our own
         if (i > 0 or not exact) and season is not None and not _show_has_season(r.get("id"), season):
             continue       # a looser match has to at least have the season the label names
@@ -3058,7 +3086,7 @@ def tv_from_bare_label(j, titles, res):
     except Exception as e:
         jlog("bare-label TV lookup failed", name, e)
         return False
-    exact = [r for r in hits[:10] if letters(r.get("name") or "") == letters(name)]
+    exact = [r for r in hits[:10] if letters(r.get("name") or "") in name_forms(name)]
     if not exact:
         return False                      # not sure enough to rename on our own
     r = max(exact, key=lambda r: r.get("popularity", 0))
