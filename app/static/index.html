@@ -362,6 +362,17 @@ video{width:100%;background:#000;border-radius:10px;aspect-ratio:16/9;display:bl
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function dupNote(d){
+  const have = d.res ? d.res + "p" : (d.quality||[]).join(", ");
+  const disc = d.disc ? d.disc + "p" + (d.disc_sure ? "" : " (not confirmed)") : "";
+  let verdict = "Abandon below if you don't need another copy – or use Extras mode to grab just the bonus features.", cls = "warn";
+  if (d.res && d.disc) {
+    if (d.disc > d.res) { verdict = `This disc is ${disc} – an upgrade, so it'll rip. Clear the old copy with Cleanup once the new one is in.`; cls = "info"; }
+    else if (d.disc < d.res) { verdict = `This disc is only ${disc}` + (d.disc_sure ? " – it'll be stopped and ejected (Settings → Stop lower-quality copies)." : " – abandon it if it's not an upgrade."); cls = "error"; }
+    else verdict = `This disc is the same quality (${disc}). ` + verdict;
+  }
+  return `<div class="alert ${cls}" style="margin-top:10px;cursor:default">📀 Already in your library: <b>${esc(d.folder)}</b> (${esc(have)}). ${esc(verdict)}</div>`;
+}
 const base = p => String(p||"").split("/").pop();
 const gb = b => (b/1e9).toFixed(b>=1e10?0:1)+" GB";
 const hms = s => { s=Math.max(0,Math.floor(s||0)); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60; return (h?h+":"+String(m).padStart(2,"0"):m)+":"+String(x).padStart(2,"0"); };
@@ -802,7 +813,7 @@ function arm(v){
               : j.errors?`<div class="small" style="color:var(--err);margin-top:6px">${esc(j.errors)}</div>`:""}
             ${j.diag && !j.diag.tag && (j.diag.medium+j.diag.hardware+j.diag.io) ? `<div class="small" style="color:var(--warn);margin-top:6px">⚠ The drive hit ${j.diag.medium+j.diag.hardware+j.diag.io} read error(s) on this rip but got through – keep an eye on it</div>` : ""}
             ${j.redo ? `<div class="alert info" style="margin-top:10px;cursor:default">🔁 Re-rip from your Redo list: <b>${esc(j.redo.title)}</b>${j.redo.note?` – ${esc(j.redo.note)}`:""}. Once the new encode is in, run Cleanup to bin the old copy.</div>` : ""}
-            ${j.duplicate ? `<div class="alert warn" style="margin-top:10px;cursor:default">📀 Already in your library: <b>${esc(j.duplicate.folder)}</b> (${esc(j.duplicate.quality.join(", "))}). Abandon below if you don't need another copy – or use Extras mode to grab just the bonus features.</div>` : ""}
+            ${j.duplicate ? dupNote(j.duplicate) : ""}
             ${j.extras ? `<div class="alert info" style="margin-top:10px;cursor:default">🎞 <b>Extras mode</b> – ${{armed:"every title on the disc will be ripped and parked for your review (nothing goes to Tdarr)",ripping:"ripping every title for review",review:"ready for review in the Extras tab",moving:"moving approved extras",done:"done",failed:"something went wrong – see the Extras tab",discarded:"discarded"}[j.extras]||esc(j.extras)}
               ${j.extras==="armed"&&st.includes("wait")?` <button class="btn sm" style="margin-left:8px" onclick="xDisarm(${j.job_id})">Cancel extras mode</button>`:""}</div>` : ""}
             ${precheckHtml(j)}
@@ -2209,6 +2220,7 @@ async function settingsView(v){
       ${tog("notify_ready","Ready to watch","One message per movie or TV season once it's all in Jellyfin")}
       ${tog("notify_rip_done","Rip finished","When a disc is done and can come out")}
       ${tog("notify_duplicate","“You already have this” when a disc goes in")}
+      ${tog("block_lower_quality","Stop lower-quality copies","A film you already have in better quality (a 1080p Blu-ray of a 4K film, a DVD of a 1080p one) is stopped and ejected during the countdown. A better disc rips as an upgrade, and you're told")}
       ${tog("notify_info","Chatty extras","Auto Main Feature switches and other small news")}
       ${tog("daily_digest","Daily summary")}
       ${num("daily_digest_hour","Send the summary at","h","24-hour clock, e.g. 21 = 9 pm")}

@@ -1040,6 +1040,10 @@ def _parse_makemkv_info(text):
             d["size"] = int(val) if val.isdigit() else 0
         elif code == 16:
             d["playlist"] = val
+    for m in re.finditer(r'^SINFO:(\d+),\d+,19,\d+,"(\d+)x(\d+)"$', text, re.M):   # 19 = video size
+        d = t.get(int(m.group(1)))
+        if d is not None and "w" not in d:
+            d["w"], d["h"] = int(m.group(2)), int(m.group(3))
     return [v for v in t.values() if v.get("dur")]
 
 
@@ -2588,7 +2592,7 @@ def tidy_library():
 SETTINGS_FILE = Path(E("SETTINGS_FILE", "/mnt/scratch/pipeline-app/settings.json"))
 DEFAULTS = {
     "auto_mainfeature_off": True, "notify_auto_mainfeature": False,
-    "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "notify_rip_done": True,
+    "notify_errors": True, "notify_ready": True, "notify_info": False, "notify_duplicate": True, "block_lower_quality": True, "notify_rip_done": True,
     "daily_digest": False, "daily_digest_hour": 21,
     "backup_enabled": True, "backup_hour": 4, "backup_keep": 14,
     "auto_tv_ident": True, "kick_drives": True, "match_when_ripped": True, "copy_subs_to_library": True, "split_two_parters": True, "hold_tv": False, "verify_nightly": True, "verify_hour": 3, "verify_model": "base.en", "tidy_arm_titles": E("AUTO_TIDY", "1") == "1", "tidy_library": E("AUTO_TIDY", "1") == "1", "tidy_min_age_min": 30,
@@ -7500,6 +7504,10 @@ def watch_events():
                 tg(f"💿 Rip done: {title}{took} – you can take the disc out.\n{nxt}")
         if "wait" in st:
             check_duplicate(j)
+            try:
+                quality_guard(j)
+            except Exception as e:
+                jlog("quality guard failed", e)
     # --- organiser log (new lines only)
     try:
         size = TVLOG.stat().st_size
@@ -7595,9 +7603,106 @@ def library_match(title, year):
         m = FOLDER_RE.match(d.name)
         if d.is_dir() and m and letters(m["name"]) == want and (not year or abs(int(m["year"]) - int(year)) <= 1):
             vids = [v for v in d.iterdir() if v.is_file() and v.suffix.lower() in VIDEO_EXT]
-            q = sorted({x.group(1) for v in vids for x in [re.search(r" - (2160p|1080p)\.mkv$", v.name)] if x})
-            return {"folder": d.name, "files": len(vids), "quality": q or ["older copy"]}
+            res = max((file_res(v) for v in vids), default=0)
+            q = [f"{res}p"] if res else sorted({x.group(1) for v in vids for x in [re.search(r" - (2160p|1080p)\.mkv$", v.name)] if x})
+            if not res and q:
+                res = int(q[-1][:-1])
+            return {"folder": d.name, "files": len(vids), "quality": q or ["older copy"], "res": res}
     return None
+
+
+def res_class(w, h):
+    """Nominal resolution of a video, by width first (a cropped 2.39:1 4K film is 3840x1600)."""
+    if not w and not h:
+        return 0
+    if w >= 3000 or h >= 1600:
+        return 2160
+    if w >= 1700 or h >= 900:
+        return 1080
+    if w >= 1100 or h >= 650:
+        return 720
+    return 480
+
+
+def file_res(path):
+    """2160/1080/720/480 for a library file (0 if it can't be read). probe() caches by size+mtime."""
+    try:
+        v = next((x for x in probe(str(path)).get("streams", []) if x.get("codec_type") == "video"), None)
+        return res_class(int(v.get("width") or 0), int(v.get("height") or 0)) if v else 0
+    except Exception:
+        return 0
+
+
+def disc_res(j):
+    """(resolution, sure) for the disc in a job: DVDs are 480p; a Blu-ray's own size comes from our title check
+    (MakeMKV reports it) or a 4K/UHD hint; failing that it's taken as 1080p but not sure."""
+    dt = str(j.get("disctype") or "").lower()
+    if dt == "dvd":
+        return 480, True
+    if any(k in dt for k in ("uhd", "4k")) or re.search(r"(^|[^a-z0-9])(4k|uhd)([^a-z0-9]|$)", str(j.get("label") or ""), re.I):
+        return 2160, True
+    pc = PRECHECK.get(j.get("job_id")) or {}
+    ts = [t for t in pc.get("titles") or [] if t.get("w")]
+    if ts:
+        pick = pc.get("best") or pc.get("arm_pick") or max(ts, key=lambda t: t["dur"])
+        t = next((x for x in ts if x["id"] == pick.get("id")), None) or max(ts, key=lambda t: t["dur"])
+        return res_class(t["w"], t["h"]), True
+    if "blu" in dt:
+        return 1080, False
+    return 0, False
+
+
+_qual_done = set()
+
+
+def quality_guard(j):
+    """While ARM counts down on a film you already have: compare the disc's resolution with your copy.
+    Better -> note it and let it rip. Same -> the usual 'already in your library' warning. Worse -> abandon and
+    eject (setting 'block_lower_quality'), so a 1080p Blu-ray never replaces a 4K copy."""
+    jid = j.get("job_id")
+    if jid in _qual_done or j.get("video_type") == "series" or extras_get(jid):
+        return
+    yr = str(j.get("year") or "")[:4]
+    hit = library_match(j.get("title"), yr if yr.isdigit() else "")
+    if not hit or not hit.get("res") or redo_match(j.get("title")):
+        _qual_done.add(jid)
+        return
+    d, sure = disc_res(j)
+    pc = PRECHECK.get(jid) or {}
+    left = (j.get("wait_until") or 0) - now()
+    if not sure and pc.get("state") == "reading" and left > 40:
+        return                            # our title check is still reading the disc – decide when it's done
+    _qual_done.add(jid)
+    if not d:
+        return
+    have, title = hit["res"], f"{j.get('title')}" + (f" ({yr})" if yr else "")
+    if d > have:
+        tidy_note(f"ARM job #{jid}: {title} is in your library in {have}p – this disc is {d}p, an upgrade, so it rips")
+        notify("info", f"⬆️ {title}: you have it in {have}p – this disc is {d}p, so it's ripping as an upgrade. "
+                       f"Clear the old copy with Cleanup once the new one is in.")
+    elif d == have:
+        if setting("notify_duplicate"):
+            tg(f"📀 Already in your library: {hit['folder']} ({have}p) – this disc is the same quality.\n"
+               f"Abandon the rip in the app if you don't need another copy.")
+    elif d < have:
+        if not sure:
+            notify("error", f"⚠️ {title}: you already have it in {have}p, and this disc looks like {d}p (not confirmed). "
+                            f"Abandon it in the app if it's not an upgrade.")
+            return
+        if not setting("block_lower_quality"):
+            notify("error", f"⚠️ {title}: you already have it in {have}p – this disc is only {d}p.")
+            return
+        try:
+            arm_abandon(jid)
+        except Exception as e:
+            jlog("quality guard: couldn't abandon", jid, repr(e))
+            notify("error", f"⚠️ {title}: you already have it in {have}p – this disc is only {d}p. "
+                            f"Couldn't stop the rip – abandon it in the app.")
+            return
+        tidy_note(f"ARM job #{jid}: {title} is already in your library in {have}p – this disc is {d}p, so the rip was "
+                  f"stopped and the disc ejected")
+        notify("error", f"⛔ {title}: you already have it in {have}p, and this disc is {d}p – stopped the rip and ejected "
+                        f"it. To rip it anyway, turn off 'Stop lower-quality copies' in Settings and put it back in.")
 
 
 def check_duplicate(j):
@@ -7609,6 +7714,9 @@ def check_duplicate(j):
     if hit and redo_match(j.get("title")):
         tidy_note(f"Re-rip from the redo list: {j.get('title')} (old copy: {hit['folder']})")
         return
+    if hit and hit.get("res"):
+        tidy_note(f"Already in library: {hit['folder']} ({', '.join(hit['quality'])})")
+        return                            # quality_guard() tells you better/same/worse once it knows the disc
     if hit:
         j_q = "4K" if "uhd" in str(j.get("disctype") or "").lower() or "4k" in str(j.get("label") or "").lower() else ""
         tidy_note(f"Already in library: {hit['folder']} ({', '.join(hit['quality'])})")
@@ -7637,7 +7745,11 @@ def duplicate_info(j):
     yr = str(j.get("year") or "")[:4]
     if j.get("video_type") == "series":
         return None
-    return library_match(j.get("title"), yr if yr.isdigit() else "")
+    hit = library_match(j.get("title"), yr if yr.isdigit() else "")
+    if hit:
+        d, sure = disc_res(j)
+        hit["disc"], hit["disc_sure"] = d, sure
+    return hit
 
 
 # ------------------------------------------------------------------ queue finish estimate
