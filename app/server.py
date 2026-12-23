@@ -1099,6 +1099,11 @@ def precheck_disc(j):
         res["tv_shape"] = shape
         PRECHECK[jid] = res
         rt, best, wrong = res["runtime"], res["best"], res["wrong"]
+        try:
+            if tv_from_bare_label(j, titles, res):
+                return
+        except Exception as e:
+            jlog("bare-label TV check failed", e)
         if shape and not res["pick_ok"]:
             notify("error", f"📺 {j.get('title')}: this disc holds {shape[0]} titles of about {shape[1]} min – it looks like a TV disc, "
                             f"not the movie ARM picked (label '{j.get('label')}').\n"
@@ -3008,6 +3013,57 @@ def label_late(j):
     return True
 
 
+# words box sets add to a show's name on the label: 'ADVENTURE TIME FINAL SEASONS', 'FRIENDS COMPLETE SERIES'
+_SET_WORDS = re.compile(r"(?:\s+(?:the|final|complete|first|last|entire|seasons?|series|collection|box|set|"
+                        r"vol(?:ume)?|part|dvd|bd|blu ?ray|disc|disk|\d+))+$", re.I)
+
+
+def tv_from_bare_label(j, titles, res):
+    """A label that's just a show's name ('BROOKLYN_NINE-NINE') has no season, so the label pass can't read it and
+    ARM's movie search lands on a film with similar words ('Goodbye Brooklyn Nine-Nine'). When the disc's titles look
+    like a run of episodes and the label (minus box-set words) is exactly a TV show on TMDb, switch the job to that
+    show as TV during the countdown. The season can't be read from the label, so you're asked to add it."""
+    jid = j.get("job_id")
+    if not setting("auto_tv_ident") or jid in _tv_seen or j.get("video_type") == "series":
+        return False
+    lab = j.get("label")
+    if _no_label(lab) or parse_tv_label(lab):
+        return False                      # no label, or one with a season: the label pass handles those
+    shape = tv_shape(titles, lo_min=8)    # 8 min so 11-minute cartoons count
+    if not shape:
+        return False
+    name = _SET_WORDS.sub("", re.sub(r"[\s_.]+", " ", str(lab)).strip()).strip(" -")
+    if len(letters(name)) < 3:
+        return False
+    try:
+        hits = tmdb("/search/tv", query=name).get("results", [])
+    except Exception as e:
+        jlog("bare-label TV lookup failed", name, e)
+        return False
+    exact = [r for r in hits[:10] if letters(r.get("name") or "") == letters(name)]
+    if not exact:
+        return False                      # not sure enough to rename on our own
+    r = max(exact, key=lambda r: r.get("popularity", 0))
+    show, year = clean_name(r.get("name") or name), (r.get("first_air_date") or "")[:4]
+    if letters(j.get("title") or "") == letters(show) and res.get("pick_ok"):
+        return False
+    cur = next((x for x in arm_jobs(10).get("jobs", []) if x.get("job_id") == jid), None)
+    if not cur or "wait" not in str(cur.get("status") or "").lower():
+        return False                      # the countdown ended while we were reading the disc
+    if letters(cur.get("title") or "") != letters(j.get("title") or ""):
+        _tv_seen.add(jid)                 # you changed the title yourself meanwhile - leave it
+        return False
+    _tv_seen.add(jid)
+    arm_set_title(jid, show, year, "series")
+    _set_poster(jid, f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None)
+    tidy_note(f"ARM job #{jid}: label '{lab}' is the TV show {show} ({year}) and the disc holds {shape[0]} "
+              f"episode-length titles – switched from '{j.get('title')}' to TV")
+    notify("info", f"📺 Disc '{lab}' is {show} ({year}), not '{j.get('title')}' – switched it to TV so every episode rips. "
+                   f"The label has no season: if you can, set the title to '{show} season N' with Edit title before "
+                   f"the countdown ends.")
+    return True
+
+
 def auto_tv_ident(j):
     """Called for each job in ARM's countdown. Returns True when it switched the job to a TV rip."""
     jid = j.get("job_id")
@@ -3160,9 +3216,9 @@ def movies_tv_guard():
         _W.setdefault("match_soon", []).append((now(), str(dst), d.name))     # match it now, not in 5 minutes
 
 
-def tv_shape(titles):
+def tv_shape(titles, lo_min=18):
     """(count, typical minutes) when a disc's titles look like a run of episodes, else None."""
-    eps = [t["dur"] for t in titles if 18 * 60 <= t["dur"] <= 65 * 60]
+    eps = [t["dur"] for t in titles if lo_min * 60 <= t["dur"] <= 65 * 60]
     if len(eps) < 3:
         return None
     eps.sort()
