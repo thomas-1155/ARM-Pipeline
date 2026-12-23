@@ -3073,14 +3073,46 @@ def tv_from_bare_label(j, titles, res):
         return False
     _bare_done.add(jid)
     _tv_seen.add(jid)
-    arm_set_title(jid, show, year, "series")
+    guess = next_disc_guess(show, jid)
+    title = tv_disc_title(show, *guess) if guess else show
+    arm_set_title(jid, title, year, "series")
     _set_poster(jid, f"https://image.tmdb.org/t/p/w342{r['poster_path']}" if r.get("poster_path") else None)
     tidy_note(f"ARM job #{jid}: label '{lab}' is the TV show {show} ({year}) and the disc holds {shape[0]} "
-              f"episode-length titles – switched from '{j.get('title')}' to TV")
-    notify("info", f"📺 Disc '{lab}' is {show} ({year}), not '{j.get('title')}' – switched it to TV so every episode rips. "
-                   f"The label has no season: if you can, set the title to '{show} season N' with Edit title before "
-                   f"the countdown ends.")
+              f"episode-length titles – switched from '{j.get('title')}' to TV '{title}'"
+              + (" (season/disc guessed from your last disc of it)" if guess else ""))
+    if guess:
+        notify("info", f"📺 Disc '{lab}' is {show} ({year}), not '{j.get('title')}' – switched it to TV as '{title}'. "
+                       f"The label has no season or disc number, so that's the one after the last {show} disc you ripped – "
+                       f"if it's a different disc, fix it with Edit title before the countdown ends.")
+    else:
+        notify("info", f"📺 Disc '{lab}' is {show} ({year}), not '{j.get('title')}' – switched it to TV so every episode rips. "
+                       f"The label has no season: if you can, set the title to '{show} season N' with Edit title before "
+                       f"the countdown ends.")
     return True
+
+
+def next_disc_guess(show, jid, days=4):
+    """(season, disc) of the disc after the last one of this show that ripped successfully in the past few days -
+    box-set discs that carry only the show's name usually go in one after another. None if there's nothing to go on."""
+    want, best = letters(show), None
+    for x in arm_jobs(60).get("jobs", []):
+        if x.get("job_id") == jid or "success" not in str(x.get("status") or "").lower():
+            continue
+        try:
+            t0 = time.mktime(time.strptime(str(x.get("start_time"))[:19], "%Y-%m-%d %H:%M:%S"))
+            if now() - t0 > days * 86400:
+                break                     # newest first: everything after this is older still
+        except Exception:
+            pass
+        for t in (x.get("title_manual"), x.get("title")):
+            m = re.match(r"^(?P<name>.+?) season (?P<s>\d+)(?: disc (?P<d>\d+))?", str(t or ""), re.I)
+            if m and letters(m["name"]) == want:
+                k = (int(m["s"]), int(m["d"] or 0))
+                best = max(best or k, k)  # the furthest disc you've got to, not just the latest job
+                break
+    if not best:
+        return None
+    return best[0], best[1] + 1 if best[1] else None
 
 
 def auto_tv_ident(j):
